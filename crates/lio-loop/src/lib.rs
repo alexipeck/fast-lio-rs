@@ -1,0 +1,347 @@
+//! lio-loop: redetection for FAST-LIO's odometry.
+//!
+//! FAST-LIO matches every scan to one map and never corrects the past, so drift stays in: when
+//! the sensor returns to a place a metre out, the new points are laid beside the old ones.
+//! This crate adds the missing step. The odometry already says roughly where the sensor is and
+//! holds roll and pitch, so a place seen before is looked for only near where it should be:
+//!
+//! 1. [`keyframe`]: every metre, the last second of points as a keyframe.
+//! 2. [`candidates`]: for each keyframe, the older keyframes the odometry puts nearby, at the
+//!    same height, with a radius that grows with the distance travelled since.
+//! 3. [`register`]: a search over shift and heading in that window, then a point-to-plane fit.
+//! 4. [`accept`]: a redetection is kept when a neighbouring keyframe found the same
+//!    correction by itself.
+//! 5. [`graph`]: a pose graph of the odometry, the redetections and the odometry's roll and
+//!    pitch, which moves the whole path.
+//!
+//! The fits run on Piper (one scalable node); everything else is a pure function of the
+//! keyframes, so a run gives the same result every time.
+
+pub mod graph;
+pub mod keyframe;
+pub mod math;
+pub mod register;
+
+use std::sync::{Arc, OnceLock};
+
+use keyframe::Keyframe;
+use math::{Pose, mul, norm, sub, transpose};
+use piper::{Node, NodeContext, PipelineGraphBuilder, Piper, PiperConfig, anchor};
+use register::{Match, RegisterConfig, Target, Window, register};
+
+#[derive(Clone, Copy, Debug)]
+pub struct LoopConfig {
+    /// An older keyframe is tried only after this much travel since it (m).
+    pub min_travel: f64,
+    /// Drift allowed for in the search: `drift0 + drift1 × travel since`, at most `drift_max` (m).
+    pub drift0: f64,
+    pub drift1: f64,
+    pub drift_max: f64,
+    /// Two keyframes can see the same place from this far apart (m).
+    pub reach: f64,
+    /// Height difference allowed: `height0 + height1 × travel since` (m).
+    pub height0: f64,
+    pub height1: f64,
+    /// Heading drift allowed for: `yaw0 + yaw1 × travel since`, at most `yaw_max` (rad).
+    pub yaw0: f64,
+    pub yaw1: f64,
+    pub yaw_max: f64,
+    /// Older keyframes are taken at every n-th one, so old maps are shared between searches.
+    pub target_stride: usize,
+    /// Old passes tried a keyframe.
+    pub passes: usize,
+    /// A fit is kept from this share of agreeing points,
+    pub min_share: f64,
+    /// with the weakest direction held at least this firmly,
+    pub min_hold: f64,
+    /// at most this RMS (m).
+    pub max_rms: f64,
+    /// A neighbour within this many keyframes must give the same correction within these.
+    pub agree_within: usize,
+    pub agree_shift: f64,
+    pub agree_turn: f64,
+    /// Scale of a redetection's information: metres of surface noise a point.
+    pub loop_sigma: f64,
+    /// A kept redetection is dropped after the first solve above this χ².
+    pub max_chi2: f64,
+    pub register: RegisterConfig,
+    pub graph: graph::GraphConfig,
+    /// Worker threads for the fits (0: all).
+    pub threads: usize,
+}
+
+impl Default for LoopConfig {
+    fn default() -> Self {
+        Self {
+            min_travel: 15.0,
+            drift0: 1.0,
+            drift1: 0.01,
+            drift_max: 8.0,
+            reach: 3.0,
+            height0: 1.0,
+            height1: 0.002,
+            yaw0: 2f64.to_radians(),
+            yaw1: 0.01f64.to_radians(),
+            yaw_max: 8f64.to_radians(),
+            target_stride: 3,
+            passes: 2,
+            min_share: 0.5,
+            min_hold: 0.03,
+            max_rms: 0.05,
+            agree_within: 3,
+            agree_shift: 0.2,
+            agree_turn: 1f64.to_radians(),
+            loop_sigma: 0.03,
+            max_chi2: 30.0,
+            register: RegisterConfig::default(),
+            graph: graph::GraphConfig::default(),
+            threads: 0,
+        }
+    }
+}
+
+/// One search to run: keyframe `i` against the old map at keyframe `j`.
+#[derive(Clone, Copy, Debug)]
+pub struct Job {
+    pub i: usize,
+    pub j: usize,
+    pub window: Window,
+}
+
+/// The searches worth running, from the odometry alone.
+pub fn candidates(kfs: &[Keyframe], cfg: &LoopConfig) -> Vec<Job> {
+    let stride = cfg.target_stride.max(1);
+    let mut jobs = Vec::new();
+    for (i, k) in kfs.iter().enumerate() {
+        // (pass's best distance, j, window) for each run of neighbouring old keyframes.
+        let mut passes: Vec<(f64, usize, Window)> = Vec::new();
+        let mut last_j = usize::MAX;
+        for j in (0..i).step_by(stride) {
+            let o = &kfs[j];
+            let gap = k.travel - o.travel;
+            if gap < cfg.min_travel {
+                break;
+            }
+            let drift = (cfg.drift0 + cfg.drift1 * gap).min(cfg.drift_max);
+            let d = sub(k.pose.t, o.pose.t);
+            let flat = (d[0] * d[0] + d[1] * d[1]).sqrt();
+            let high = cfg.height0 + cfg.height1 * gap;
+            if flat > cfg.reach + drift || d[2].abs() > high {
+                continue;
+            }
+            let window = Window {
+                xy: drift,
+                z: high.min(1.2),
+                yaw: (cfg.yaw0 + cfg.yaw1 * gap).min(cfg.yaw_max),
+            };
+            if last_j != usize::MAX && j - last_j <= 2 * stride {
+                let p = passes.last_mut().unwrap();
+                if flat < p.0 {
+                    *p = (flat, j, window);
+                }
+            } else {
+                passes.push((flat, j, window));
+            }
+            last_j = j;
+        }
+        passes.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        for (_, j, window) in passes.into_iter().take(cfg.passes) {
+            jobs.push(Job { i, j, window });
+        }
+    }
+    jobs
+}
+
+struct Shared {
+    kfs: Arc<Vec<Keyframe>>,
+    targets: Vec<OnceLock<Target>>,
+    cfg: RegisterConfig,
+}
+
+struct RegisterNode(Arc<Shared>);
+
+impl Node for RegisterNode {
+    type Input = Job;
+    type Output = Match;
+    type Error = String;
+    type State = ();
+
+    fn init(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn process(
+        &self,
+        _state: &mut (),
+        job: Job,
+        ctx: &mut NodeContext<Match, String>,
+    ) -> Result<(), String> {
+        let s = &self.0;
+        let target = s.targets[job.j].get_or_init(|| Target::build(&s.kfs, job.j, &s.cfg));
+        ctx.emit(register(&s.kfs, job.i, job.j, target, &job.window, &s.cfg));
+        Ok(())
+    }
+}
+
+/// Runs the searches on a Piper pipeline; the results come back in the jobs' order.
+pub fn run_jobs(
+    kfs: Arc<Vec<Keyframe>>,
+    jobs: &[Job],
+    cfg: &LoopConfig,
+) -> Result<Vec<Match>, String> {
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let threads = match cfg.threads {
+        0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
+        n => n,
+    };
+    let shared = Arc::new(Shared {
+        targets: (0..kfs.len()).map(|_| OnceLock::new()).collect(),
+        kfs,
+        cfg: cfg.register,
+    });
+    let mut builder = PipelineGraphBuilder::<Job, String>::new();
+    let input = builder.input();
+    let out = builder.add_node(input, anchor(RegisterNode(shared)).fixed_threads(threads));
+    let piper =
+        Piper::start(PiperConfig::default(), builder.finish(out)).map_err(|e| e.to_string())?;
+    let sender = piper.sender();
+    let receiver = piper.receiver();
+    let feed = jobs.to_vec();
+    let feeder = std::thread::spawn(move || {
+        for job in feed {
+            if sender.send(job).is_err() {
+                break;
+            }
+        }
+    });
+    let mut got = Vec::with_capacity(jobs.len());
+    while got.len() < jobs.len() {
+        match receiver.recv() {
+            Ok(m) => got.push(m),
+            Err(e) => return Err(format!("pipeline output: {e:?}")),
+        }
+    }
+    feeder.join().map_err(|_| "feeder panicked".to_string())?;
+    piper.shutdown();
+    piper.join().map_err(|e| e.to_string())?;
+    got.sort_by_key(|m| (m.i, m.j));
+    Ok(got)
+}
+
+/// Why a search's result was kept or not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Kept,
+    /// The fit is poor: too few points agree, too loosely, or a direction is not held.
+    PoorFit,
+    /// No neighbouring keyframe found the same correction.
+    Alone,
+    /// Left out on request.
+    Withheld,
+    /// Dropped after the first solve: it disagrees with the rest.
+    Outlier,
+}
+
+/// Fits that pass by themselves and are confirmed by a neighbour.
+pub fn accept(kfs: &[Keyframe], matches: &[Match], cfg: &LoopConfig) -> Vec<Verdict> {
+    let good: Vec<bool> = matches
+        .iter()
+        .map(|m| {
+            m.share >= cfg.min_share
+                && m.hold >= cfg.min_hold
+                && m.rms <= cfg.max_rms
+                && m.inliers >= 500
+        })
+        .collect();
+    matches
+        .iter()
+        .enumerate()
+        .map(|(a, m)| {
+            if !good[a] {
+                return Verdict::PoorFit;
+            }
+            let p = kfs[m.i].pose.t;
+            let here = m.fix.apply(p);
+            let confirmed = matches.iter().enumerate().any(|(b, o)| {
+                good[b]
+                    && o.i != m.i
+                    && o.i.abs_diff(m.i) <= cfg.agree_within
+                    && norm(sub(o.fix.apply(p), here)) <= cfg.agree_shift
+                    && Pose {
+                        r: mul(&m.fix.r, &transpose(&o.fix.r)),
+                        t: [0.0; 3],
+                    }
+                    .angle()
+                        <= cfg.agree_turn
+            });
+            if confirmed {
+                Verdict::Kept
+            } else {
+                Verdict::Alone
+            }
+        })
+        .collect()
+}
+
+/// The graph edge of a kept redetection.
+pub fn loop_edge(kfs: &[Keyframe], m: &Match, cfg: &LoopConfig) -> graph::Edge {
+    let z = kfs[m.j].pose.inv().mul(&m.fix.mul(&kfs[m.i].pose));
+    let mut info = m.info;
+    let s = 1.0 / (cfg.loop_sigma * cfg.loop_sigma);
+    for row in &mut info {
+        for v in row {
+            *v *= s;
+        }
+    }
+    graph::Edge {
+        a: m.j,
+        b: m.i,
+        z,
+        info,
+    }
+}
+
+pub struct Solution {
+    pub poses: Vec<Pose>,
+    pub verdicts: Vec<Verdict>,
+}
+
+/// Accepts, solves, drops what disagrees and solves again.
+pub fn solve(
+    kfs: &[Keyframe],
+    matches: &[Match],
+    withheld: &dyn Fn(&Match) -> bool,
+    cfg: &LoopConfig,
+) -> Solution {
+    let mut verdicts = accept(kfs, matches, cfg);
+    for (v, m) in verdicts.iter_mut().zip(matches) {
+        if *v == Verdict::Kept && withheld(m) {
+            *v = Verdict::Withheld;
+        }
+    }
+    let odo: Vec<Pose> = kfs.iter().map(|k| k.pose).collect();
+    let chain = graph::odometry_edges(&odo, &cfg.graph);
+    let run = |verdicts: &[Verdict]| {
+        let mut edges = chain.clone();
+        for (v, m) in verdicts.iter().zip(matches) {
+            if *v == Verdict::Kept {
+                edges.push(loop_edge(kfs, m, cfg));
+            }
+        }
+        graph::solve(&odo, &edges, &cfg.graph)
+    };
+    let mut poses = run(&verdicts);
+    let mut dropped = false;
+    for (v, m) in verdicts.iter_mut().zip(matches) {
+        if *v == Verdict::Kept && graph::chi2(&loop_edge(kfs, m, cfg), &poses) > cfg.max_chi2 {
+            *v = Verdict::Outlier;
+            dropped = true;
+        }
+    }
+    if dropped {
+        poses = run(&verdicts);
+    }
+    Solution { poses, verdicts }
+}

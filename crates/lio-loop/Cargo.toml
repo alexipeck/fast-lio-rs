@@ -1,0 +1,22 @@
+[package]
+name = "lio-loop"
+description = "Redetection for FAST-LIO's odometry: keyframes, a search near the predicted place, a pose graph"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "lio-loop"
+path = "src/bin/lio-loop.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+# The fits run as a Piper pipeline.
+piper = { git = "https://github.com/alexipeck/piper.git", rev = "ee3cb58e74e5b1e76bc748f2916200c7ae3cd202" }
