@@ -1,0 +1,554 @@
+//! Redetection of a place: a keyframe's cloud is searched for in the older map near where the
+//! odometry says it is, then fitted.
+//!
+//! The odometry holds roll and pitch against gravity, so the search runs over the shift (x, y
+//! and a little z) and the heading only: every pose in the window is scored by how many of the
+//! keyframe's points land in a cell the old map occupies. The best few go to a point-to-plane
+//! fit, which also says how well each direction is held.
+
+use std::collections::HashMap;
+
+use crate::keyframe::{Keyframe, cell_key};
+use crate::math::{M6, Pose, V3, add, apply, cross, dot, exp, norm, scale, solve6, sub, sym_eig3};
+
+#[derive(Clone, Copy, Debug)]
+pub struct RegisterConfig {
+    /// Keyframes either side of the old one that make up the old map there.
+    pub target_span: usize,
+    /// One old-map point kept a cube of this side (m).
+    pub target_voxel: f32,
+    /// Points further than this from the sensor are left out of the new keyframe's cloud (m).
+    pub max_range: f32,
+    /// Side of the search's cells and its step (m).
+    pub coarse_cell: f32,
+    /// Heading step of the search (rad).
+    pub yaw_step: f64,
+    /// Points of the new keyframe used in the search and in the fit.
+    pub coarse_points: usize,
+    pub fit_points: usize,
+    /// Search results passed to the fit.
+    pub hypotheses: usize,
+    /// A fitted point counts as agreeing within this distance of the old surface (m).
+    pub inlier: f64,
+}
+
+impl Default for RegisterConfig {
+    fn default() -> Self {
+        Self {
+            target_span: 2,
+            target_voxel: 0.2,
+            max_range: 30.0,
+            coarse_cell: 0.4,
+            yaw_step: 1f64.to_radians(),
+            coarse_points: 3000,
+            fit_points: 15000,
+            hypotheses: 3,
+            inlier: 0.08,
+        }
+    }
+}
+
+/// The search window about the odometry's pose.
+#[derive(Clone, Copy, Debug)]
+pub struct Window {
+    pub xy: f64,
+    pub z: f64,
+    pub yaw: f64,
+}
+
+/// An old stretch of map, ready to be searched and fitted against.
+pub struct Target {
+    pts: Vec<[f32; 3]>,
+    /// Unit normal a point, or zero where the neighbourhood is no surface.
+    normals: Vec<[f32; 3]>,
+    cell: f32,
+    cells: HashMap<u64, (u32, u32)>,
+    order: Vec<u32>,
+}
+
+const NEIGHBOUR_CELL: f32 = 0.6;
+
+impl Target {
+    /// The clouds of keyframes `j - span ..= j + span`, placed by the odometry.
+    pub fn build(kfs: &[Keyframe], j: usize, cfg: &RegisterConfig) -> Target {
+        let lo = j.saturating_sub(cfg.target_span);
+        let hi = (j + cfg.target_span).min(kfs.len() - 1);
+        let mut seen = std::collections::HashSet::new();
+        let mut pts = Vec::new();
+        // The middle keyframe first, then outwards, so its points win a shared cell.
+        let mut ids: Vec<usize> = (lo..=hi).collect();
+        ids.sort_by_key(|&k| (k.abs_diff(j), k));
+        for k in ids {
+            let pose = &kfs[k].pose;
+            for p in &kfs[k].points {
+                let w = pose.apply([f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]);
+                let w = [w[0] as f32, w[1] as f32, w[2] as f32];
+                if seen.insert(cell_key(w, cfg.target_voxel)) {
+                    pts.push(w);
+                }
+            }
+        }
+        let cell = NEIGHBOUR_CELL;
+        let mut keyed: Vec<(u64, u32)> = pts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (cell_key(*p, cell), i as u32))
+            .collect();
+        keyed.sort_unstable();
+        let order: Vec<u32> = keyed.iter().map(|k| k.1).collect();
+        let mut cells = HashMap::new();
+        let mut start = 0;
+        while start < keyed.len() {
+            let mut end = start;
+            while end < keyed.len() && keyed[end].0 == keyed[start].0 {
+                end += 1;
+            }
+            cells.insert(keyed[start].0, (start as u32, (end - start) as u32));
+            start = end;
+        }
+        let mut t = Target {
+            pts,
+            normals: Vec::new(),
+            cell,
+            cells,
+            order,
+        };
+        t.normals = (0..t.pts.len()).map(|i| t.normal(i)).collect();
+        t
+    }
+
+    pub fn len(&self) -> usize {
+        self.pts.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pts.is_empty()
+    }
+
+    fn neighbours(&self, p: [f32; 3], mut f: impl FnMut(u32, f32)) {
+        let c = self.cell;
+        for dz in -1..=1 {
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let q = [
+                        p[0] + dx as f32 * c,
+                        p[1] + dy as f32 * c,
+                        p[2] + dz as f32 * c,
+                    ];
+                    if let Some(&(s, n)) = self.cells.get(&cell_key(q, c)) {
+                        for &i in &self.order[s as usize..(s + n) as usize] {
+                            let t = self.pts[i as usize];
+                            let d2 = (t[0] - p[0]).powi(2)
+                                + (t[1] - p[1]).powi(2)
+                                + (t[2] - p[2]).powi(2);
+                            f(i, d2);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The surface normal at point `i` from its neighbours within 0.5 m, or zero.
+    fn normal(&self, i: usize) -> [f32; 3] {
+        let p = self.pts[i];
+        let (mut n, mut mean) = (0usize, [0.0f64; 3]);
+        let mut near = Vec::new();
+        self.neighbours(p, |k, d2| {
+            if d2 <= 0.25 {
+                let q = self.pts[k as usize];
+                near.push(q);
+                n += 1;
+                for a in 0..3 {
+                    mean[a] += f64::from(q[a]);
+                }
+            }
+        });
+        if n < 6 {
+            return [0.0; 3];
+        }
+        let mean = scale(mean, 1.0 / n as f64);
+        let mut c = [[0.0; 3]; 3];
+        for q in &near {
+            let d = [0, 1, 2].map(|a| f64::from(q[a]) - mean[a]);
+            for a in 0..3 {
+                for b in 0..3 {
+                    c[a][b] += d[a] * d[b];
+                }
+            }
+        }
+        let (vals, vecs) = sym_eig3(&c);
+        // A surface: thin one way against the other two.
+        if vals[0] > 0.1 * vals[1] {
+            return [0.0; 3];
+        }
+        [vecs[0][0] as f32, vecs[1][0] as f32, vecs[2][0] as f32]
+    }
+
+    /// The nearest point with a normal within `dmax` of `p`.
+    fn nearest(&self, p: V3, dmax: f64) -> Option<usize> {
+        let q = [p[0] as f32, p[1] as f32, p[2] as f32];
+        let mut best = (f32::MAX, u32::MAX);
+        let lim = (dmax * dmax) as f32;
+        self.neighbours(q, |k, d2| {
+            if d2 <= lim && (d2, k) < best {
+                let n = self.normals[k as usize];
+                if n != [0.0; 3] {
+                    best = (d2, k);
+                }
+            }
+        });
+        (best.1 != u32::MAX).then_some(best.1 as usize)
+    }
+}
+
+/// The result of one attempt to find keyframe `i` in the old map at keyframe `j`.
+#[derive(Clone, Debug)]
+pub struct Match {
+    pub i: usize,
+    pub j: usize,
+    /// The world motion that puts the new keyframe's cloud on the old map.
+    pub fix: Pose,
+    /// Share of the search's points on occupied cells at the search's best pose.
+    pub coarse: f64,
+    /// Share of the fit's points within `inlier` of the old surface.
+    pub share: f64,
+    pub inliers: usize,
+    /// RMS distance of those points from the surface (m).
+    pub rms: f64,
+    /// How firmly the weakest direction of shift is held: the least eigenvalue of the mean of
+    /// n nᵀ over the agreeing points (0 none, 1/3 evenly).
+    pub hold: f64,
+    /// Information of the fitted pose in the new keyframe's own frame (rotation, then shift),
+    /// a point: the mean of JᵀJ over the agreeing points.
+    pub info: M6,
+}
+
+/// Every n-th point so that about `want` are left.
+fn thin(points: &[[f32; 3]], want: usize) -> impl Iterator<Item = &[f32; 3]> {
+    points.iter().step_by((points.len() / want.max(1)).max(1))
+}
+
+struct Occupancy {
+    min: [f32; 3],
+    dims: [usize; 3],
+    cell: f32,
+    data: Vec<u8>,
+}
+
+impl Occupancy {
+    fn build(t: &Target, cell: f32, pad: [usize; 3]) -> Occupancy {
+        let mut lo = [f32::MAX; 3];
+        let mut hi = [f32::MIN; 3];
+        for p in &t.pts {
+            for a in 0..3 {
+                lo[a] = lo[a].min(p[a]);
+                hi[a] = hi[a].max(p[a]);
+            }
+        }
+        let min = [0, 1, 2].map(|a| lo[a] - (pad[a] as f32 + 1.0) * cell);
+        let dims = [0, 1, 2].map(|a| ((hi[a] - min[a]) / cell) as usize + pad[a] + 2);
+        let mut data = vec![0u8; dims[0] * dims[1] * dims[2]];
+        for p in &t.pts {
+            let c = [0, 1, 2].map(|a| ((p[a] - min[a]) / cell) as usize);
+            data[(c[2] * dims[1] + c[1]) * dims[0] + c[0]] = 1;
+        }
+        Occupancy {
+            min,
+            dims,
+            cell,
+            data,
+        }
+    }
+}
+
+/// The search: (score, yaw, shift) of the best few poses in the window, best first.
+fn search(
+    src: &[V3],
+    pivot: V3,
+    target: &Target,
+    win: &Window,
+    cfg: &RegisterConfig,
+) -> Vec<(f64, f64, V3)> {
+    let cell = cfg.coarse_cell;
+    let wxy = (win.xy / f64::from(cell)).ceil() as usize;
+    let wz = (win.z / f64::from(cell)).ceil() as usize;
+    let occ = Occupancy::build(target, cell, [wxy, wxy, wz]);
+    let (nx, nz) = (2 * wxy + 1, 2 * wz + 1);
+    let ny = nx;
+    let nyaw = (win.yaw / cfg.yaw_step).ceil() as i64;
+    let mut found: Vec<(u32, i64, usize)> = Vec::new();
+    let mut scores = vec![0u32; nx * ny * nz];
+    for k in -nyaw..=nyaw {
+        let yaw = k as f64 * cfg.yaw_step;
+        let (s, c) = yaw.sin_cos();
+        scores.fill(0);
+        for p in src {
+            let d = sub(*p, pivot);
+            let q = [
+                pivot[0] + c * d[0] - s * d[1],
+                pivot[1] + s * d[0] + c * d[1],
+                p[2],
+            ];
+            let f = [0, 1, 2].map(|a| ((q[a] as f32 - occ.min[a]) / occ.cell).floor() as i64);
+            let inside = f[0] >= wxy as i64
+                && f[1] >= wxy as i64
+                && f[2] >= wz as i64
+                && f[0] + (wxy as i64) < occ.dims[0] as i64
+                && f[1] + (wxy as i64) < occ.dims[1] as i64
+                && f[2] + (wz as i64) < occ.dims[2] as i64;
+            if !inside {
+                continue;
+            }
+            let (x0, y0, z0) = (f[0] as usize - wxy, f[1] as usize - wxy, f[2] as usize - wz);
+            for oz in 0..nz {
+                for oy in 0..ny {
+                    let row = ((z0 + oz) * occ.dims[1] + y0 + oy) * occ.dims[0] + x0;
+                    let out = &mut scores[(oz * ny + oy) * nx..(oz * ny + oy + 1) * nx];
+                    for (o, v) in out.iter_mut().zip(&occ.data[row..row + nx]) {
+                        *o += u32::from(*v);
+                    }
+                }
+            }
+        }
+        let best = scores.iter().copied().max().unwrap_or(0);
+        for (idx, &sc) in scores.iter().enumerate() {
+            if sc > 0 && sc * 10 >= best * 8 {
+                found.push((sc, k, idx));
+            }
+        }
+    }
+    // Best first; equal scores by the smaller correction, then by position in the window.
+    let offset = |idx: usize| -> [i64; 3] {
+        [
+            (idx % nx) as i64 - wxy as i64,
+            (idx / nx % ny) as i64 - wxy as i64,
+            (idx / (nx * ny)) as i64 - wz as i64,
+        ]
+    };
+    let size = |k: i64, idx: usize| {
+        let o = offset(idx);
+        o[0] * o[0] + o[1] * o[1] + o[2] * o[2] + k * k
+    };
+    found.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(size(a.1, a.2).cmp(&size(b.1, b.2)))
+            .then((a.1, a.2).cmp(&(b.1, b.2)))
+    });
+    let mut picked: Vec<(u32, i64, usize)> = Vec::new();
+    for f in found {
+        let o = offset(f.2);
+        let apart = picked.iter().all(|p| {
+            let q = offset(p.2);
+            let d2 = (o[0] - q[0]).pow(2) + (o[1] - q[1]).pow(2);
+            d2 as f64 * f64::from(cell * cell) >= 1.44
+                || (f.1 - p.1).abs() as f64 * cfg.yaw_step >= 0.05
+        });
+        if apart {
+            picked.push(f);
+            if picked.len() == cfg.hypotheses {
+                break;
+            }
+        }
+    }
+    picked
+        .into_iter()
+        .map(|(sc, k, idx)| {
+            let o = offset(idx);
+            (
+                f64::from(sc) / src.len().max(1) as f64,
+                k as f64 * cfg.yaw_step,
+                // The cloud shifted by o cells is what was scored.
+                [0, 1, 2].map(|a| o[a] as f64 * f64::from(cell)),
+            )
+        })
+        .collect()
+}
+
+struct Fit {
+    fix: Pose,
+    share: f64,
+    inliers: usize,
+    rms: f64,
+    hold: f64,
+    info: M6,
+}
+
+/// Point-to-plane fit of `src` (world, at the odometry's pose) to the target from `start`.
+fn fit(src: &[V3], target: &Target, start: Pose, sensor: &Pose, cfg: &RegisterConfig) -> Fit {
+    let mut fix = start;
+    let n = src.len().max(1) as f64;
+    let centre = scale(src.iter().fold([0.0; 3], |a, p| add(a, *p)), 1.0 / n);
+    for it in 0..40 {
+        let dmax = match it {
+            0..=4 => 0.6,
+            5..=11 => 0.4,
+            _ => 0.3,
+        };
+        let c = fix.apply(centre);
+        let mut h = [[0.0; 6]; 6];
+        let mut g = [0.0; 6];
+        let mut used = 0;
+        for p in src {
+            let q = fix.apply(*p);
+            let Some(k) = target.nearest(q, dmax) else {
+                continue;
+            };
+            let t = target.pts[k];
+            let nrm = target.normals[k];
+            let nrm = [f64::from(nrm[0]), f64::from(nrm[1]), f64::from(nrm[2])];
+            let r = dot(
+                nrm,
+                sub(q, [f64::from(t[0]), f64::from(t[1]), f64::from(t[2])]),
+            );
+            let w = if r.abs() < 0.05 { 1.0 } else { 0.05 / r.abs() };
+            let a = cross(sub(q, c), nrm);
+            let j = [a[0], a[1], a[2], nrm[0], nrm[1], nrm[2]];
+            for x in 0..6 {
+                g[x] += w * j[x] * r;
+                for y in 0..6 {
+                    h[x][y] += w * j[x] * j[y];
+                }
+            }
+            used += 1;
+        }
+        if used < 50 {
+            break;
+        }
+        for (x, row) in h.iter_mut().enumerate() {
+            row[x] += 1e-6 * used as f64;
+        }
+        let Some(d) = solve6(&h, &g) else { break };
+        let (w, v) = ([-d[0], -d[1], -d[2]], [-d[3], -d[4], -d[5]]);
+        // x -> R (x - c) + c + v, after the motion so far.
+        let r = exp(w);
+        let step = Pose {
+            r,
+            t: add(sub(c, apply(&r, c)), v),
+        };
+        fix = step.mul(&fix);
+        if norm(w) < 2e-5 && norm(v) < 2e-4 && it >= 12 {
+            break;
+        }
+    }
+    // The score, and how well the pose is held, in the new keyframe's own frame.
+    let body = fix.mul(sensor);
+    let to_body = body.inv();
+    let (mut inliers, mut sq) = (0usize, 0.0);
+    let mut info = [[0.0; 6]; 6];
+    let mut nn = [[0.0; 3]; 3];
+    for p in src {
+        let q = fix.apply(*p);
+        let Some(k) = target.nearest(q, 0.3) else {
+            continue;
+        };
+        let t = target.pts[k];
+        let nrm = target.normals[k];
+        let nrm = [f64::from(nrm[0]), f64::from(nrm[1]), f64::from(nrm[2])];
+        let r = dot(
+            nrm,
+            sub(q, [f64::from(t[0]), f64::from(t[1]), f64::from(t[2])]),
+        );
+        if r.abs() > cfg.inlier {
+            continue;
+        }
+        inliers += 1;
+        sq += r * r;
+        let pb = to_body.apply(q);
+        let nb = apply(&to_body.r, nrm);
+        let a = cross(pb, nb);
+        let j = [a[0], a[1], a[2], nb[0], nb[1], nb[2]];
+        for x in 0..6 {
+            for y in 0..6 {
+                info[x][y] += j[x] * j[y];
+            }
+        }
+        for x in 0..3 {
+            for y in 0..3 {
+                nn[x][y] += nrm[x] * nrm[y];
+            }
+        }
+    }
+    let m = inliers.max(1) as f64;
+    for row in &mut info {
+        for v in row {
+            *v /= m;
+        }
+    }
+    for row in &mut nn {
+        for v in row {
+            *v /= m;
+        }
+    }
+    Fit {
+        fix,
+        share: inliers as f64 / n,
+        inliers,
+        rms: (sq / m).sqrt(),
+        hold: sym_eig3(&nn).0[0],
+        info,
+    }
+}
+
+/// Looks for keyframe `i` in the old map `target` (built at keyframe `j`).
+pub fn register(
+    kfs: &[Keyframe],
+    i: usize,
+    j: usize,
+    target: &Target,
+    win: &Window,
+    cfg: &RegisterConfig,
+) -> Match {
+    let kf = &kfs[i];
+    let r2 = cfg.max_range * cfg.max_range;
+    let near: Vec<[f32; 3]> = kf
+        .points
+        .iter()
+        .filter(|p| p[0] * p[0] + p[1] * p[1] + p[2] * p[2] <= r2)
+        .copied()
+        .collect();
+    let world = |p: &[f32; 3]| {
+        kf.pose
+            .apply([f64::from(p[0]), f64::from(p[1]), f64::from(p[2])])
+    };
+    let coarse: Vec<V3> = thin(&near, cfg.coarse_points).map(world).collect();
+    let fine: Vec<V3> = thin(&near, cfg.fit_points).map(world).collect();
+    let pivot = kf.pose.t;
+    let mut best: Option<(f64, Fit)> = None;
+    for (score, yaw, shift) in search(&coarse, pivot, target, win, cfg) {
+        // Turn about the sensor's place, then shift.
+        let r = exp([0.0, 0.0, yaw]);
+        let start = Pose {
+            r,
+            t: add(sub(pivot, apply(&r, pivot)), shift),
+        };
+        let f = fit(&fine, target, start, &kf.pose, cfg);
+        if best.as_ref().is_none_or(|(_, b)| f.share > b.share) {
+            best = Some((score, f));
+        }
+    }
+    match best {
+        Some((coarse, f)) => Match {
+            i,
+            j,
+            fix: f.fix,
+            coarse,
+            share: f.share,
+            inliers: f.inliers,
+            rms: f.rms,
+            hold: f.hold,
+            info: f.info,
+        },
+        None => Match {
+            i,
+            j,
+            fix: Pose::IDENTITY,
+            coarse: 0.0,
+            share: 0.0,
+            inliers: 0,
+            rms: 0.0,
+            hold: 0.0,
+            info: [[0.0; 6]; 6],
+        },
+    }
+}
