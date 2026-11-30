@@ -35,6 +35,47 @@ cargo run --release -p lio-loop -- DUMP OUT
 `OUT/loops.tsv` every search with its fit and what became of it. `--withhold T0:T1` leaves out the
 redetections with a keyframe in that stretch of time, to score a place without its own loops.
 
+## The tree-anchor pass
+
+A second pass over a recording with the trees a first pass found (`anchor.rs`). A trunk stands
+still, so every sighting of one trunk must put it in one place. Only the keyframes' poses move;
+the points are never changed.
+
+1. The first pass's cloud goes through a tree detector (Arbor's `qsm-stats.csv`: the trees with a
+   measured stem). The trees only say which returns belong to which trunk.
+2. `lio-sch16t --corrected OUT/trajectory.tum --trees QSM-STATS.csv --trunk-points TRUNK.bin` reads
+   the recording again and keeps the returns within 0.6 m of each trunk.
+3. `lio-loop DUMP OUT2 --trees QSM-STATS.csv --trunk-points TRUNK.bin` finds each trunk in each
+   keyframe's returns, in half-metre slices of height (a circle of the tree's radius: a vote for
+   the centre, then a fit), and solves the pose graph again with each slice of each trunk a
+   landmark shared by its sightings. The sightings are found once, at the first pass's poses.
+
+What the pass does with the sightings:
+
+- **The sensor's offset along the line of sight is measured and taken out.** Passes that see a
+  trunk from different sides disagree by a common amount along the line of sight (flight-1:
+  −0.06 m − 0.005 m per metre of range, the centre too near the sensor). It does not grow with
+  the time between the passes, so it is not drift, and a solve that is left to explain it bends
+  the path. It is fitted from the pairs of passes and removed from every sighting first.
+- **A sighting is trusted across the line of sight** (to the scatter measured inside single
+  passes) and little along it (0.12 m more).
+- **Each landmark is held loosely (0.3 m) to where the first pass put it.** Without that, nothing
+  but keyframe 0 says where the far end of the path lies, and path and trunks swing about the
+  start together.
+- Every fourth tree is held out of the solve (`--hold-out`) and scored: how far apart the passes
+  put its centre before and after.
+
+`--inject-drift DEG-PER-M` tests the pass: the path is turned by that much per metre travelled,
+the redetections are dropped, and the trunks are left to pull it back.
+
+`OUT2` also holds `base.tum` (the path before), `fits.tsv` (the sightings), `pairs.tsv` (pairs of
+passes over a trunk: as found, with the offset out, and after) and `sections.tsv` (the held-out
+trunks' returns).
+
+What it cannot do: it makes the map agree with itself, each trunk in one place. A slow bend of the
+whole path that every trunk shares is not seen by the trunks. A trunk is found only within 0.6 m
+of where the first pass mapped it, so drift beyond that needs the redetection step first.
+
 ## Limits
 
 - It runs after the odometry, on stored keyframes. Nothing is fed back into FAST-LIO's filter or

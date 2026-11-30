@@ -30,6 +30,10 @@ pub struct PointObs {
 #[derive(Clone, Debug, Default)]
 pub struct Landmark {
     pub obs: Vec<PointObs>,
+    /// Where the landmark is first taken to stand and the information of that (1/m²), if it is
+    /// to be held there loosely. Without it nothing but keyframe 0 says where the far end of a
+    /// path lies, and the landmarks and the path can swing about the start together.
+    pub prior: Option<([f64; 2], f64)>,
 }
 
 pub type M2 = [[f64; 2]; 2];
@@ -87,6 +91,12 @@ pub fn landmark_centre(
         }
         if wt.iter().filter(|w| **w > 0.0).count() < 2 {
             return None;
+        }
+        if let Some((at, info)) = lm.prior {
+            for a in 0..2 {
+                s[a][a] += info;
+                b[a] += info * at[a];
+            }
         }
         let si = inv2(&s)?;
         c = [
@@ -318,6 +328,9 @@ pub fn cost(
         let Some((c, p, _)) = landmark_centre(lm, x, cfg) else {
             continue;
         };
+        if let Some((at, info)) = lm.prior {
+            s += info * ((c[0] - at[0]).powi(2) + (c[1] - at[1]).powi(2));
+        }
         for (o, p) in lm.obs.iter().zip(&p) {
             let r = [p[0] - c[0], p[1] - c[1]];
             let m2 = (r[0] * (o.w[0][0] * r[0] + o.w[0][1] * r[1])
@@ -451,6 +464,10 @@ pub fn solve_from(
                     }
                 }
                 rows.push((o.k, a, b, [p[i][0] - c[0], p[i][1] - c[1]]));
+            }
+            if let Some((_, info)) = lm.prior {
+                s[0][0] += info;
+                s[1][1] += info;
             }
             let Some(si) = inv2(&s) else { continue };
             for (ki, ai, bi, ri) in &rows {
@@ -617,7 +634,7 @@ mod tests {
                     w: [[1e4, 0.0], [0.0, 1e4]],
                 })
                 .collect();
-            landmarks.push(Landmark { obs });
+            landmarks.push(Landmark { obs, prior: None });
         }
         let cfg = GraphConfig::default();
         let edges = odometry_edges(&odo, &cfg);

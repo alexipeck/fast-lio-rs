@@ -14,6 +14,9 @@
 //! 5. [`graph`]: a pose graph of the odometry, the redetections and the odometry's roll and
 //!    pitch, which moves the whole path.
 //!
+//! [`anchor`] is a second pass with the trees found in the first pass's cloud: each trunk is a
+//! landmark that all its sightings must agree on.
+//!
 //! The fits run on Piper (one scalable node); everything else is a pure function of the
 //! keyframes, so a run gives the same result every time.
 

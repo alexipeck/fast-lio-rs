@@ -302,9 +302,16 @@ pub struct AnchorConfig {
     pub sigma_point: f64,
     /// what a sighting is trusted to at best (m),
     pub sigma_floor: f64,
-    /// and the extra doubt along the line of sight (m): a wrong radius or a range error moves
-    /// the fitted centre along it.
+    /// and the extra doubt along the line of sight (m). A trunk's returns are spread in depth
+    /// by the sensor (several centimetres within one turn), so a fitted centre lies too near
+    /// the sensor by about that; across the line of sight it does not. A sighting therefore
+    /// says where the trunk is across the ray, and little about how far.
     pub sigma_ray: f64,
+    /// Each landmark is held to where the first pass put it, this loosely (m).
+    pub hold: f64,
+    /// Every fitted centre is moved along its line of sight by −(`offset[0]` + `offset[1]` ×
+    /// range) m: the sensor's offset, which [`solve`] measures from the sightings themselves.
+    pub offset: [f64; 2],
     /// A keyframe's sightings count as at most this many.
     pub keyframe_cap: f64,
     /// A sighting is pulled onto its trunk from at most this far (m).
@@ -323,13 +330,15 @@ impl Default for AnchorConfig {
             radius_arc: 120f64.to_radians(),
             radius_points: 60,
             radius_rms: 0.02,
-            min_inliers: 12,
+            min_inliers: 40,
             inlier: 0.03,
             min_share: 0.6,
-            min_arc: 40f64.to_radians(),
+            min_arc: 90f64.to_radians(),
             sigma_point: 0.02,
             sigma_floor: 0.01,
-            sigma_ray: 0.02,
+            sigma_ray: 0.12,
+            hold: 0.3,
+            offset: [0.0; 2],
             keyframe_cap: 12.0,
             pull: 0.5,
             pass_gap: 20.0,
@@ -719,6 +728,8 @@ pub struct Fit {
     pub w: M2,
     /// The unit vector from the sensor to the centre, horizontal.
     pub view: P2,
+    /// How far the centre is from the sensor, horizontally (m).
+    pub range: f64,
     pub inliers: usize,
     pub arc: f64,
     pub rms: f64,
@@ -748,6 +759,9 @@ pub fn fits(
                 continue;
             }
             let view = [to[0] / range, to[1] / range];
+            let back = cfg.offset[0] + cfg.offset[1] * range;
+            let c = [c[0] - back * view[0], c[1] - back * view[1]];
+            let range = range - back;
             // Covariance: the fit's, a floor, and the doubt along the line of sight.
             let scale = 1.0 / (cfg.sigma_point * cfg.sigma_point);
             let Some(cov) = inv2(&[
@@ -776,6 +790,7 @@ pub fn fits(
                 q: pose.inv().apply([c[0], c[1], slice_mid(tree, s)]),
                 w,
                 view,
+                range,
                 inliers: found.on.len(),
                 arc: found.arc,
                 rms: found.rms,
@@ -789,10 +804,12 @@ pub fn fits(
 /// The landmarks of the sightings for which `used(tree)` holds: one a slice of a trunk, with
 /// a keyframe's sightings scaled so that they count as at most `keyframe_cap`. A sighting
 /// further than `pull` from where most of its trunk's sightings put the centre (their median,
-/// at `poses`) is left out: it is another stem, or more drift than this pass corrects.
+/// at `poses`) is left out: it is another stem, or more drift than this pass corrects. Each
+/// landmark is held loosely (`hold`) to that median at the poses `start`.
 pub fn landmarks(
     fits: &[Fit],
     poses: &[Pose],
+    start: &[Pose],
     used: &dyn Fn(usize) -> bool,
     cfg: &AnchorConfig,
 ) -> Vec<Landmark> {
@@ -801,6 +818,7 @@ pub fn landmarks(
         by.entry((f.tree, f.slice)).or_default().push(f);
     }
     let mut kept: Vec<Vec<&Fit>> = Vec::new();
+    let mut held: Vec<P2> = Vec::new();
     for list in by.into_values() {
         let c: Vec<V3> = list.iter().map(|f| poses[f.k].apply(f.q)).collect();
         let mid = |axis: usize| median(&mut c.iter().map(|v| v[axis]).collect::<Vec<f64>>());
@@ -814,6 +832,16 @@ pub fn landmarks(
             .map(|(f, _)| *f)
             .collect();
         if near.len() >= 2 {
+            let at = |axis: usize| {
+                median(
+                    &mut list
+                        .iter()
+                        .map(|f| start[f.k].apply(f.q)[axis])
+                        .collect::<Vec<f64>>(),
+                )
+                .unwrap_or(0.0)
+            };
+            held.push([at(0), at(1)]);
             kept.push(near);
         }
     }
@@ -822,7 +850,9 @@ pub fn landmarks(
         *count.entry(f.k).or_default() += 1.0;
     }
     kept.iter()
-        .map(|list| Landmark {
+        .zip(&held)
+        .map(|(list, at)| Landmark {
+            prior: Some((*at, 1.0 / (cfg.hold * cfg.hold))),
             obs: list
                 .iter()
                 .map(|f| {
@@ -849,7 +879,11 @@ pub struct Pair {
     /// The passes' middle times (s, sensor clock).
     pub t: [f64; 2],
     /// The second pass's centre less the first's (m).
-    pub d: P2,
+    pub d: [f64; 2],
+    /// The second pass's mean line of sight less the first's (unit vectors).
+    pub e: [f64; 2],
+    /// The mean range of the two passes' sightings (m).
+    pub range: f64,
     /// The part of `d` a shift of every centre along its line of sight would explain (m,
     /// positive: centres lie too far from the sensor), where the two views differ enough.
     pub along_ray: Option<f64>,
@@ -865,6 +899,8 @@ pub struct Score {
     /// Per pass with three or more sightings: the RMS distance of its sightings' centres from
     /// their mean (m). What a sighting is worth, drift apart.
     pub within: Vec<f64>,
+    /// The same across each sighting's line of sight only (m).
+    pub across: Vec<f64>,
     pub pairs: Vec<Pair>,
 }
 
@@ -874,7 +910,7 @@ pub fn score(fits: &[Fit], kfs: &[Keyframe], poses: &[Pose], cfg: &AnchorConfig)
     for f in fits {
         by.entry((f.tree, f.slice)).or_default().push(f);
     }
-    let (mut within, mut pairs) = (Vec::new(), Vec::new());
+    let (mut within, mut across, mut pairs) = (Vec::new(), Vec::new(), Vec::new());
     for ((tree, slice), mut list) in by {
         list.sort_by_key(|f| f.k);
         let mut passes: Vec<Vec<&Fit>> = Vec::new();
@@ -899,13 +935,20 @@ pub fn score(fits: &[Fit], kfs: &[Keyframe], poses: &[Pose], cfg: &AnchorConfig)
                     .map(|v| (v[0] - m[0]).powi(2) + (v[1] - m[1]).powi(2))
                     .sum();
                 within.push((ss / n).sqrt());
+                let ss: f64 = c
+                    .iter()
+                    .zip(p.iter())
+                    .map(|(v, f)| ((v[0] - m[0]) * -f.view[1] + (v[1] - m[1]) * f.view[0]).powi(2))
+                    .sum();
+                across.push((ss / n).sqrt());
             }
             let v = [
                 p.iter().map(|f| f.view[0]).sum::<f64>() / n,
                 p.iter().map(|f| f.view[1]).sum::<f64>() / n,
             ];
             let t = p.iter().map(|f| kfs[f.k].t).sum::<f64>() / n;
-            means.push((t, m, v));
+            let r = p.iter().map(|f| f.range).sum::<f64>() / n;
+            means.push((t, m, v, r));
         }
         for a in 0..means.len() {
             for b in a + 1..means.len() {
@@ -917,16 +960,55 @@ pub fn score(fits: &[Fit], kfs: &[Keyframe], poses: &[Pose], cfg: &AnchorConfig)
                     slice,
                     t: [means[a].0, means[b].0],
                     d,
+                    e,
+                    range: 0.5 * (means[a].3 + means[b].3),
                     along_ray: (e2 > 0.5).then(|| (d[0] * e[0] + d[1] * e[1]) / e2),
                 });
             }
         }
     }
-    Score { within, pairs }
+    Score {
+        within,
+        across,
+        pairs,
+    }
+}
+
+/// The sensor's offset of a fitted centre along the line of sight as `a + b × range` (m,
+/// positive: too far), by least squares over the pairs of passes that see a trunk from
+/// different sides, twice, the second time without the pairs far off the first line. Drift
+/// between two passes has no side it prefers, so what the pairs share is the sensor's.
+pub fn ray_offset(pairs: &[Pair]) -> Option<[f64; 2]> {
+    let mut use_: Vec<(f64, f64)> = pairs
+        .iter()
+        .filter_map(|p| p.along_ray.map(|a| (p.range, a)))
+        .collect();
+    let mut line = None;
+    for _ in 0..2 {
+        if use_.len() < 30 {
+            return line;
+        }
+        let n = use_.len() as f64;
+        let (mx, my) = (
+            use_.iter().map(|v| v.0).sum::<f64>() / n,
+            use_.iter().map(|v| v.1).sum::<f64>() / n,
+        );
+        let sxx: f64 = use_.iter().map(|v| (v.0 - mx).powi(2)).sum();
+        let sxy: f64 = use_.iter().map(|v| (v.0 - mx) * (v.1 - my)).sum();
+        let b = if sxx > 1e-9 { sxy / sxx } else { 0.0 };
+        let a = my - b * mx;
+        line = Some([a, b]);
+        use_.retain(|v| (v.1 - a - b * v.0).abs() <= 0.3);
+    }
+    line
 }
 
 pub struct Solution {
     pub poses: Vec<Pose>,
+    /// The sensor's offset along the line of sight taken out of every sighting ([`ray_offset`]).
+    pub offset: [f64; 2],
+    /// The pairs of passes at the start, before that offset was taken out.
+    pub raw: Vec<Pair>,
     /// The sightings at the poses the pass started from, and at those it ended on.
     pub before: Vec<Fit>,
     pub after: Vec<Fit>,
@@ -937,9 +1019,9 @@ pub struct Solution {
     pub rounds: Vec<f64>,
 }
 
-/// The tree-anchor pass: from the poses `start`, fits every sighting, solves the graph of
+/// The tree-anchor pass: finds every sighting at the poses `start`, then solves the graph of
 /// `edges` with the trunks of the trees for which `used` holds as landmarks, and again from
-/// the result until the keyframes settle.
+/// the result (choosing each trunk's sightings afresh) until the keyframes settle.
 pub fn solve(
     kfs: &[Keyframe],
     start: &[Pose],
@@ -952,42 +1034,69 @@ pub fn solve(
     graph_cfg: &graph::GraphConfig,
 ) -> Solution {
     let odo: Vec<Pose> = kfs.iter().map(|k| k.pose).collect();
-    // What a sighting is worth is measured: the scatter of a pass's sightings of one trunk,
-    // where drift plays no part, becomes the floor of every sighting's sigma.
-    let mut within = score(&fits(groups, trees, radius, start, cfg), kfs, start, cfg).within;
-    let floor = median(&mut within).unwrap_or(cfg.sigma_floor);
+    // The sensor's offset along the line of sight, from the trees in the solve.
+    let raw = score(&fits(groups, trees, radius, start, cfg), kfs, start, cfg).pairs;
+    let own: Vec<Pair> = raw.iter().filter(|p| used(p.tree)).copied().collect();
+    let offset = ray_offset(&own).unwrap_or([0.0; 2]);
+    let cfg = &AnchorConfig { offset, ..*cfg };
+    // What a sighting is worth is measured: the scatter of a pass's sightings of one trunk
+    // across the line of sight, where drift plays no part, becomes the floor of every
+    // sighting's sigma.
+    let mut across = score(&fits(groups, trees, radius, start, cfg), kfs, start, cfg).across;
+    let floor = median(&mut across).unwrap_or(cfg.sigma_floor);
     let cfg = &AnchorConfig {
         sigma_floor: cfg.sigma_floor.max(floor),
         ..*cfg
     };
+    // The sightings are found once, at the first pass's poses: a trunk's centre in its
+    // keyframe's own frame does not depend on where the keyframe is put, so the solve moves
+    // the poses under one fixed set of sightings.
     let before = fits(groups, trees, radius, start, cfg);
+    let (poses, count, rounds) = settle(&odo, start, edges, &before, used, cfg, graph_cfg);
+    Solution {
+        poses,
+        offset,
+        raw,
+        after: before.clone(),
+        before,
+        landmarks: count,
+        sigma: cfg.sigma_floor,
+        rounds,
+    }
+}
+
+/// The solve under a fixed set of sightings: the graph of `edges` from the poses `start`, with
+/// the trunks of the trees for which `used` holds as landmarks, and again from the result
+/// (choosing each trunk's sightings afresh) until the keyframes settle. Roll and pitch are
+/// held to `odo`'s. Returns the poses, the number of landmarks and how far the keyframe that
+/// moved most moved in each round (m).
+pub fn settle(
+    odo: &[Pose],
+    start: &[Pose],
+    edges: &[Edge],
+    sightings: &[Fit],
+    used: &dyn Fn(usize) -> bool,
+    cfg: &AnchorConfig,
+    graph_cfg: &graph::GraphConfig,
+) -> (Vec<Pose>, usize, Vec<f64>) {
     let mut poses = start.to_vec();
-    let mut now = before.clone();
     let (mut rounds, mut count) = (Vec::new(), 0);
     for _ in 0..cfg.rounds {
-        let marks = landmarks(&now, &poses, used, cfg);
+        let marks = landmarks(sightings, &poses, start, used, cfg);
         count = marks.len();
-        let next = graph::solve_from(&odo, &poses, edges, &marks, graph_cfg);
+        let next = graph::solve_from(odo, &poses, edges, &marks, graph_cfg);
         let moved = poses
             .iter()
             .zip(&next)
             .map(|(a, b)| graph::apart(a, b))
             .fold(0.0f64, f64::max);
         poses = next;
-        now = fits(groups, trees, radius, &poses, cfg);
         rounds.push(moved);
         if moved < cfg.settle {
             break;
         }
     }
-    Solution {
-        poses,
-        before,
-        after: now,
-        landmarks: count,
-        sigma: cfg.sigma_floor,
-        rounds,
-    }
+    (poses, count, rounds)
 }
 
 /// A plain table of the sightings, for figures: tree, slice, keyframe, time, the centre at
