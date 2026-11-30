@@ -16,7 +16,7 @@ use lio_loop::math::{Pose, mul, sub, transpose};
 use lio_loop::{LoopConfig, Verdict, candidates, graph, run_jobs, solve};
 
 const USAGE: &str = "lio-loop DUMP OUT [--withhold T0:T1]... [--no-loops] [--threads N]
-      [--min-share 0.5] [--min-hold 0.03] [--max-rms 0.05] [--passes 2] [--min-travel 15]
+      [--min-inliers 800] [--min-agree 0.8] [--min-hold 0.03] [--max-rms 0.05] [--passes 2] [--min-travel 15]
 DUMP holds keyframes.bin and frames.tum (lio-sch16t --keyframes). --withhold leaves out every
 redetection with either keyframe between T0 and T1 (s from the first frame), to score a place
 without its own loops. --no-loops solves with the odometry alone.";
@@ -51,7 +51,8 @@ fn parse_args() -> Result<Args, String> {
             }
             "--no-loops" => no_loops = true,
             "--threads" => cfg.threads = number(value()?)? as usize,
-            "--min-share" => cfg.min_share = number(value()?)?,
+            "--min-inliers" => cfg.min_inliers = number(value()?)? as usize,
+            "--min-agree" => cfg.min_agree = number(value()?)?,
             "--min-hold" => cfg.min_hold = number(value()?)?,
             "--max-rms" => cfg.max_rms = number(value()?)?,
             "--passes" => cfg.passes = number(value()?)? as usize,
@@ -129,7 +130,7 @@ fn run(a: &Args) -> Result<(), String> {
         std::io::BufWriter::new(std::fs::File::create(a.out.join("loops.tsv")).map_err(io)?);
     writeln!(
         w,
-        "i\tj\tt_i\tt_j\ttravel_between\twindow_xy\tcoarse\tshare\tinliers\trms\thold\tshift_x\tshift_y\tshift_z\tturn_deg\tverdict"
+        "i\tj\tt_i\tt_j\ttravel_between\twindow_xy\tcoarse\tshare\tmatched\tinliers\trms\thold\tshift_x\tshift_y\tshift_z\tturn_deg\tverdict"
     )
     .map_err(io)?;
     let mut count = [0usize; 5];
@@ -140,7 +141,7 @@ fn run(a: &Args) -> Result<(), String> {
         let job = jobs.iter().find(|j| j.i == m.i && j.j == m.j).unwrap();
         writeln!(
             w,
-            "{}\t{}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.3}\t{:.3}\t{}\t{:.4}\t{:.3}\t{:+.3}\t{:+.3}\t{:+.3}\t{:.2}\t{:?}",
+            "{}\t{}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.3}\t{:.3}\t{}\t{}\t{:.4}\t{:.3}\t{:+.3}\t{:+.3}\t{:+.3}\t{:.2}\t{:?}",
             m.i,
             m.j,
             kfs[m.i].t - t0,
@@ -149,6 +150,7 @@ fn run(a: &Args) -> Result<(), String> {
             job.window.xy,
             m.coarse,
             m.share,
+            m.matched,
             m.inliers,
             m.rms,
             m.hold,

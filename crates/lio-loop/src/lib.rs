@@ -50,8 +50,13 @@ pub struct LoopConfig {
     pub target_stride: usize,
     /// Old passes tried a keyframe.
     pub passes: usize,
-    /// A fit is kept from this share of agreeing points,
+    /// A fit is kept from this many agreeing points, or from `few_inliers` of them when they
+    /// are `min_share` of the keyframe's points (a keyframe that sees little, as on a bench),
+    pub min_inliers: usize,
+    pub few_inliers: usize,
     pub min_share: f64,
+    /// with this share of the points that have an old surface near them agreeing,
+    pub min_agree: f64,
     /// with the weakest direction held at least this firmly,
     pub min_hold: f64,
     /// at most this RMS (m).
@@ -85,7 +90,10 @@ impl Default for LoopConfig {
             yaw_max: 8f64.to_radians(),
             target_stride: 3,
             passes: 2,
-            min_share: 0.5,
+            min_inliers: 800,
+            few_inliers: 300,
+            min_share: 0.25,
+            min_agree: 0.8,
             min_hold: 0.03,
             max_rms: 0.05,
             agree_within: 3,
@@ -249,10 +257,11 @@ pub fn accept(kfs: &[Keyframe], matches: &[Match], cfg: &LoopConfig) -> Vec<Verd
     let good: Vec<bool> = matches
         .iter()
         .map(|m| {
-            m.share >= cfg.min_share
+            (m.inliers >= cfg.min_inliers
+                || (m.inliers >= cfg.few_inliers && m.share >= cfg.min_share))
+                && m.inliers as f64 >= cfg.min_agree * m.matched as f64
                 && m.hold >= cfg.min_hold
                 && m.rms <= cfg.max_rms
-                && m.inliers >= 500
         })
         .collect();
     matches

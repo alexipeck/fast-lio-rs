@@ -213,6 +213,8 @@ pub struct Match {
     pub coarse: f64,
     /// Share of the fit's points within `inlier` of the old surface.
     pub share: f64,
+    /// Points of the fit with an old surface within 0.3 m, and those of them within `inlier`.
+    pub matched: usize,
     pub inliers: usize,
     /// RMS distance of those points from the surface (m).
     pub rms: f64,
@@ -368,6 +370,7 @@ fn search(
 struct Fit {
     fix: Pose,
     share: f64,
+    matched: usize,
     inliers: usize,
     rms: f64,
     hold: f64,
@@ -434,7 +437,7 @@ fn fit(src: &[V3], target: &Target, start: Pose, sensor: &Pose, cfg: &RegisterCo
     // The score, and how well the pose is held, in the new keyframe's own frame.
     let body = fix.mul(sensor);
     let to_body = body.inv();
-    let (mut inliers, mut sq) = (0usize, 0.0);
+    let (mut inliers, mut matched, mut sq) = (0usize, 0usize, 0.0);
     let mut info = [[0.0; 6]; 6];
     let mut nn = [[0.0; 3]; 3];
     for p in src {
@@ -449,6 +452,7 @@ fn fit(src: &[V3], target: &Target, start: Pose, sensor: &Pose, cfg: &RegisterCo
             nrm,
             sub(q, [f64::from(t[0]), f64::from(t[1]), f64::from(t[2])]),
         );
+        matched += 1;
         if r.abs() > cfg.inlier {
             continue;
         }
@@ -483,6 +487,7 @@ fn fit(src: &[V3], target: &Target, start: Pose, sensor: &Pose, cfg: &RegisterCo
     Fit {
         fix,
         share: inliers as f64 / n,
+        matched,
         inliers,
         rms: (sq / m).sqrt(),
         hold: sym_eig3(&nn).0[0],
@@ -523,7 +528,7 @@ pub fn register(
             t: add(sub(pivot, apply(&r, pivot)), shift),
         };
         let f = fit(&fine, target, start, &kf.pose, cfg);
-        if best.as_ref().is_none_or(|(_, b)| f.share > b.share) {
+        if best.as_ref().is_none_or(|(_, b)| f.inliers > b.inliers) {
             best = Some((score, f));
         }
     }
@@ -534,6 +539,7 @@ pub fn register(
             fix: f.fix,
             coarse,
             share: f.share,
+            matched: f.matched,
             inliers: f.inliers,
             rms: f.rms,
             hold: f.hold,
@@ -545,6 +551,7 @@ pub fn register(
             fix: Pose::IDENTITY,
             coarse: 0.0,
             share: 0.0,
+            matched: 0,
             inliers: 0,
             rms: 0.0,
             hold: 0.0,
