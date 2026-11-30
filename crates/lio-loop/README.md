@@ -58,6 +58,17 @@ such line is found, the best-voted circle of each slice is still used, trusted t
 scatter (9 cm): these keep the path tied together where straight trunks are few. The scores are
 read from the sightings on a straight trunk.
 
+**The drift check.** The solve runs only where the path shows drift. Before solving, the passes
+over each trunk in the solve are compared: how far apart two passes put it across the line of
+sight (median over the pairs), against how much one pass's sightings scatter. Above 3 times the
+scatter (`--drift-factor`) the path is solved; at or below it, or with fewer than 10 pairs, it is
+left exactly as the redetection step gave it. `--anchor always` solves regardless and `--anchor
+never` only reports. The reason: on a path with no drift left the solve moves the path by the
+sightings' own scatter and the trunks kept out of it end no closer (flight-1: 0.032 m to 0.040 m).
+The factor is placed from flight-1 with heading drift put in at six levels: at 3.2 times the solve
+breaks even at the median and gains at 90 %, at 5.8 times it halves the median gap. One flight,
+35 pairs; a recording with drift of its own has not been through it.
+
 What the pass does with the sightings:
 
 - **The sightings' offset along the line of sight is measured and taken out.** Passes that see a

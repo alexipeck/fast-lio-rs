@@ -20,7 +20,7 @@ const USAGE: &str = "lio-loop DUMP OUT [--withhold T0:T1]... [--no-loops] [--thr
       [--min-inliers 800] [--min-agree 0.8] [--min-hold 0.03] [--max-rms 0.05] [--passes 2] [--min-travel 15]
       [--trees QSM-STATS.csv --trunk-points FILE [--hold-out 4] [--min-dbh 0.07] [--merge 0.7]
        [--min-arc 90] [--trunk-inliers 40] [--sigma-ray 0.12] [--hold 0.3] [--pull 0.5]
-       [--straight 0.03] [--straight-slices 3]
+       [--straight 0.03] [--straight-slices 3] [--anchor check|always|never] [--drift-factor 3]
        [--inject-drift DEG-PER-M]]
 DUMP holds keyframes.bin and frames.tum (lio-sch16t --keyframes). --withhold leaves out every
 redetection with either keyframe between T0 and T1 (s from the first frame), to score a place
@@ -29,6 +29,9 @@ without its own loops. --no-loops solves with the odometry alone.
 without them) add the tree-anchor pass: the path is solved again with each trunk a landmark.
 Every --hold-out-th tree is fitted and scored but kept out of the solve (0: none). OUT then
 also holds base.tum (the path before the pass), fits.tsv, pairs.tsv and sections.tsv.
+The solve runs only where the path shows drift: where two passes put a trunk further apart,
+across the line of sight, than --drift-factor times the scatter within a pass (--anchor check).
+--anchor always solves whatever the trunks say, never only reports.
 --inject-drift is a test of the pass: the heading of the path before it is turned by that much
 (about the vertical) for every metre travelled and the redetections are dropped, then the trunks (sighted as before) are
 left to pull it back; the report says how far the drifted and the pulled-back paths lie
@@ -93,6 +96,15 @@ fn parse_args() -> Result<Args, String> {
             "--pull" => anchor.pull = number(value()?)?,
             "--straight" => anchor.straight = number(value()?)?,
             "--straight-slices" => anchor.straight_slices = number(value()?)? as usize,
+            "--anchor" => {
+                anchor.gate = match value()?.as_str() {
+                    "check" => anchor::Gate::Check,
+                    "always" => anchor::Gate::Always,
+                    "never" => anchor::Gate::Never,
+                    v => return Err(format!("--anchor takes check, always or never, not {v}")),
+                }
+            }
+            "--drift-factor" => anchor.gate_factor = number(value()?)?,
             "--inject-drift" => inject = number(value()?)?,
             "-h" | "--help" => return Err(String::new()),
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
@@ -183,6 +195,35 @@ fn report(label: &str, fits: &[Fit], kfs: &[Keyframe], poses: &[Pose], cfg: &Anc
     );
 }
 
+/// What the trunks say of a path's drift, and what the pass does about it.
+fn drift_line(label: &str, d: &anchor::Drift, cfg: &AnchorConfig) {
+    let far = d.far.map_or(String::new(), |(m, n)| {
+        format!(
+            "; {m:.3} m over the {n} pairs more than {:.0} s apart",
+            cfg.gate_far
+        )
+    });
+    let verdict = match (cfg.gate, d.run) {
+        (anchor::Gate::Always, _) => "solved whatever that says (--anchor always)".to_string(),
+        (anchor::Gate::Never, _) => "not solved (--anchor never)".to_string(),
+        (_, true) => format!("over {} times the scatter: solved", cfg.gate_factor),
+        (_, false) if d.pairs < cfg.gate_pairs => {
+            format!(
+                "fewer than {} pairs to judge by: left as it is",
+                cfg.gate_pairs
+            )
+        }
+        (_, false) => format!(
+            "within {} times the scatter: left as it is",
+            cfg.gate_factor
+        ),
+    };
+    eprintln!(
+        "drift check, {label}: two passes put a trunk {:.3} m apart across the line of sight (median, {} pairs){far}; a pass scatters {:.3} m; {verdict}",
+        d.gap, d.pairs, d.noise
+    );
+}
+
 /// The tree-anchor pass over the redetection step's result. Returns the keyframes' poses.
 fn anchor_pass(
     a: &Args,
@@ -237,6 +278,7 @@ fn anchor_pass(
         "the sightings' offset along the line of sight, taken out of every sighting: {:+.3} m {:+.4} m per metre of range",
         sol.offset[0], sol.offset[1]
     );
+    drift_line("the path", &sol.drift, &cfg);
     eprintln!("the trees in the solve:");
     report("before", &pick(&sol.before, false), kfs, start, &cfg);
     report("after ", &pick(&sol.after, false), kfs, &sol.poses, &cfg);
@@ -267,6 +309,12 @@ fn anchor_pass(
             sigma_loose: sol.sigma_loose,
             ..cfg
         };
+        // The test pulls the drifted path back whatever the check says of it, and reports both.
+        drift_line(
+            "the drifted path",
+            &anchor::drift(&sol.before, kfs, &drifted, &used, &weighed),
+            &cfg,
+        );
         let (pulled, marks, rounds) = anchor::settle(
             &drifted,
             &drifted,
