@@ -11,15 +11,21 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use lio_loop::keyframe::{read_keyframes, read_tum, write_tum};
+use lio_loop::anchor::{self, AnchorConfig, Fit, Tree};
+use lio_loop::keyframe::{Keyframe, read_keyframes, read_tum, write_tum};
 use lio_loop::math::{Pose, mul, sub, transpose};
-use lio_loop::{LoopConfig, Verdict, candidates, graph, run_jobs, solve};
+use lio_loop::{LoopConfig, Verdict, candidates, graph, kept_edges, run_jobs, solve};
 
 const USAGE: &str = "lio-loop DUMP OUT [--withhold T0:T1]... [--no-loops] [--threads N]
       [--min-inliers 800] [--min-agree 0.8] [--min-hold 0.03] [--max-rms 0.05] [--passes 2] [--min-travel 15]
+      [--trees QSM-STATS.csv --trunk-points FILE [--hold-out 4] [--min-dbh 0.07] [--merge 0.7]]
 DUMP holds keyframes.bin and frames.tum (lio-sch16t --keyframes). --withhold leaves out every
 redetection with either keyframe between T0 and T1 (s from the first frame), to score a place
-without its own loops. --no-loops solves with the odometry alone.";
+without its own loops. --no-loops solves with the odometry alone.
+--trees and --trunk-points (lio-sch16t --trunk-points, placed by this run's trajectory.tum
+without them) add the tree-anchor pass: the path is solved again with each trunk a landmark.
+Every --hold-out-th tree is fitted and scored but kept out of the solve (0: none). OUT then
+also holds base.tum (the path before the pass), fits.tsv, pairs.tsv and sections.tsv.";
 
 struct Args {
     dump: PathBuf,
@@ -27,12 +33,19 @@ struct Args {
     withhold: Vec<(f64, f64)>,
     no_loops: bool,
     cfg: LoopConfig,
+    trees: Option<PathBuf>,
+    trunk_points: Option<PathBuf>,
+    hold_out: usize,
+    min_dbh: f64,
+    merge: f64,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut cfg = LoopConfig::default();
     let mut withhold = Vec::new();
     let mut no_loops = false;
+    let (mut trees, mut trunk_points) = (None, None);
+    let (mut hold_out, mut min_dbh, mut merge) = (4usize, 0.07, 0.7);
     let mut positional = Vec::new();
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -57,6 +70,11 @@ fn parse_args() -> Result<Args, String> {
             "--max-rms" => cfg.max_rms = number(value()?)?,
             "--passes" => cfg.passes = number(value()?)? as usize,
             "--min-travel" => cfg.min_travel = number(value()?)?,
+            "--trees" => trees = Some(PathBuf::from(value()?)),
+            "--trunk-points" => trunk_points = Some(PathBuf::from(value()?)),
+            "--hold-out" => hold_out = number(value()?)? as usize,
+            "--min-dbh" => min_dbh = number(value()?)?,
+            "--merge" => merge = number(value()?)?,
             "-h" | "--help" => return Err(String::new()),
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             _ => positional.push(arg),
@@ -64,7 +82,15 @@ fn parse_args() -> Result<Args, String> {
     }
     let [dump, out] =
         <[String; 2]>::try_from(positional).map_err(|_| "need DUMP and OUT".to_string())?;
+    if trees.is_some() != trunk_points.is_some() {
+        return Err("--trees and --trunk-points go together".into());
+    }
     Ok(Args {
+        trees,
+        trunk_points,
+        hold_out,
+        min_dbh,
+        merge,
         dump: dump.into(),
         out: out.into(),
         withhold,
@@ -82,6 +108,201 @@ fn against(a: &Pose, b: &Pose) -> (f64, f64, f64) {
     }
     .angle();
     ((d[0] * d[0] + d[1] * d[1]).sqrt(), d[2], turn.to_degrees())
+}
+
+/// Every frame, carried by the keyframes either side of it.
+fn carry_frames(kfs: &[Keyframe], frames: &[(f64, Pose)], poses: &[Pose]) -> Vec<(f64, Pose)> {
+    let mut out = Vec::with_capacity(frames.len());
+    let mut k = 0;
+    for (t, f) in frames {
+        while k + 1 < kfs.len() && kfs[k + 1].t <= *t {
+            k += 1;
+        }
+        let n = (k + 1).min(kfs.len() - 1);
+        let u = if n == k || *t <= kfs[k].t {
+            0.0
+        } else {
+            ((t - kfs[k].t) / (kfs[n].t - kfs[k].t)).clamp(0.0, 1.0)
+        };
+        out.push((
+            *t,
+            graph::carry(f, &kfs[k].pose, &poses[k], &kfs[n].pose, &poses[n], u),
+        ));
+    }
+    out
+}
+
+fn quantile(v: &mut [f64], q: f64) -> f64 {
+    if v.is_empty() {
+        return f64::NAN;
+    }
+    v.sort_by(f64::total_cmp);
+    v[((v.len() - 1) as f64 * q).round() as usize]
+}
+
+/// One line of the pass's report: how far apart the passes over a trunk put its centre.
+fn report(label: &str, fits: &[Fit], kfs: &[Keyframe], poses: &[Pose], cfg: &AnchorConfig) {
+    let s = anchor::score(fits, kfs, poses, cfg);
+    let mut gaps: Vec<f64> = s.pairs.iter().map(anchor::Pair::gap).collect();
+    let mut ray: Vec<f64> = s.pairs.iter().filter_map(|p| p.along_ray).collect();
+    let mut within = s.within.clone();
+    eprintln!(
+        "  {label}: {} sightings; within a pass {:.3} m (median RMS); between passes {:.3} m median, {:.3} m at 90 % ({} pairs); along the line of sight {:+.3} m median ({} pairs)",
+        fits.len(),
+        quantile(&mut within, 0.5),
+        quantile(&mut gaps, 0.5),
+        quantile(&mut gaps, 0.9),
+        gaps.len(),
+        quantile(&mut ray, 0.5),
+        ray.len()
+    );
+}
+
+/// The tree-anchor pass over the redetection step's result. Returns the keyframes' poses.
+fn anchor_pass(
+    a: &Args,
+    kfs: &[Keyframe],
+    frames: &[(f64, Pose)],
+    start: &[Pose],
+    edges: &[graph::Edge],
+    trees: &std::path::Path,
+    points: &std::path::Path,
+) -> Result<Vec<Pose>, String> {
+    let io = |e: std::io::Error| e.to_string();
+    let began = Instant::now();
+    let cfg = AnchorConfig::default();
+    let trees: Vec<Tree> = anchor::read_trees(trees, a.min_dbh, a.merge).map_err(io)?;
+    let trunk = anchor::read_trunk_points(points).map_err(io)?;
+    let returns: usize = trunk.iter().map(|(_, p)| p.len()).sum();
+    let groups = anchor::group(kfs, frames, &trunk, &trees);
+    drop(trunk);
+    let held = |t: usize| a.hold_out > 0 && t % a.hold_out == a.hold_out - 1;
+    let used = |t: usize| !held(t);
+    let (radius, measured) = anchor::radii(&groups, &trees, kfs, start, &cfg);
+    eprintln!(
+        "tree anchors: {} trees ({} held out), {} returns near trunks in {} keyframe-tree groups; {} of {} slice radii measured here",
+        trees.len(),
+        (0..trees.len()).filter(|t| held(*t)).count(),
+        returns,
+        groups.len(),
+        measured,
+        trees.len() * anchor::SLICES
+    );
+    let sol = anchor::solve(
+        kfs,
+        start,
+        edges,
+        &groups,
+        &trees,
+        &radius,
+        &used,
+        &cfg,
+        &a.cfg.graph,
+    );
+    let pick = |fits: &[Fit], want_held: bool| -> Vec<Fit> {
+        fits.iter()
+            .filter(|f| held(f.tree) == want_held)
+            .copied()
+            .collect()
+    };
+    eprintln!("the trees in the solve:");
+    report("before", &pick(&sol.before, false), kfs, start, &cfg);
+    report("after ", &pick(&sol.after, false), kfs, &sol.poses, &cfg);
+    eprintln!("the trees held out of it:");
+    report("before", &pick(&sol.before, true), kfs, start, &cfg);
+    report("after ", &pick(&sol.after, true), kfs, &sol.poses, &cfg);
+    let mut across: Vec<f64> = start
+        .iter()
+        .zip(&sol.poses)
+        .map(|(p, q)| (q.t[0] - p.t[0]).hypot(q.t[1] - p.t[1]))
+        .collect();
+    let mut up: Vec<f64> = start
+        .iter()
+        .zip(&sol.poses)
+        .map(|(p, q)| (q.t[2] - p.t[2]).abs())
+        .collect();
+    let rounds: Vec<String> = sol.rounds.iter().map(|m| format!("{m:.4}")).collect();
+    eprintln!(
+        "{} landmarks, a sighting trusted to {:.3} m at best; rounds moved a keyframe at most {} m; against the start a keyframe moved {:.3} m across at the median, {:.3} m at most, and {:.3} m in height at most; {:.1} s",
+        sol.landmarks,
+        sol.sigma,
+        rounds.join(", "),
+        quantile(&mut across.clone(), 0.5),
+        quantile(&mut across, 1.0),
+        quantile(&mut up, 1.0),
+        began.elapsed().as_secs_f64()
+    );
+
+    anchor::write_fits(
+        &a.out.join("fits.tsv"),
+        &sol.after,
+        kfs,
+        &trees,
+        &radius,
+        start,
+        &sol.poses,
+        &held,
+    )
+    .map_err(io)?;
+    let mut w =
+        std::io::BufWriter::new(std::fs::File::create(a.out.join("pairs.tsv")).map_err(io)?);
+    writeln!(
+        w,
+        "when\ttree\tslice\theld\tt_a\tt_b\tdx\tdy\tgap\talong_ray"
+    )
+    .map_err(io)?;
+    for (when, fits, poses) in [
+        ("before", &sol.before, start),
+        ("after", &sol.after, &sol.poses[..]),
+    ] {
+        for p in anchor::score(fits, kfs, poses, &cfg).pairs {
+            writeln!(
+                w,
+                "{when}\t{}\t{}\t{}\t{:.1}\t{:.1}\t{:+.4}\t{:+.4}\t{:.4}\t{}",
+                trees[p.tree].id,
+                p.slice,
+                u8::from(held(p.tree)),
+                p.t[0] - frames[0].0,
+                p.t[1] - frames[0].0,
+                p.d[0],
+                p.d[1],
+                p.gap(),
+                p.along_ray.map_or(String::new(), |v| format!("{v:+.4}"))
+            )
+            .map_err(io)?;
+        }
+    }
+    w.flush().map_err(io)?;
+    // The held-out trunks' returns before and after, for drawing their cross-sections.
+    let mut w =
+        std::io::BufWriter::new(std::fs::File::create(a.out.join("sections.tsv")).map_err(io)?);
+    writeln!(
+        w,
+        "tree\tslice\tkeyframe\tt\tx_before\ty_before\tx_after\ty_after"
+    )
+    .map_err(io)?;
+    for g in groups.iter().filter(|g| held(g.tree)) {
+        for p in &g.points {
+            let p = [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])];
+            let (b, n) = (start[g.k].apply(p), sol.poses[g.k].apply(p));
+            if let Some(s @ 2) = anchor::slice_of(&trees[g.tree], b[2]) {
+                writeln!(
+                    w,
+                    "{}\t{s}\t{}\t{:.2}\t{:.3}\t{:.3}\t{:.3}\t{:.3}",
+                    trees[g.tree].id,
+                    g.k,
+                    kfs[g.k].t - frames[0].0,
+                    b[0],
+                    b[1],
+                    n[0],
+                    n[1]
+                )
+                .map_err(io)?;
+            }
+        }
+    }
+    w.flush().map_err(io)?;
+    Ok(sol.poses)
 }
 
 fn run(a: &Args) -> Result<(), String> {
@@ -164,40 +385,25 @@ fn run(a: &Args) -> Result<(), String> {
     }
     w.flush().map_err(io)?;
 
-    let new_kfs: Vec<(f64, Pose)> = kfs.iter().zip(&sol.poses).map(|(k, p)| (k.t, *p)).collect();
-    write_tum(&a.out.join("keyframes.tum"), &new_kfs).map_err(io)?;
-    // Every frame, carried by the keyframes either side of it.
-    let mut out = Vec::with_capacity(frames.len());
-    let mut k = 0;
-    for (t, f) in &frames {
-        while k + 1 < kfs.len() && kfs[k + 1].t <= *t {
-            k += 1;
-        }
-        let n = (k + 1).min(kfs.len() - 1);
-        let u = if n == k || *t <= kfs[k].t {
-            0.0
-        } else {
-            ((t - kfs[k].t) / (kfs[n].t - kfs[k].t)).clamp(0.0, 1.0)
-        };
-        out.push((
-            *t,
-            graph::carry(
-                f,
-                &kfs[k].pose,
-                &sol.poses[k],
-                &kfs[n].pose,
-                &sol.poses[n],
-                u,
-            ),
-        ));
-    }
-    write_tum(&a.out.join("trajectory.tum"), &out).map_err(io)?;
-
     let moved = kfs
         .iter()
         .zip(&sol.poses)
         .map(|(k, p)| graph::apart(&k.pose, p))
         .fold(0.0f64, f64::max);
+    let base = carry_frames(&kfs, &frames, &sol.poses);
+    let poses = match (&a.trees, &a.trunk_points) {
+        (Some(trees), Some(points)) => {
+            write_tum(&a.out.join("base.tum"), &base).map_err(io)?;
+            let edges = kept_edges(&kfs, &matches, &sol.verdicts, &a.cfg);
+            anchor_pass(a, &kfs, &frames, &sol.poses, &edges, trees, points)?
+        }
+        _ => sol.poses.clone(),
+    };
+    let new_kfs: Vec<(f64, Pose)> = kfs.iter().zip(&poses).map(|(k, p)| (k.t, *p)).collect();
+    write_tum(&a.out.join("keyframes.tum"), &new_kfs).map_err(io)?;
+    let out = carry_frames(&kfs, &frames, &poses);
+    write_tum(&a.out.join("trajectory.tum"), &out).map_err(io)?;
+
     eprintln!(
         "{} searches in {:.1} s: {} kept, {} poor fits, {} unconfirmed, {} withheld, {} dropped after the first solve; solve {:.1} s",
         matches.len(),
