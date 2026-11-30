@@ -38,7 +38,7 @@ const TAIL: usize = 26;
 const FUNC_SAFETY: usize = 17;
 const IMU: usize = 22;
 
-const FLAG_SEQ: u8 = 0x01;
+pub(crate) const FLAG_SEQ: u8 = 0x01;
 const FLAG_IMU: u8 = 0x02;
 const FLAG_FUNC_SAFETY: u8 = 0x04;
 const FLAG_SIGNATURE: u8 = 0x08;

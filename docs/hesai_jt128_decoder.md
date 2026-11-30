@@ -156,7 +156,7 @@ Source: `udp1_4_parser.h`, `ComputeXYZI`, constants `OTHER_BLOCK_NS_OFFSET{1,2}`
 - The last block fired 1.888 ms before the packet timestamp. Each earlier block steps back a further 111 µs, which matches one 0.4° azimuth step at 10 Hz (900 steps in 100 ms).
 - The SDK applies both terms **only when a firetimes file is loaded**. Without one, every point gets the packet time, and that shifts the whole cloud about 1.9 ms relative to the IMU. Keep the block term even without the file.
 - **Measured at 10 Hz** (`room-2.pcap`): one packet every 222.92 µs, so 111.46 µs per block, against the SDK's 111 µs.
-- **[verify] at 20 Hz:** the SDK hard-codes 111 µs whatever the motor speed.
+- **[verify] at 20 Hz:** the SDK hard-codes 111 µs whatever the motor speed. `DecoderStats::block_period_us` measures it from the packets' own times and `lio` prints it beside the assumed value, with a warning past 2 %: the first 20 Hz capture settles this. A synthetic 1,200 RPM stream (0.8° a block) is cut into 450-block frames 50 ms apart (`twenty_hertz_frames_are_one_turn`).
 
 ### 4.3 What FAST-LIO expects
 

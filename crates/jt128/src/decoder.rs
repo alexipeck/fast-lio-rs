@@ -88,7 +88,32 @@ pub struct DecoderStats {
     pub imu_samples: u64,
     /// IMU samples recovered from runs of identical values longer than one period.
     pub imu_samples_split: u64,
+    /// Sum of the packets' motor speed fields (0.1 RPM) over `packets` less the spin-up and
+    /// wake packets: see [`DecoderStats::spin_rpm`].
+    pub speed_sum: u64,
+    pub speed_packets: u64,
+    /// Time (µs) and firing blocks between packets that follow each other with no gap: see
+    /// [`DecoderStats::block_period_us`].
+    pub interval_us: u64,
+    pub interval_blocks: u64,
 }
+
+impl DecoderStats {
+    /// The mean motor speed the packets report (RPM): 600 at 10 Hz, 1,200 at 20 Hz.
+    pub fn spin_rpm(&self) -> Option<f64> {
+        (self.speed_packets > 0).then(|| self.speed_sum as f64 * 0.1 / self.speed_packets as f64)
+    }
+
+    /// The measured time between firing blocks (µs), from the packets' own timestamps. The
+    /// decoder places each block [`ASSUMED_BLOCK_US`] before the next, as Hesai's SDK does
+    /// whatever the spin rate; this is the check on that.
+    pub fn block_period_us(&self) -> Option<f64> {
+        (self.interval_blocks > 0).then(|| self.interval_us as f64 / self.interval_blocks as f64)
+    }
+}
+
+/// The block spacing the decoder assumes (µs): the SDK's `OTHER_BLOCK_NS_OFFSET2`.
+pub const ASSUMED_BLOCK_US: f64 = -BLOCK_NS_OFFSET2 as f64 * 1e-3;
 
 struct ChannelCalib {
     azimuth: i32,
@@ -138,6 +163,8 @@ pub struct Decoder {
     rotation_flag: i32,
     frame: Vec<(i64, Point)>,
     last_sequence: Option<u32>,
+    /// The last decoded packet's sequence number and time (µs), for the block spacing.
+    last_timed: Option<(u32, i64)>,
     imu_last: Option<(f64, [i16; 6], ImuSample)>,
     pub stats: DecoderStats,
 }
@@ -182,6 +209,7 @@ impl Decoder {
             rotation_flag: 0,
             frame: Vec::new(),
             last_sequence: None,
+            last_timed: None,
             imu_last: None,
             stats: DecoderStats::default(),
         }
@@ -205,7 +233,7 @@ impl Decoder {
         // While the motor spins up from standby, the blocks don't advance (both
         // read 0 on the captured unit, with one transitional packet at each
         // end). Those points have no valid geometry. A real block step is
-        // 0.4° at 10 Hz, so anything beyond 5° either way is rejected.
+        // 0.4° at 10 Hz and 0.8° at 20 Hz, so anything beyond 5° either way is rejected.
         let step = (i32::from(p.azimuth(1.min(p.block_num - 1))) - i32::from(p.azimuth(0)))
             .rem_euclid(36_000);
         if p.block_num >= 2 && !(1..=500).contains(&step) && !(35_500..36_000).contains(&step) {
@@ -229,6 +257,27 @@ impl Decoder {
             }
             self.wake_us = None;
         }
+
+        // The spin rate and the block spacing as the stream itself gives them. Nothing below
+        // depends on a rate: frames are cut where the azimuth passes the start, the
+        // firing-delay correction uses each packet's own motor speed, and FAST-LIO measures
+        // the frame length.
+        self.stats.speed_sum += u64::from(p.motor_speed_raw());
+        self.stats.speed_packets += 1;
+        let firings = (p.block_num
+            / if p.return_mode() < RETURN_MODE_MULTI {
+                1
+            } else {
+                2
+            }) as u64;
+        if let (Some((seq, t)), Some(now)) = (self.last_timed, p.sequence()) {
+            let dt = t_pkt_us - t;
+            if now == seq.wrapping_add(1) && (1..2_000).contains(&dt) {
+                self.stats.interval_us += dt as u64;
+                self.stats.interval_blocks += firings;
+            }
+        }
+        self.last_timed = p.sequence().map(|s| (s, t_pkt_us));
 
         let az = i32::from(p.azimuth(0));
         if self.need_split(az) {
@@ -418,6 +467,59 @@ mod tests {
         b[12 + block..14 + block].copy_from_slice(&(azimuth + 40).to_le_bytes());
         b[tail + 12] = 0x37;
         b
+    }
+
+    /// A packet of two blocks `step` apart (0.01°) at `rpm`, sequence number `seq` and time
+    /// `t_us` after 1 s: one return at 2 m on channel 0 of each block.
+    fn spinning(azimuth: u16, step: u16, rpm: u16, seq: u32, t_us: u32) -> Vec<u8> {
+        let block = 2 + CHANNELS * 3;
+        let tail = 12 + 2 * block + 4;
+        let mut b = packet_with(azimuth, 0, 500, crate::packet::FLAG_SEQ, &[]);
+        // The sequence number goes after the 26-byte tail.
+        b.splice(tail + 26..tail + 26, [0u8; 4]);
+        b[12 + block..14 + block].copy_from_slice(&((azimuth + step) % 36_000).to_le_bytes());
+        b[14 + block..16 + block].copy_from_slice(&500u16.to_le_bytes());
+        b[tail + 13..tail + 15].copy_from_slice(&(rpm * 10).to_le_bytes());
+        b[tail + 20] = 1;
+        b[tail + 21..tail + 25].copy_from_slice(&t_us.to_le_bytes());
+        b[tail + 26..tail + 30].copy_from_slice(&seq.to_le_bytes());
+        b
+    }
+
+    /// At 1,200 RPM the head turns 0.8° a block: a frame is still one turn, now 450 blocks in
+    /// 50 ms, and the statistics give the rate and the block spacing.
+    #[test]
+    fn twenty_hertz_frames_are_one_turn() {
+        for (rpm, step, per_turn) in [(600u16, 40u16, 900usize), (1200, 80, 450)] {
+            let mut dec = Decoder::new(&straight(), None, DecoderConfig::default());
+            let mut out = Vec::new();
+            let packets = per_turn / 2 * 3 + 10;
+            for k in 0..packets {
+                let az = ((k * 2 * usize::from(step)) % 36_000) as u16;
+                // 222 µs a packet: 111 µs a block, whatever the rate.
+                dec.push(&spinning(az, step, rpm, k as u32, k as u32 * 222), &mut out)
+                    .unwrap();
+            }
+            let frames: Vec<&Frame> = out
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Frame(f) => Some(f),
+                    Event::Imu(_) => None,
+                })
+                .collect();
+            assert!(frames.len() >= 3, "{rpm}: {} frames", frames.len());
+            // The first frame starts mid-stream; the next two are whole turns.
+            for f in &frames[1..3] {
+                assert_eq!(f.points.len(), per_turn, "{rpm}");
+            }
+            let period = frames[2].t0 - frames[1].t0;
+            assert!(
+                (period - 60.0 / f64::from(rpm)).abs() < 1e-3,
+                "{rpm}: {period}"
+            );
+            assert!((dec.stats.spin_rpm().unwrap() - f64::from(rpm)).abs() < 1e-9);
+            assert!((dec.stats.block_period_us().unwrap() - 111.0).abs() < 1e-9);
+        }
     }
 
     /// The points of one packet per head azimuth (0.01°), as one frame.

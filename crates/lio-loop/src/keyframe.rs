@@ -30,8 +30,9 @@ pub struct KeyframeConfig {
     pub turn: f64,
     /// or this long (s), whichever comes first.
     pub period: f64,
-    /// Frames gathered into one keyframe's cloud.
-    pub frames: usize,
+    /// The stretch of frames gathered into one keyframe's cloud (s): ten frames at 10 Hz,
+    /// twenty at 20 Hz.
+    pub window: f64,
     /// One point kept a cube of this side (m).
     pub voxel: f64,
     /// Every n-th point of a frame is offered.
@@ -44,7 +45,7 @@ impl Default for KeyframeConfig {
             step: 1.0,
             turn: 20f64.to_radians(),
             period: 10.0,
-            frames: 10,
+            window: 1.0,
             voxel: 0.15,
             stride: 3,
         }
@@ -59,7 +60,7 @@ pub fn cell_key(p: [f32; 3], cell: f32) -> u64 {
 
 pub struct KeyframeBuilder {
     cfg: KeyframeConfig,
-    recent: VecDeque<Vec<[f32; 3]>>,
+    recent: VecDeque<(f64, Vec<[f32; 3]>)>,
     last: Option<Pose>,
     last_key: Option<(f64, Pose)>,
     travel: f64,
@@ -90,13 +91,19 @@ impl KeyframeBuilder {
             self.travel += norm(sub(pose.t, prev.t));
         }
         self.last = Some(*pose);
-        if self.recent.len() == self.cfg.frames {
+        // Half a frame of slack at 20 Hz, so a frame exactly `window` old goes.
+        while self
+            .recent
+            .front()
+            .is_some_and(|(t0, _)| t - t0 > self.cfg.window - 0.025)
+        {
             self.recent.pop_front();
         }
         self.recent
-            .push_back(world.step_by(self.cfg.stride.max(1)).collect());
+            .push_back((t, world.step_by(self.cfg.stride.max(1)).collect()));
         let due = match &self.last_key {
-            None => self.recent.len() >= self.cfg.frames.min(5),
+            // The first keyframe once half a window is in.
+            None => t - self.recent[0].0 >= 0.4 * self.cfg.window,
             Some((tk, pk)) => {
                 let turned = Pose {
                     r: mul(&transpose(&pk.r), &pose.r),
@@ -117,7 +124,7 @@ impl KeyframeBuilder {
         let mut points = Vec::new();
         let cell = self.cfg.voxel as f32;
         // Newest frame first, so the cloud is as the sensor sees it now where frames differ.
-        for frame in self.recent.iter().rev() {
+        for (_, frame) in self.recent.iter().rev() {
             for &p in frame {
                 if seen.insert(cell_key(p, cell)) {
                     let b = inv.apply([f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]);
