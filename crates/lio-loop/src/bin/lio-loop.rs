@@ -225,7 +225,7 @@ fn anchor_pass(
             .collect()
     };
     eprintln!(
-        "the sensor's offset along the line of sight, taken out of every sighting: {:+.3} m {:+.4} m per metre of range",
+        "the sightings' offset along the line of sight, taken out of every sighting: {:+.3} m {:+.4} m per metre of range",
         sol.offset[0], sol.offset[1]
     );
     eprintln!("the trees in the solve:");
@@ -329,7 +329,7 @@ fn anchor_pass(
         "when\ttree\tslice\theld\tt_a\tt_b\tdx\tdy\tgap\talong_ray\trange"
     )
     .map_err(io)?;
-    // raw: at the start, before the sensor's offset was taken out of the sightings.
+    // raw: at the start, before the sightings' offset was taken out.
     for (when, pairs) in [
         ("raw", sol.raw.clone()),
         ("before", anchor::score(&sol.before, kfs, start, &cfg).pairs),

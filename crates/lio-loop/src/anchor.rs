@@ -302,15 +302,15 @@ pub struct AnchorConfig {
     pub sigma_point: f64,
     /// what a sighting is trusted to at best (m),
     pub sigma_floor: f64,
-    /// and the extra doubt along the line of sight (m). A trunk's returns are spread in depth
-    /// by the sensor (several centimetres within one turn), so a fitted centre lies too near
-    /// the sensor by about that; across the line of sight it does not. A sighting therefore
-    /// says where the trunk is across the ray, and little about how far.
+    /// and the extra doubt along the line of sight (m). The fitted centres lie too near the
+    /// sensor by several centimetres (branches in front of the bark, or the sensor's spread
+    /// in depth); across the line of sight they do not. A sighting therefore says where the
+    /// trunk is across the ray, and little about how far.
     pub sigma_ray: f64,
     /// Each landmark is held to where the first pass put it, this loosely (m).
     pub hold: f64,
     /// Every fitted centre is moved along its line of sight by −(`offset[0]` + `offset[1]` ×
-    /// range) m: the sensor's offset, which [`solve`] measures from the sightings themselves.
+    /// range) m: the sightings' common offset, which [`solve`] measures from them.
     pub offset: [f64; 2],
     /// A keyframe's sightings count as at most this many.
     pub keyframe_cap: f64,
@@ -974,10 +974,12 @@ pub fn score(fits: &[Fit], kfs: &[Keyframe], poses: &[Pose], cfg: &AnchorConfig)
     }
 }
 
-/// The sensor's offset of a fitted centre along the line of sight as `a + b × range` (m,
+/// The common offset of the fitted centres along the line of sight as `a + b × range` (m,
 /// positive: too far), by least squares over the pairs of passes that see a trunk from
 /// different sides, twice, the second time without the pairs far off the first line. Drift
-/// between two passes has no side it prefers, so what the pairs share is the sensor's.
+/// between two passes has no side it prefers, so what the pairs share is the sightings' own:
+/// returns in front of the bark (branches), or the sensor's spread in depth. Which is not
+/// established.
 pub fn ray_offset(pairs: &[Pair]) -> Option<[f64; 2]> {
     let mut use_: Vec<(f64, f64)> = pairs
         .iter()
@@ -1005,7 +1007,7 @@ pub fn ray_offset(pairs: &[Pair]) -> Option<[f64; 2]> {
 
 pub struct Solution {
     pub poses: Vec<Pose>,
-    /// The sensor's offset along the line of sight taken out of every sighting ([`ray_offset`]).
+    /// The sightings' offset along the line of sight taken out of every sighting ([`ray_offset`]).
     pub offset: [f64; 2],
     /// The pairs of passes at the start, before that offset was taken out.
     pub raw: Vec<Pair>,
@@ -1034,7 +1036,7 @@ pub fn solve(
     graph_cfg: &graph::GraphConfig,
 ) -> Solution {
     let odo: Vec<Pose> = kfs.iter().map(|k| k.pose).collect();
-    // The sensor's offset along the line of sight, from the trees in the solve.
+    // The sightings' offset along the line of sight, from the trees in the solve.
     let raw = score(&fits(groups, trees, radius, start, cfg), kfs, start, cfg).pairs;
     let own: Vec<Pair> = raw.iter().filter(|p| used(p.tree)).copied().collect();
     let offset = ray_offset(&own).unwrap_or([0.0; 2]);
