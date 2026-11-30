@@ -327,6 +327,23 @@ pub struct AnchorConfig {
     /// Rounds of fitting and solving stop when no keyframe moves this far (m), or at `rounds`.
     pub settle: f64,
     pub rounds: usize,
+    /// Whether the solve runs at all ([`drift`]),
+    pub gate: Gate,
+    /// by how many times the sightings' own scatter the passes over a trunk must lie apart,
+    pub gate_factor: f64,
+    /// judged from at least this many pairs of passes.
+    pub gate_pairs: usize,
+    /// Pairs of passes further apart in time than this (s) are also reported on their own.
+    pub gate_far: f64,
+}
+
+/// When the tree-anchor solve runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gate {
+    /// Only where the path shows drift ([`drift`]).
+    Check,
+    Always,
+    Never,
 }
 
 impl Default for AnchorConfig {
@@ -353,6 +370,10 @@ impl Default for AnchorConfig {
             pass_gap: 20.0,
             settle: 0.001,
             rounds: 10,
+            gate: Gate::Check,
+            gate_factor: 3.0,
+            gate_pairs: 10,
+            gate_far: 150.0,
         }
     }
 }
@@ -1126,8 +1147,66 @@ pub fn ray_offset(pairs: &[Pair]) -> Option<[f64; 2]> {
     line
 }
 
+/// What the trunks say of a path's drift, before anything is solved.
+#[derive(Clone, Copy, Debug)]
+pub struct Drift {
+    /// How far apart two passes put a trunk, across the line of sight (m, median over `pairs`).
+    pub gap: f64,
+    pub pairs: usize,
+    /// The same over the pairs more than `gate_far` apart in time, where there are any.
+    pub far: Option<(f64, usize)>,
+    /// A pass's own scatter across the line of sight (m, median RMS): what `gap` is with no
+    /// drift at all.
+    pub noise: f64,
+    /// Whether the solve should run: `gap` over `gate_factor` × `noise`, from enough pairs.
+    pub run: bool,
+}
+
+/// Whether the path at `poses` shows drift the trunks could take out: the gap between the passes
+/// over each trunk for which `used` holds, against the scatter within a pass. Read from the
+/// sightings on a straight trunk where there are any. A path whose passes agree to the
+/// sightings' own scatter is left alone: solving it moves it by that scatter and no nearer.
+pub fn drift(
+    sightings: &[Fit],
+    kfs: &[Keyframe],
+    poses: &[Pose],
+    used: &dyn Fn(usize) -> bool,
+    cfg: &AnchorConfig,
+) -> Drift {
+    let any_straight = sightings.iter().any(|f| f.straight);
+    let own: Vec<Fit> = sightings
+        .iter()
+        .filter(|f| used(f.tree) && (f.straight || !any_straight))
+        .copied()
+        .collect();
+    let mut s = score(&own, kfs, poses, cfg);
+    let mut all: Vec<f64> = s.pairs.iter().map(Pair::across).collect();
+    let mut far: Vec<f64> = s
+        .pairs
+        .iter()
+        .filter(|p| (p.t[1] - p.t[0]).abs() > cfg.gate_far)
+        .map(Pair::across)
+        .collect();
+    let gap = median(&mut all).unwrap_or(0.0);
+    let noise = median(&mut s.across).unwrap_or(f64::INFINITY);
+    let run = match cfg.gate {
+        Gate::Always => true,
+        Gate::Never => false,
+        Gate::Check => all.len() >= cfg.gate_pairs && gap > cfg.gate_factor * noise,
+    };
+    Drift {
+        gap,
+        pairs: all.len(),
+        far: median(&mut far).map(|m| (m, far.len())),
+        noise,
+        run,
+    }
+}
+
 pub struct Solution {
     pub poses: Vec<Pose>,
+    /// What the trunks said of the starting path, and with it whether the solve ran.
+    pub drift: Drift,
     /// The sightings' offset along the line of sight taken out of every sighting ([`ray_offset`]).
     pub offset: [f64; 2],
     /// The pairs of passes at the start, before that offset was taken out.
@@ -1143,7 +1222,8 @@ pub struct Solution {
     pub rounds: Vec<f64>,
 }
 
-/// The tree-anchor pass: finds every sighting at the poses `start`, then solves the graph of
+/// The tree-anchor pass: finds every sighting at the poses `start`, then (where [`drift`] says
+/// the path needs it) solves the graph of
 /// `edges` with the trunks of the trees for which `used` holds as landmarks, and again from
 /// the result (choosing each trunk's sightings afresh) until the keyframes settle.
 pub fn solve(
@@ -1188,9 +1268,15 @@ pub fn solve(
     // keyframe's own frame does not depend on where the keyframe is put, so the solve moves
     // the poses under one fixed set of sightings.
     let before = fits(groups, trees, radius, start, cfg);
-    let (poses, count, rounds) = settle(&odo, start, edges, &before, used, cfg, graph_cfg);
+    let drift = drift(&before, kfs, start, used, cfg);
+    let (poses, count, rounds) = if drift.run {
+        settle(&odo, start, edges, &before, used, cfg, graph_cfg)
+    } else {
+        (start.to_vec(), 0, Vec::new())
+    };
     Solution {
         poses,
+        drift,
         offset,
         raw,
         after: before.clone(),
