@@ -50,6 +50,14 @@ the points are never changed.
    the centre, then a fit), and solves the pose graph again with each slice of each trunk a
    landmark shared by its sightings. The sightings are found once, at the first pass's poses.
 
+How a trunk is told from what stands round it: a trunk is straight over a few metres of height and
+a branch is not. In each slice the three best-voted circles are candidates; a keyframe's sightings
+of a trunk are those within 3 cm of one straight line (leaning at most 15°) through at least three
+slices. They are trusted to their own scatter (flight-1: 3 cm across the line of sight). Where no
+such line is found, the best-voted circle of each slice is still used, trusted to its looser
+scatter (9 cm): these keep the path tied together where straight trunks are few. The scores are
+read from the sightings on a straight trunk.
+
 What the pass does with the sightings:
 
 - **The sightings' offset along the line of sight is measured and taken out.** Passes that see a

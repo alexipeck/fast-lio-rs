@@ -302,6 +302,8 @@ pub struct AnchorConfig {
     pub sigma_point: f64,
     /// what a sighting is trusted to at best (m),
     pub sigma_floor: f64,
+    /// the same for a sighting that is not on its trunk's straight line (0: as `sigma_floor`),
+    pub sigma_loose: f64,
     /// and the extra doubt along the line of sight (m). The fitted centres lie too near the
     /// sensor by several centimetres (branches in front of the bark, or the sensor's spread
     /// in depth); across the line of sight they do not. A sighting therefore says where the
@@ -316,6 +318,10 @@ pub struct AnchorConfig {
     pub keyframe_cap: f64,
     /// A sighting is pulled onto its trunk from at most this far (m).
     pub pull: f64,
+    /// A keyframe's sightings of a trunk must lie within this of one straight line (m),
+    pub straight: f64,
+    /// in at least this many slices (0: no such test, the best-voted candidate of each slice).
+    pub straight_slices: usize,
     /// A new pass over a tree after this long without a sighting (s).
     pub pass_gap: f64,
     /// Rounds of fitting and solving stop when no keyframe moves this far (m), or at `rounds`.
@@ -336,11 +342,14 @@ impl Default for AnchorConfig {
             min_arc: 90f64.to_radians(),
             sigma_point: 0.02,
             sigma_floor: 0.01,
+            sigma_loose: 0.0,
             sigma_ray: 0.12,
             hold: 0.3,
             offset: [0.0; 2],
             keyframe_cap: 12.0,
             pull: 0.5,
+            straight: 0.03,
+            straight_slices: 3,
             pass_gap: 20.0,
             settle: 0.001,
             rounds: 10,
@@ -557,8 +566,15 @@ const VOTE_CELL: f64 = 0.02;
 /// starts a fit of the circle. Kept when enough returns lie on the circle over a wide enough
 /// arc, on the sensor's side, with little inside it or cluttering its face.
 fn sight(p: &[P2], r: f64, sensor: P2, expect: P2, cfg: &AnchorConfig) -> Option<Sight> {
+    sights(p, r, sensor, expect, cfg).into_iter().next()
+}
+
+/// As [`sight`], every candidate: the three best-voted centres at least a radius (and 0.1 m)
+/// from each other, each fitted and tested, best-voted first. Which of them is the trunk is
+/// settled across the slices ([`straight`]).
+fn sights(p: &[P2], r: f64, sensor: P2, expect: P2, cfg: &AnchorConfig) -> Vec<Sight> {
     if p.len() < cfg.min_inliers {
-        return None;
+        return Vec::new();
     }
     let mut votes: HashMap<(i32, i32), u32> = HashMap::new();
     for q in p {
@@ -580,43 +596,117 @@ fn sight(p: &[P2], r: f64, sensor: P2, expect: P2, cfg: &AnchorConfig) -> Option
             }
         }
     }
-    // The most votes; of equals the smallest cell, so a run repeats.
-    let (cell, n) = votes
-        .iter()
-        .map(|(c, n)| (*c, *n))
-        .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))?;
-    if (n as usize) < cfg.min_inliers / 2 {
-        return None;
+    // Most votes first; of equals the smallest cell, so a run repeats.
+    let mut cells: Vec<((i32, i32), u32)> = votes.into_iter().collect();
+    cells.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let apart = r.max(0.1);
+    let mut starts: Vec<P2> = Vec::new();
+    for (cell, n) in cells {
+        if (n as usize) < cfg.min_inliers / 2 || starts.len() == 3 {
+            break;
+        }
+        let c = [
+            (f64::from(cell.0) + 0.5) * VOTE_CELL,
+            (f64::from(cell.1) + 0.5) * VOTE_CELL,
+        ];
+        if starts
+            .iter()
+            .all(|o| (o[0] - c[0]).hypot(o[1] - c[1]) >= apart)
+        {
+            starts.push(c);
+        }
     }
-    let start = [
-        (f64::from(cell.0) + 0.5) * VOTE_CELL,
-        (f64::from(cell.1) + 0.5) * VOTE_CELL,
-    ];
-    let (c, h, on, rms) = fit_fixed(p, r, start, 0.08, cfg.inlier)?;
-    let to = [c[0] - sensor[0], c[1] - sensor[1]];
-    let near = on
-        .iter()
-        .filter(|q| (q[0] - c[0]) * to[0] + (q[1] - c[1]) * to[1] < 0.0)
-        .count();
-    let (mut inside, mut about) = (0usize, 0usize);
-    for q in p {
-        let l = (q[0] - c[0]).hypot(q[1] - c[1]);
-        inside += usize::from(l < r - 0.05);
-        about += usize::from(l < r + 0.10);
+    let mut out: Vec<Sight> = Vec::new();
+    for start in starts {
+        let Some((c, h, on, rms)) = fit_fixed(p, r, start, 0.08, cfg.inlier) else {
+            continue;
+        };
+        if out
+            .iter()
+            .any(|o| (o.c[0] - c[0]).hypot(o.c[1] - c[1]) < 0.5 * apart)
+        {
+            continue;
+        }
+        let to = [c[0] - sensor[0], c[1] - sensor[1]];
+        let near = on
+            .iter()
+            .filter(|q| (q[0] - c[0]) * to[0] + (q[1] - c[1]) * to[1] < 0.0)
+            .count();
+        let (mut inside, mut about) = (0usize, 0usize);
+        for q in p {
+            let l = (q[0] - c[0]).hypot(q[1] - c[1]);
+            inside += usize::from(l < r - 0.05);
+            about += usize::from(l < r + 0.10);
+        }
+        let a = arc(&on, c);
+        if on.len() >= cfg.min_inliers
+            && a >= cfg.min_arc
+            && near * 10 >= on.len() * 8
+            && inside * 100 <= on.len() * 15
+            && on.len() as f64 >= cfg.min_share * about as f64
+        {
+            out.push(Sight {
+                c,
+                h,
+                on,
+                rms,
+                arc: a,
+            });
+        }
     }
-    let a = arc(&on, c);
-    (on.len() >= cfg.min_inliers
-        && a >= cfg.min_arc
-        && near * 10 >= on.len() * 8
-        && inside * 100 <= on.len() * 15
-        && on.len() as f64 >= cfg.min_share * about as f64)
-        .then_some(Sight {
-            c,
-            h,
-            on,
-            rms,
-            arc: a,
-        })
+    out
+}
+
+/// A trunk is straight over a few metres of height and a branch is not. Of the candidates of
+/// one keyframe in each slice (`found[slice]`, with the slices' middle heights `z`), keeps at
+/// most one a slice: those within `cfg.straight` of the straight line, leaning at most 15°,
+/// that the most slices have a candidate on (of equals the line they lie nearest to). None
+/// when fewer than `cfg.straight_slices` slices are on it.
+fn straight(found: &[Vec<Sight>], z: &[f64], cfg: &AnchorConfig) -> Vec<Option<usize>> {
+    let none = vec![None; found.len()];
+    let mut best: Option<(usize, f64, Vec<Option<usize>>)> = None;
+    for a in 0..found.len() {
+        for b in a + 1..found.len() {
+            for ca in &found[a] {
+                for cb in &found[b] {
+                    let dz = z[b] - z[a];
+                    let lean = [(cb.c[0] - ca.c[0]) / dz, (cb.c[1] - ca.c[1]) / dz];
+                    if lean[0].hypot(lean[1]) > 15f64.to_radians().tan() {
+                        continue;
+                    }
+                    let (mut pick, mut count, mut sum) = (none.clone(), 0usize, 0.0);
+                    for (s, list) in found.iter().enumerate() {
+                        let at = [
+                            ca.c[0] + lean[0] * (z[s] - z[a]),
+                            ca.c[1] + lean[1] * (z[s] - z[a]),
+                        ];
+                        let near = list
+                            .iter()
+                            .enumerate()
+                            .map(|(i, c)| ((c.c[0] - at[0]).hypot(c.c[1] - at[1]), i))
+                            .min_by(|x, y| x.0.total_cmp(&y.0));
+                        if let Some((d, i)) = near
+                            && d <= cfg.straight
+                        {
+                            pick[s] = Some(i);
+                            count += 1;
+                            sum += d;
+                        }
+                    }
+                    if best
+                        .as_ref()
+                        .is_none_or(|(n, e, _)| count > *n || (count == *n && sum < *e))
+                    {
+                        best = Some((count, sum, pick));
+                    }
+                }
+            }
+        }
+    }
+    match best {
+        Some((n, _, pick)) if n >= cfg.straight_slices => pick,
+        _ => none,
+    }
 }
 
 /// Runs `f` over `items` on every core, keeping the order.
@@ -730,6 +820,8 @@ pub struct Fit {
     pub view: P2,
     /// How far the centre is from the sensor, horizontally (m).
     pub range: f64,
+    /// On the straight line through the keyframe's sightings of this trunk ([`straight`]).
+    pub straight: bool,
     pub inliers: usize,
     pub arc: f64,
     pub rms: f64,
@@ -748,8 +840,21 @@ pub fn fits(
         let (tree, pose) = (&trees[g.tree], &poses[g.k]);
         let sensor = [pose.t[0], pose.t[1]];
         let mut out = Vec::new();
-        for (s, p) in slices(g, tree, pose).iter().enumerate() {
-            let Some(found) = sight(p, radius[g.tree][s], sensor, [tree.x, tree.y], cfg) else {
+        let found: Vec<Vec<Sight>> = slices(g, tree, pose)
+            .iter()
+            .enumerate()
+            .map(|(s, p)| sights(p, radius[g.tree][s], sensor, [tree.x, tree.y], cfg))
+            .collect();
+        let z: Vec<f64> = (0..SLICES).map(|s| slice_mid(tree, s)).collect();
+        let pick: Vec<Option<usize>> = if cfg.straight_slices == 0 {
+            found.iter().map(|l| (!l.is_empty()).then_some(0)).collect()
+        } else {
+            straight(&found, &z, cfg)
+        };
+        for (s, i) in pick.iter().enumerate() {
+            // Off the line, or with no line: the best-voted candidate, trusted less.
+            let on_line = i.is_some() && cfg.straight_slices > 0;
+            let Some(found) = i.map(|i| &found[s][i]).or(found[s].first()) else {
                 continue;
             };
             let (c, h) = (found.c, found.h);
@@ -770,7 +875,12 @@ pub fn fits(
             ]) else {
                 continue;
             };
-            let (f, b) = (cfg.sigma_floor.powi(2), cfg.sigma_ray.powi(2));
+            let floor = if on_line || cfg.sigma_loose <= 0.0 {
+                cfg.sigma_floor
+            } else {
+                cfg.sigma_loose
+            };
+            let (f, b) = (floor.powi(2), cfg.sigma_ray.powi(2));
             let Some(w) = inv2(&[
                 [
                     cov[0][0] + f + b * view[0] * view[0],
@@ -791,6 +901,7 @@ pub fn fits(
                 w,
                 view,
                 range,
+                straight: on_line,
                 inliers: found.on.len(),
                 arc: found.arc,
                 rms: found.rms,
@@ -892,6 +1003,16 @@ pub struct Pair {
 impl Pair {
     pub fn gap(&self) -> f64 {
         self.d[0].hypot(self.d[1])
+    }
+
+    /// The gap without its part along the difference of the two lines of sight (m): what no
+    /// offset of the centres along their lines of sight can explain. The whole gap where the
+    /// two views are too alike to tell.
+    pub fn across(&self) -> f64 {
+        match self.along_ray {
+            Some(a) => (self.d[0] - a * self.e[0]).hypot(self.d[1] - a * self.e[1]),
+            None => self.gap(),
+        }
     }
 }
 
@@ -1015,8 +1136,9 @@ pub struct Solution {
     pub before: Vec<Fit>,
     pub after: Vec<Fit>,
     pub landmarks: usize,
-    /// The sigma a sighting was trusted to at best (m).
+    /// The sigma a sighting was trusted to at best (m), on a straight trunk and off it.
     pub sigma: f64,
+    pub sigma_loose: f64,
     /// How far the keyframe that moved most moved in each round (m).
     pub rounds: Vec<f64>,
 }
@@ -1044,10 +1166,22 @@ pub fn solve(
     // What a sighting is worth is measured: the scatter of a pass's sightings of one trunk
     // across the line of sight, where drift plays no part, becomes the floor of every
     // sighting's sigma.
-    let mut across = score(&fits(groups, trees, radius, start, cfg), kfs, start, cfg).across;
-    let floor = median(&mut across).unwrap_or(cfg.sigma_floor);
+    // Measured apart for the sightings on a straight trunk and for the rest.
+    let found = fits(groups, trees, radius, start, cfg);
+    let floor_of = |want: bool| {
+        let part: Vec<Fit> = found
+            .iter()
+            .filter(|f| f.straight == want)
+            .copied()
+            .collect();
+        median(&mut score(&part, kfs, start, cfg).across)
+    };
+    let tight = floor_of(true)
+        .unwrap_or(cfg.sigma_floor)
+        .max(cfg.sigma_floor);
     let cfg = &AnchorConfig {
-        sigma_floor: cfg.sigma_floor.max(floor),
+        sigma_floor: tight,
+        sigma_loose: floor_of(false).unwrap_or(tight).max(tight),
         ..*cfg
     };
     // The sightings are found once, at the first pass's poses: a trunk's centre in its
@@ -1063,6 +1197,7 @@ pub fn solve(
         before,
         landmarks: count,
         sigma: cfg.sigma_floor,
+        sigma_loose: cfg.sigma_loose,
         rounds,
     }
 }
@@ -1116,13 +1251,13 @@ pub fn write_fits(
     let mut w = BufWriter::new(File::create(path)?);
     writeln!(
         w,
-        "tree\tslice\theld\tkeyframe\tt\tx_before\ty_before\tx_after\ty_after\tradius\tinliers\tarc_deg\trms"
+        "tree\tslice\theld\tkeyframe\tt\tx_before\ty_before\tx_after\ty_after\tradius\tinliers\tarc_deg\trms\tstraight"
     )?;
     for f in fits {
         let (p, q) = (a[f.k].apply(f.q), b[f.k].apply(f.q));
         writeln!(
             w,
-            "{}\t{}\t{}\t{}\t{:.3}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.0}\t{:.4}",
+            "{}\t{}\t{}\t{}\t{:.3}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.0}\t{:.4}\t{}",
             trees[f.tree].id,
             f.slice,
             u8::from(held(f.tree)),
@@ -1135,7 +1270,8 @@ pub fn write_fits(
             radius[f.tree][f.slice],
             f.inliers,
             f.arc.to_degrees(),
-            f.rms
+            f.rms,
+            u8::from(f.straight)
         )?;
     }
     w.flush()
