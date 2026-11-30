@@ -18,14 +18,20 @@ use lio_loop::{LoopConfig, Verdict, candidates, graph, kept_edges, run_jobs, sol
 
 const USAGE: &str = "lio-loop DUMP OUT [--withhold T0:T1]... [--no-loops] [--threads N]
       [--min-inliers 800] [--min-agree 0.8] [--min-hold 0.03] [--max-rms 0.05] [--passes 2] [--min-travel 15]
-      [--trees QSM-STATS.csv --trunk-points FILE [--hold-out 4] [--min-dbh 0.07] [--merge 0.7]]
+      [--trees QSM-STATS.csv --trunk-points FILE [--hold-out 4] [--min-dbh 0.07] [--merge 0.7]
+       [--min-arc 90] [--trunk-inliers 40] [--sigma-ray 0.12] [--hold 0.3] [--pull 0.5]
+       [--inject-drift DEG-PER-M]]
 DUMP holds keyframes.bin and frames.tum (lio-sch16t --keyframes). --withhold leaves out every
 redetection with either keyframe between T0 and T1 (s from the first frame), to score a place
 without its own loops. --no-loops solves with the odometry alone.
 --trees and --trunk-points (lio-sch16t --trunk-points, placed by this run's trajectory.tum
 without them) add the tree-anchor pass: the path is solved again with each trunk a landmark.
 Every --hold-out-th tree is fitted and scored but kept out of the solve (0: none). OUT then
-also holds base.tum (the path before the pass), fits.tsv, pairs.tsv and sections.tsv.";
+also holds base.tum (the path before the pass), fits.tsv, pairs.tsv and sections.tsv.
+--inject-drift is a test of the pass: the path before it is turned by that much for every
+metre travelled and the redetections are dropped, then the trunks (sighted as before) are
+left to pull it back; the report says how far the drifted and the pulled-back paths lie
+from the path before. Nothing of it is written to OUT.";
 
 struct Args {
     dump: PathBuf,
@@ -38,6 +44,8 @@ struct Args {
     hold_out: usize,
     min_dbh: f64,
     merge: f64,
+    anchor: AnchorConfig,
+    inject: f64,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -46,6 +54,8 @@ fn parse_args() -> Result<Args, String> {
     let mut no_loops = false;
     let (mut trees, mut trunk_points) = (None, None);
     let (mut hold_out, mut min_dbh, mut merge) = (4usize, 0.07, 0.7);
+    let mut anchor = AnchorConfig::default();
+    let mut inject = 0.0;
     let mut positional = Vec::new();
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -75,6 +85,12 @@ fn parse_args() -> Result<Args, String> {
             "--hold-out" => hold_out = number(value()?)? as usize,
             "--min-dbh" => min_dbh = number(value()?)?,
             "--merge" => merge = number(value()?)?,
+            "--min-arc" => anchor.min_arc = number(value()?)?.to_radians(),
+            "--trunk-inliers" => anchor.min_inliers = number(value()?)? as usize,
+            "--sigma-ray" => anchor.sigma_ray = number(value()?)?,
+            "--hold" => anchor.hold = number(value()?)?,
+            "--pull" => anchor.pull = number(value()?)?,
+            "--inject-drift" => inject = number(value()?)?,
             "-h" | "--help" => return Err(String::new()),
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             _ => positional.push(arg),
@@ -91,6 +107,8 @@ fn parse_args() -> Result<Args, String> {
         hold_out,
         min_dbh,
         merge,
+        anchor,
+        inject,
         dump: dump.into(),
         out: out.into(),
         withhold,
@@ -145,16 +163,17 @@ fn report(label: &str, fits: &[Fit], kfs: &[Keyframe], poses: &[Pose], cfg: &Anc
     let s = anchor::score(fits, kfs, poses, cfg);
     let mut gaps: Vec<f64> = s.pairs.iter().map(anchor::Pair::gap).collect();
     let mut ray: Vec<f64> = s.pairs.iter().filter_map(|p| p.along_ray).collect();
-    let mut within = s.within.clone();
+    let (mut within, mut across) = (s.within.clone(), s.across.clone());
     eprintln!(
-        "  {label}: {} sightings; within a pass {:.3} m (median RMS); between passes {:.3} m median, {:.3} m at 90 % ({} pairs); along the line of sight {:+.3} m median ({} pairs)",
+        "  {label}: {} sightings; within a pass {:.3} m, {:.3} m across the line of sight (median RMS); between passes {:.3} m median, {:.3} m at 90 % ({} pairs); along the line of sight {:+.3} m median ({} pairs)",
         fits.len(),
         quantile(&mut within, 0.5),
+        quantile(&mut across, 0.5),
         quantile(&mut gaps, 0.5),
         quantile(&mut gaps, 0.9),
         gaps.len(),
         quantile(&mut ray, 0.5),
-        ray.len()
+        ray.len(),
     );
 }
 
@@ -170,7 +189,7 @@ fn anchor_pass(
 ) -> Result<Vec<Pose>, String> {
     let io = |e: std::io::Error| e.to_string();
     let began = Instant::now();
-    let cfg = AnchorConfig::default();
+    let cfg = a.anchor;
     let trees: Vec<Tree> = anchor::read_trees(trees, a.min_dbh, a.merge).map_err(io)?;
     let trunk = anchor::read_trunk_points(points).map_err(io)?;
     let returns: usize = trunk.iter().map(|(_, p)| p.len()).sum();
@@ -205,12 +224,71 @@ fn anchor_pass(
             .copied()
             .collect()
     };
+    eprintln!(
+        "the sensor's offset along the line of sight, taken out of every sighting: {:+.3} m {:+.4} m per metre of range",
+        sol.offset[0], sol.offset[1]
+    );
     eprintln!("the trees in the solve:");
     report("before", &pick(&sol.before, false), kfs, start, &cfg);
     report("after ", &pick(&sol.after, false), kfs, &sol.poses, &cfg);
-    eprintln!("the trees held out of it:");
-    report("before", &pick(&sol.before, true), kfs, start, &cfg);
-    report("after ", &pick(&sol.after, true), kfs, &sol.poses, &cfg);
+    if (0..trees.len()).any(held) {
+        eprintln!("the trees held out of it:");
+        report("before", &pick(&sol.before, true), kfs, start, &cfg);
+        report("after ", &pick(&sol.after, true), kfs, &sol.poses, &cfg);
+    }
+    if a.inject != 0.0 {
+        // A drifted copy of the path: each step between keyframes turned a little more.
+        let mut drifted = vec![start[0]];
+        for k in 1..start.len() {
+            let step = start[k - 1].inv().mul(&start[k]);
+            let turn = Pose {
+                r: lio_loop::math::exp([
+                    0.0,
+                    0.0,
+                    (a.inject * lio_loop::math::norm(step.t)).to_radians(),
+                ]),
+                t: [0.0; 3],
+            };
+            drifted.push(drifted[k - 1].mul(&step).mul(&turn));
+        }
+        let chain = graph::odometry_edges(&drifted, &a.cfg.graph);
+        let weighed = AnchorConfig {
+            offset: sol.offset,
+            sigma_floor: sol.sigma,
+            ..cfg
+        };
+        let (pulled, marks, rounds) = anchor::settle(
+            &drifted,
+            &drifted,
+            &chain,
+            &sol.before,
+            &used,
+            &weighed,
+            &a.cfg.graph,
+        );
+        let off = |p: &[Pose]| -> Vec<f64> {
+            p.iter()
+                .zip(start)
+                .map(|(p, q)| (q.t[0] - p.t[0]).hypot(q.t[1] - p.t[1]))
+                .collect()
+        };
+        let (mut was, mut now) = (off(&drifted), off(&pulled));
+        eprintln!(
+            "injected drift of {} deg per metre, no redetections: the drifted path lies {:.3} m from the path before at the median, {:.3} m at 90 %, {:.3} m at most; pulled back by {} landmarks in {} rounds: {:.3} m, {:.3} m, {:.3} m",
+            a.inject,
+            quantile(&mut was.clone(), 0.5),
+            quantile(&mut was.clone(), 0.9),
+            quantile(&mut was, 1.0),
+            marks,
+            rounds.len(),
+            quantile(&mut now.clone(), 0.5),
+            quantile(&mut now.clone(), 0.9),
+            quantile(&mut now, 1.0),
+        );
+        eprintln!("  the trees held out of it, on the drifted path and pulled back:");
+        report("drifted", &pick(&sol.before, true), kfs, &drifted, &cfg);
+        report("pulled ", &pick(&sol.before, true), kfs, &pulled, &cfg);
+    }
     let mut across: Vec<f64> = start
         .iter()
         .zip(&sol.poses)
@@ -248,17 +326,22 @@ fn anchor_pass(
         std::io::BufWriter::new(std::fs::File::create(a.out.join("pairs.tsv")).map_err(io)?);
     writeln!(
         w,
-        "when\ttree\tslice\theld\tt_a\tt_b\tdx\tdy\tgap\talong_ray"
+        "when\ttree\tslice\theld\tt_a\tt_b\tdx\tdy\tgap\talong_ray\trange"
     )
     .map_err(io)?;
-    for (when, fits, poses) in [
-        ("before", &sol.before, start),
-        ("after", &sol.after, &sol.poses[..]),
+    // raw: at the start, before the sensor's offset was taken out of the sightings.
+    for (when, pairs) in [
+        ("raw", sol.raw.clone()),
+        ("before", anchor::score(&sol.before, kfs, start, &cfg).pairs),
+        (
+            "after",
+            anchor::score(&sol.after, kfs, &sol.poses, &cfg).pairs,
+        ),
     ] {
-        for p in anchor::score(fits, kfs, poses, &cfg).pairs {
+        for p in pairs {
             writeln!(
                 w,
-                "{when}\t{}\t{}\t{}\t{:.1}\t{:.1}\t{:+.4}\t{:+.4}\t{:.4}\t{}",
+                "{when}\t{}\t{}\t{}\t{:.1}\t{:.1}\t{:+.4}\t{:+.4}\t{:.4}\t{}\t{:.2}",
                 trees[p.tree].id,
                 p.slice,
                 u8::from(held(p.tree)),
@@ -267,7 +350,8 @@ fn anchor_pass(
                 p.d[0],
                 p.d[1],
                 p.gap(),
-                p.along_ray.map_or(String::new(), |v| format!("{v:+.4}"))
+                p.along_ray.map_or(String::new(), |v| format!("{v:+.4}")),
+                p.range
             )
             .map_err(io)?;
         }
