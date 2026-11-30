@@ -1,0 +1,1082 @@
+//! Tree anchors: a second pass over a recording, with the trees a first pass found.
+//!
+//! A trunk stands still. Each keyframe that sees one holds a piece of it in its own frame, and
+//! the pieces of one trunk must land on one centre. The points themselves are never changed:
+//! only the keyframes' poses move, so what is corrected is the path.
+//!
+//! 1. [`read_trees`]: the trees of the first pass's cloud (Arbor's `qsm-stats.csv`), those with
+//!    a measured stem. They are used only to say which returns belong to which trunk.
+//! 2. [`TrunkWriter`]: on a second run through the recording, the returns near each trunk, in
+//!    the sensor's frame of their frame.
+//! 3. [`group`]: those returns gathered by keyframe and tree, in the keyframe's frame.
+//! 4. [`radii`] and [`fits`]: in half-metre slices of height, a circle through each keyframe's
+//!    piece of the trunk. The radius is the tree's (the median over single sightings with a
+//!    wide arc); the centre is the sighting.
+//! 5. [`solve`]: the pose graph again, with each slice of each trunk a landmark shared by its
+//!    sightings ([`crate::graph::Landmark`]). Trunks hold a keyframe across and in heading; they
+//!    say nothing about height.
+//! 6. [`score`]: how far apart the passes over a trunk put its centre, also for trees kept out
+//!    of the solve.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::path::Path;
+
+use crate::graph::{self, Edge, Landmark, M2, PointObs, inv2};
+use crate::keyframe::Keyframe;
+use crate::math::{Pose, V3};
+
+/// A trunk's slices start this far below the tree's breast-height point (m),
+pub const BELOW: f64 = 0.8;
+/// end this far above it,
+pub const ABOVE: f64 = 2.2;
+/// and are this tall.
+pub const SLICE: f64 = 0.5;
+pub const SLICES: usize = 6;
+
+#[derive(Clone, Debug)]
+pub struct Tree {
+    /// Arbor's treeID.
+    pub id: u32,
+    /// The stem at breast height, in the first pass's world (m).
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub dbh: f64,
+}
+
+/// Arbor's `qsm-stats.csv`: the trees with a measured stem (an empty note) of at least
+/// `min_dbh`, thickest first. Of trees nearer each other than `merge` the thickest is kept: a
+/// trunk the first pass drew twice is one tree.
+pub fn read_trees(path: &Path, min_dbh: f64, merge: f64) -> io::Result<Vec<Tree>> {
+    let bad = |m: String| io::Error::new(io::ErrorKind::InvalidData, m);
+    let mut lines = BufReader::new(File::open(path)?).lines();
+    let head = lines
+        .next()
+        .ok_or_else(|| bad("empty tree table".into()))??;
+    let names: Vec<String> = head
+        .split(',')
+        .map(|s| s.trim().trim_matches('"').to_string())
+        .collect();
+    let col = |n: &str| {
+        names
+            .iter()
+            .position(|c| c == n)
+            .ok_or_else(|| bad(format!("tree table has no column {n}")))
+    };
+    let (id, x, y, z, dbh, note) = (
+        col("treeID")?,
+        col("X_bh")?,
+        col("Y_bh")?,
+        col("Z_bh")?,
+        col("DBH")?,
+        col("note")?,
+    );
+    let mut all = Vec::new();
+    for line in lines {
+        let line = line?;
+        let f: Vec<&str> = line
+            .split(',')
+            .map(|s| s.trim().trim_matches('"'))
+            .collect();
+        if f.len() < names.len() || !f[note].is_empty() {
+            continue;
+        }
+        let n = |k: usize| f[k].parse::<f64>().ok();
+        let (Some(i), Some(x), Some(y), Some(z), Some(d)) = (n(id), n(x), n(y), n(z), n(dbh))
+        else {
+            continue;
+        };
+        if d >= min_dbh {
+            all.push(Tree {
+                id: i as u32,
+                x,
+                y,
+                z,
+                dbh: d,
+            });
+        }
+    }
+    all.sort_by(|a, b| b.dbh.total_cmp(&a.dbh).then(a.id.cmp(&b.id)));
+    let mut kept: Vec<Tree> = Vec::new();
+    for t in all {
+        if kept.iter().all(|k| (k.x - t.x).hypot(k.y - t.y) >= merge) {
+            kept.push(t);
+        }
+    }
+    Ok(kept)
+}
+
+/// Finds the trunk a point belongs to.
+pub struct TreeIndex {
+    trees: Vec<Tree>,
+    cells: HashMap<(i32, i32), Vec<u32>>,
+    reach: f64,
+}
+
+const INDEX_CELL: f64 = 2.0;
+
+impl TreeIndex {
+    /// `reach`: how far outside a trunk's surface a point may lie and still be taken as its
+    /// (m): the drift allowed for.
+    pub fn new(trees: Vec<Tree>, reach: f64) -> TreeIndex {
+        let mut cells: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
+        for (i, t) in trees.iter().enumerate() {
+            let r = t.dbh / 2.0 + reach;
+            let cell = |v: f64| (v / INDEX_CELL).floor() as i32;
+            for cx in cell(t.x - r)..=cell(t.x + r) {
+                for cy in cell(t.y - r)..=cell(t.y + r) {
+                    cells.entry((cx, cy)).or_default().push(i as u32);
+                }
+            }
+        }
+        TreeIndex {
+            trees,
+            cells,
+            reach,
+        }
+    }
+
+    pub fn trees(&self) -> &[Tree] {
+        &self.trees
+    }
+
+    /// The nearest trunk within reach of `p` (the first pass's world), as an index.
+    pub fn nearest(&self, p: V3) -> Option<u32> {
+        let cell = |v: f64| (v / INDEX_CELL).floor() as i32;
+        let mut best: Option<(f64, u32)> = None;
+        for &i in self.cells.get(&(cell(p[0]), cell(p[1])))? {
+            let t = &self.trees[i as usize];
+            if p[2] < t.z - BELOW || p[2] >= t.z + ABOVE {
+                continue;
+            }
+            let d = (p[0] - t.x).hypot(p[1] - t.y) - t.dbh / 2.0;
+            if d <= self.reach && best.is_none_or(|(b, _)| d < b) {
+                best = Some((d, i));
+            }
+        }
+        best.map(|(_, i)| i)
+    }
+}
+
+pub const TRUNK_MAGIC: &[u8; 8] = b"LIOTRNK1";
+
+/// The returns near trunks, little-endian: the magic, then per frame a `u32` frame number (its
+/// line in `frames.tum`), a `u32` count and that many (`u32` treeID, `f32×3` point in the
+/// sensor's frame at the frame's pose).
+pub struct TrunkWriter<W: Write> {
+    w: W,
+}
+
+impl<W: Write> TrunkWriter<W> {
+    pub fn new(mut w: W) -> io::Result<Self> {
+        w.write_all(TRUNK_MAGIC)?;
+        Ok(Self { w })
+    }
+
+    pub fn frame(&mut self, frame: u32, points: &[(u32, [f32; 3])]) -> io::Result<()> {
+        if points.is_empty() {
+            return Ok(());
+        }
+        self.w.write_all(&frame.to_le_bytes())?;
+        self.w.write_all(&(points.len() as u32).to_le_bytes())?;
+        let mut buf = Vec::with_capacity(points.len() * 16);
+        for (tree, p) in points {
+            buf.extend_from_slice(&tree.to_le_bytes());
+            for v in p {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        self.w.write_all(&buf)
+    }
+
+    pub fn finish(mut self) -> io::Result<()> {
+        self.w.flush()
+    }
+}
+
+pub fn create_trunk_points(path: &Path) -> io::Result<TrunkWriter<BufWriter<File>>> {
+    TrunkWriter::new(BufWriter::with_capacity(1 << 20, File::create(path)?))
+}
+
+/// One frame's returns near trunks: (treeID, point in the sensor's frame).
+pub type TrunkFrame = (u32, Vec<(u32, [f32; 3])>);
+
+pub fn read_trunk_points(path: &Path) -> io::Result<Vec<TrunkFrame>> {
+    let mut r = BufReader::with_capacity(1 << 20, File::open(path)?);
+    let mut magic = [0u8; 8];
+    r.read_exact(&mut magic)?;
+    if &magic != TRUNK_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a trunk-points file",
+        ));
+    }
+    let mut out = Vec::new();
+    loop {
+        let mut head = [0u8; 8];
+        match r.read_exact(&mut head) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e),
+        }
+        let frame = u32::from_le_bytes(head[0..4].try_into().unwrap());
+        let n = u32::from_le_bytes(head[4..8].try_into().unwrap()) as usize;
+        let mut raw = vec![0u8; n * 16];
+        r.read_exact(&mut raw)?;
+        let points = raw
+            .chunks_exact(16)
+            .map(|c| {
+                (
+                    u32::from_le_bytes(c[0..4].try_into().unwrap()),
+                    [4, 8, 12].map(|o| f32::from_le_bytes(c[o..o + 4].try_into().unwrap())),
+                )
+            })
+            .collect();
+        out.push((frame, points));
+    }
+    Ok(out)
+}
+
+/// One keyframe's piece of one trunk: the returns in the keyframe's frame.
+#[derive(Clone, Debug)]
+pub struct Group {
+    pub k: usize,
+    /// Index into the tree list.
+    pub tree: usize,
+    pub points: Vec<[f32; 3]>,
+}
+
+/// Gathers the trunk returns by keyframe and tree. A frame goes to the keyframe nearest in
+/// time, carried there by the odometry between the two.
+pub fn group(
+    kfs: &[Keyframe],
+    frames: &[(f64, Pose)],
+    trunk: &[TrunkFrame],
+    trees: &[Tree],
+) -> Vec<Group> {
+    let by_id: HashMap<u32, usize> = trees.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
+    let mut map: BTreeMap<(usize, usize), Vec<[f32; 3]>> = BTreeMap::new();
+    let mut k = 0;
+    for (frame, points) in trunk {
+        let Some((t, pose)) = frames.get(*frame as usize) else {
+            continue;
+        };
+        while k + 1 < kfs.len() && (kfs[k + 1].t - t).abs() <= (kfs[k].t - t).abs() {
+            k += 1;
+        }
+        while k > 0 && (kfs[k - 1].t - t).abs() < (kfs[k].t - t).abs() {
+            k -= 1;
+        }
+        let carry = kfs[k].pose.inv().mul(pose);
+        for (id, p) in points {
+            let Some(&tree) = by_id.get(id) else { continue };
+            let q = carry.apply([f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]);
+            map.entry((k, tree))
+                .or_default()
+                .push([q[0] as f32, q[1] as f32, q[2] as f32]);
+        }
+    }
+    map.into_iter()
+        .map(|((k, tree), points)| Group { k, tree, points })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AnchorConfig {
+    /// A tree's radius is read from a pass of at most this long (s), laid together, with at
+    /// least this arc (rad), this many returns and at most this RMS (m).
+    pub radius_span: f64,
+    pub radius_arc: f64,
+    pub radius_points: usize,
+    pub radius_rms: f64,
+    /// A sighting needs this many returns on the circle (within `inlier` m),
+    pub min_inliers: usize,
+    pub inlier: f64,
+    /// that share of the slice's returns,
+    pub min_share: f64,
+    /// and this arc (rad).
+    pub min_arc: f64,
+    /// A return's noise (m), for a sighting's information,
+    pub sigma_point: f64,
+    /// what a sighting is trusted to at best (m),
+    pub sigma_floor: f64,
+    /// and the extra doubt along the line of sight (m): a wrong radius or a range error moves
+    /// the fitted centre along it.
+    pub sigma_ray: f64,
+    /// A keyframe's sightings count as at most this many.
+    pub keyframe_cap: f64,
+    /// A sighting is pulled onto its trunk from at most this far (m).
+    pub pull: f64,
+    /// A new pass over a tree after this long without a sighting (s).
+    pub pass_gap: f64,
+    /// Rounds of fitting and solving stop when no keyframe moves this far (m), or at `rounds`.
+    pub settle: f64,
+    pub rounds: usize,
+}
+
+impl Default for AnchorConfig {
+    fn default() -> Self {
+        Self {
+            radius_span: 15.0,
+            radius_arc: 120f64.to_radians(),
+            radius_points: 60,
+            radius_rms: 0.02,
+            min_inliers: 12,
+            inlier: 0.03,
+            min_share: 0.6,
+            min_arc: 40f64.to_radians(),
+            sigma_point: 0.02,
+            sigma_floor: 0.01,
+            sigma_ray: 0.02,
+            keyframe_cap: 12.0,
+            pull: 0.5,
+            pass_gap: 20.0,
+            settle: 0.001,
+            rounds: 10,
+        }
+    }
+}
+
+type P2 = [f64; 2];
+
+fn huber(e: f64, k: f64) -> f64 {
+    if e.abs() <= k { 1.0 } else { k / e.abs() }
+}
+
+/// A circle through `p` with centre and radius free: an algebraic start, then the distances to
+/// the circle (Huber, 2 cm) by Gauss-Newton. Returns the centre, the radius and the RMS.
+fn fit_free(p: &[P2]) -> Option<(P2, f64, f64)> {
+    let n = p.len() as f64;
+    let m = [
+        p.iter().map(|q| q[0]).sum::<f64>() / n,
+        p.iter().map(|q| q[1]).sum::<f64>() / n,
+    ];
+    // x² + y² = 2 a x + 2 b y + c about the mean.
+    let (mut sxx, mut sxy, mut syy, mut sxz, mut syz, mut sz) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    for q in p {
+        let (x, y) = (q[0] - m[0], q[1] - m[1]);
+        let z = x * x + y * y;
+        sxx += x * x;
+        sxy += x * y;
+        syy += y * y;
+        sxz += x * z;
+        syz += y * z;
+        sz += z;
+    }
+    let i = inv2(&[[sxx, sxy], [sxy, syy]])?;
+    let a = 0.5 * (i[0][0] * sxz + i[0][1] * syz);
+    let b = 0.5 * (i[1][0] * sxz + i[1][1] * syz);
+    let mut c = [m[0] + a, m[1] + b];
+    let mut r = (a * a + b * b + sz / n).max(0.0).sqrt();
+    for _ in 0..12 {
+        let (mut h, mut g) = ([[0.0; 3]; 3], [0.0; 3]);
+        for q in p {
+            let d = [q[0] - c[0], q[1] - c[1]];
+            let l = d[0].hypot(d[1]);
+            if l < 1e-6 {
+                continue;
+            }
+            let e = l - r;
+            let w = huber(e, 0.02);
+            let j = [-d[0] / l, -d[1] / l, -1.0];
+            for u in 0..3 {
+                g[u] += w * j[u] * e;
+                for v in 0..3 {
+                    h[u][v] += w * j[u] * j[v];
+                }
+            }
+        }
+        let s = solve3(&h, &g)?;
+        c = [c[0] - s[0], c[1] - s[1]];
+        r -= s[2];
+        if !(r > 0.0) || !r.is_finite() {
+            return None;
+        }
+        if s.iter().all(|v| v.abs() < 1e-5) {
+            break;
+        }
+    }
+    let ss: f64 = p
+        .iter()
+        .map(|q| ((q[0] - c[0]).hypot(q[1] - c[1]) - r).powi(2))
+        .sum();
+    Some((c, r, (ss / n).sqrt()))
+}
+
+fn solve3(h: &[[f64; 3]; 3], g: &[f64; 3]) -> Option<[f64; 3]> {
+    let mut a = [[0.0; 4]; 3];
+    for i in 0..3 {
+        a[i][..3].copy_from_slice(&h[i]);
+        a[i][3] = g[i];
+    }
+    for i in 0..3 {
+        let p = (i..3).max_by(|x, y| a[*x][i].abs().total_cmp(&a[*y][i].abs()))?;
+        a.swap(i, p);
+        if a[i][i].abs() < 1e-12 {
+            return None;
+        }
+        for r in 0..3 {
+            if r != i {
+                let f = a[r][i] / a[i][i];
+                for c in i..4 {
+                    a[r][c] -= f * a[i][c];
+                }
+            }
+        }
+    }
+    Some([a[0][3] / a[0][0], a[1][3] / a[1][1], a[2][3] / a[2][2]])
+}
+
+/// The arc the points cover about `c` (rad): the full turn less the widest empty gap.
+fn arc(p: &[P2], c: P2) -> f64 {
+    let mut a: Vec<f64> = p.iter().map(|q| (q[1] - c[1]).atan2(q[0] - c[0])).collect();
+    if a.len() < 2 {
+        return 0.0;
+    }
+    a.sort_by(f64::total_cmp);
+    let mut gap = a[0] + std::f64::consts::TAU - a[a.len() - 1];
+    for w in a.windows(2) {
+        gap = gap.max(w[1] - w[0]);
+    }
+    std::f64::consts::TAU - gap
+}
+
+/// A circle of radius `r` through `p`, from the centre `c`. Returns the centre, Σ n nᵀ over
+/// the returns on the circle, those returns and their RMS.
+fn fit_fixed(p: &[P2], r: f64, mut c: P2, cut: f64, inlier: f64) -> Option<(P2, M2, Vec<P2>, f64)> {
+    for _ in 0..15 {
+        let (mut h, mut g) = ([[0.0; 2]; 2], [0.0; 2]);
+        for q in p {
+            let d = [q[0] - c[0], q[1] - c[1]];
+            let l = d[0].hypot(d[1]);
+            if l < 1e-6 {
+                continue;
+            }
+            let e = l - r;
+            // Returns far off the circle are something else (a branch, the next stem).
+            let w = if e.abs() > cut { 0.0 } else { huber(e, 0.02) };
+            let n = [d[0] / l, d[1] / l];
+            for u in 0..2 {
+                g[u] += w * n[u] * e;
+                for v in 0..2 {
+                    h[u][v] += w * n[u] * n[v];
+                }
+            }
+        }
+        let i = inv2(&h)?;
+        let s = [
+            i[0][0] * g[0] + i[0][1] * g[1],
+            i[1][0] * g[0] + i[1][1] * g[1],
+        ];
+        c = [c[0] + s[0], c[1] + s[1]];
+        if s[0].abs() < 1e-5 && s[1].abs() < 1e-5 {
+            break;
+        }
+    }
+    let (mut h, mut on, mut ss) = ([[0.0; 2]; 2], Vec::new(), 0.0);
+    for q in p {
+        let d = [q[0] - c[0], q[1] - c[1]];
+        let l = d[0].hypot(d[1]);
+        let e = l - r;
+        if l < 1e-6 || e.abs() > inlier {
+            continue;
+        }
+        let n = [d[0] / l, d[1] / l];
+        for u in 0..2 {
+            for v in 0..2 {
+                h[u][v] += n[u] * n[v];
+            }
+        }
+        ss += e * e;
+        on.push(*q);
+    }
+    if on.is_empty() {
+        return None;
+    }
+    let rms = (ss / on.len() as f64).sqrt();
+    Some((c, h, on, rms))
+}
+
+/// The slice of a tree a world height falls in.
+pub fn slice_of(tree: &Tree, z: f64) -> Option<usize> {
+    let s = ((z - (tree.z - BELOW)) / SLICE).floor();
+    (s >= 0.0 && (s as usize) < SLICES).then_some(s as usize)
+}
+
+fn slice_mid(tree: &Tree, s: usize) -> f64 {
+    tree.z - BELOW + (s as f64 + 0.5) * SLICE
+}
+
+/// A group's returns in the world at `pose`, by slice (horizontal place only).
+fn slices(g: &Group, tree: &Tree, pose: &Pose) -> [Vec<P2>; SLICES] {
+    let mut out: [Vec<P2>; SLICES] = Default::default();
+    for p in &g.points {
+        let w = pose.apply([f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]);
+        if let Some(s) = slice_of(tree, w[2]) {
+            out[s].push([w[0], w[1]]);
+        }
+    }
+    out
+}
+
+fn median(v: &mut [f64]) -> Option<f64> {
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(f64::total_cmp);
+    Some(v[v.len() / 2])
+}
+
+/// A trunk found in one slice's returns.
+struct Sight {
+    c: P2,
+    /// Σ n nᵀ over the returns on the circle.
+    h: M2,
+    on: Vec<P2>,
+    rms: f64,
+    arc: f64,
+}
+
+const VOTE_CELL: f64 = 0.02;
+
+/// Finds the trunk of radius `r` in a slice's returns `p`, which also hold branches, brush and
+/// other stems. Each return lies on the face towards the sensor, so the centre is a radius
+/// behind it, in a direction within 70° of the line of sight: every return votes for those
+/// centres, and the best-voted one within `pull` of where the tree was mapped (`expect`)
+/// starts a fit of the circle. Kept when enough returns lie on the circle over a wide enough
+/// arc, on the sensor's side, with little inside it or cluttering its face.
+fn sight(p: &[P2], r: f64, sensor: P2, expect: P2, cfg: &AnchorConfig) -> Option<Sight> {
+    if p.len() < cfg.min_inliers {
+        return None;
+    }
+    let mut votes: HashMap<(i32, i32), u32> = HashMap::new();
+    for q in p {
+        let v = [sensor[0] - q[0], sensor[1] - q[1]];
+        let l = v[0].hypot(v[1]);
+        if l < 0.3 {
+            continue;
+        }
+        let base = v[1].atan2(v[0]);
+        for step in -14..=14 {
+            let a = base + f64::from(step) * 5f64.to_radians();
+            let c = [q[0] - r * a.cos(), q[1] - r * a.sin()];
+            if (c[0] - expect[0]).hypot(c[1] - expect[1]) <= cfg.pull + 0.1 {
+                let cell = (
+                    (c[0] / VOTE_CELL).floor() as i32,
+                    (c[1] / VOTE_CELL).floor() as i32,
+                );
+                *votes.entry(cell).or_default() += 1;
+            }
+        }
+    }
+    // The most votes; of equals the smallest cell, so a run repeats.
+    let (cell, n) = votes
+        .iter()
+        .map(|(c, n)| (*c, *n))
+        .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))?;
+    if (n as usize) < cfg.min_inliers / 2 {
+        return None;
+    }
+    let start = [
+        (f64::from(cell.0) + 0.5) * VOTE_CELL,
+        (f64::from(cell.1) + 0.5) * VOTE_CELL,
+    ];
+    let (c, h, on, rms) = fit_fixed(p, r, start, 0.08, cfg.inlier)?;
+    let to = [c[0] - sensor[0], c[1] - sensor[1]];
+    let near = on
+        .iter()
+        .filter(|q| (q[0] - c[0]) * to[0] + (q[1] - c[1]) * to[1] < 0.0)
+        .count();
+    let (mut inside, mut about) = (0usize, 0usize);
+    for q in p {
+        let l = (q[0] - c[0]).hypot(q[1] - c[1]);
+        inside += usize::from(l < r - 0.05);
+        about += usize::from(l < r + 0.10);
+    }
+    let a = arc(&on, c);
+    (on.len() >= cfg.min_inliers
+        && a >= cfg.min_arc
+        && near * 10 >= on.len() * 8
+        && inside * 100 <= on.len() * 15
+        && on.len() as f64 >= cfg.min_share * about as f64)
+        .then_some(Sight {
+            c,
+            h,
+            on,
+            rms,
+            arc: a,
+        })
+}
+
+/// Runs `f` over `items` on every core, keeping the order.
+fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let chunk = items.len().div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .chunks(chunk)
+            .map(|c| scope.spawn(|| c.iter().map(&f).collect::<Vec<R>>()))
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("a fitting thread panicked"))
+            .collect()
+    })
+}
+
+/// Each tree's radius in each slice (m), and how many of them were measured here (the rest
+/// are the tree's other slices' median, or Arbor's DBH). A radius is the median over passes:
+/// the returns on the trunk in one pass's sightings (a few seconds, in which drift is
+/// millimetres) laid together and a free circle fitted, kept when the arc is wide. Passes are
+/// never laid on each other, which drift would smear. Done twice, the second time finding the
+/// trunk with the first's radii.
+pub fn radii(
+    groups: &[Group],
+    trees: &[Tree],
+    kfs: &[Keyframe],
+    poses: &[Pose],
+    cfg: &AnchorConfig,
+) -> (Vec<[f64; SLICES]>, usize) {
+    let mut by_tree: Vec<Vec<&Group>> = vec![Vec::new(); trees.len()];
+    for g in groups {
+        by_tree[g.tree].push(g);
+    }
+    for list in &mut by_tree {
+        list.sort_by_key(|g| g.k);
+    }
+    let work: Vec<(&Tree, &Vec<&Group>)> = trees.iter().zip(&by_tree).collect();
+    let mut radius: Vec<[f64; SLICES]> = trees.iter().map(|t| [t.dbh / 2.0; SLICES]).collect();
+    let mut measured = 0;
+    for _ in 0..2 {
+        let found = in_parallel(&work, |(tree, list)| {
+            let now = radius[list.first().map_or(0, |g| g.tree)];
+            let mut seen: [Vec<f64>; SLICES] = Default::default();
+            let mut i = 0;
+            while i < list.len() {
+                // A pass: sightings without a long gap, cut at `radius_span`.
+                let mut j = i + 1;
+                while j < list.len()
+                    && kfs[list[j].k].t - kfs[list[j - 1].k].t <= cfg.pass_gap
+                    && kfs[list[j].k].t - kfs[list[i].k].t <= cfg.radius_span
+                {
+                    j += 1;
+                }
+                let mut laid: [Vec<P2>; SLICES] = Default::default();
+                for g in &list[i..j] {
+                    let pose = &poses[g.k];
+                    for (s, p) in slices(g, tree, pose).iter().enumerate() {
+                        let sensor = [pose.t[0], pose.t[1]];
+                        if let Some(found) = sight(p, now[s], sensor, [tree.x, tree.y], cfg) {
+                            laid[s].extend(found.on);
+                        }
+                    }
+                }
+                for (s, p) in laid.iter().enumerate() {
+                    if p.len() < cfg.radius_points {
+                        continue;
+                    }
+                    let Some((c, r, rms)) = fit_free(p) else {
+                        continue;
+                    };
+                    if rms <= cfg.radius_rms
+                        && (0.5 * now[s]..=1.6 * now[s] + 0.02).contains(&r)
+                        && arc(p, c) >= cfg.radius_arc
+                    {
+                        seen[s].push(r);
+                    }
+                }
+                i = j;
+            }
+            let own: Vec<Option<f64>> = seen.iter_mut().map(|v| median(v)).collect();
+            let mut all: Vec<f64> = own.iter().flatten().copied().collect();
+            (own, median(&mut all))
+        });
+        measured = 0;
+        for ((own, fallback), (r, tree)) in found.iter().zip(radius.iter_mut().zip(trees)) {
+            measured += own.iter().flatten().count();
+            *r = [fallback.unwrap_or(tree.dbh / 2.0); SLICES];
+            for (s, v) in own.iter().enumerate() {
+                if let Some(v) = v {
+                    r[s] = *v;
+                }
+            }
+        }
+    }
+    (radius, measured)
+}
+
+/// One keyframe's sighting of one slice of one trunk.
+#[derive(Clone, Copy, Debug)]
+pub struct Fit {
+    pub k: usize,
+    pub tree: usize,
+    pub slice: usize,
+    /// The trunk's centre in the keyframe's frame, at the slice's middle height.
+    pub q: V3,
+    /// Its information in the world's horizontal plane.
+    pub w: M2,
+    /// The unit vector from the sensor to the centre, horizontal.
+    pub view: P2,
+    pub inliers: usize,
+    pub arc: f64,
+    pub rms: f64,
+}
+
+/// Every sighting at the poses given: the trunk found in each keyframe's returns in each
+/// slice ([`sight`]), with the tree's radius.
+pub fn fits(
+    groups: &[Group],
+    trees: &[Tree],
+    radius: &[[f64; SLICES]],
+    poses: &[Pose],
+    cfg: &AnchorConfig,
+) -> Vec<Fit> {
+    let per_group = in_parallel(groups, |g| {
+        let (tree, pose) = (&trees[g.tree], &poses[g.k]);
+        let sensor = [pose.t[0], pose.t[1]];
+        let mut out = Vec::new();
+        for (s, p) in slices(g, tree, pose).iter().enumerate() {
+            let Some(found) = sight(p, radius[g.tree][s], sensor, [tree.x, tree.y], cfg) else {
+                continue;
+            };
+            let (c, h) = (found.c, found.h);
+            let to = [c[0] - sensor[0], c[1] - sensor[1]];
+            let range = to[0].hypot(to[1]);
+            if range < 0.3 {
+                continue;
+            }
+            let view = [to[0] / range, to[1] / range];
+            // Covariance: the fit's, a floor, and the doubt along the line of sight.
+            let scale = 1.0 / (cfg.sigma_point * cfg.sigma_point);
+            let Some(cov) = inv2(&[
+                [h[0][0] * scale, h[0][1] * scale],
+                [h[1][0] * scale, h[1][1] * scale],
+            ]) else {
+                continue;
+            };
+            let (f, b) = (cfg.sigma_floor.powi(2), cfg.sigma_ray.powi(2));
+            let Some(w) = inv2(&[
+                [
+                    cov[0][0] + f + b * view[0] * view[0],
+                    cov[0][1] + b * view[0] * view[1],
+                ],
+                [
+                    cov[1][0] + b * view[1] * view[0],
+                    cov[1][1] + f + b * view[1] * view[1],
+                ],
+            ]) else {
+                continue;
+            };
+            out.push(Fit {
+                k: g.k,
+                tree: g.tree,
+                slice: s,
+                q: pose.inv().apply([c[0], c[1], slice_mid(tree, s)]),
+                w,
+                view,
+                inliers: found.on.len(),
+                arc: found.arc,
+                rms: found.rms,
+            });
+        }
+        out
+    });
+    per_group.into_iter().flatten().collect()
+}
+
+/// The landmarks of the sightings for which `used(tree)` holds: one a slice of a trunk, with
+/// a keyframe's sightings scaled so that they count as at most `keyframe_cap`. A sighting
+/// further than `pull` from where most of its trunk's sightings put the centre (their median,
+/// at `poses`) is left out: it is another stem, or more drift than this pass corrects.
+pub fn landmarks(
+    fits: &[Fit],
+    poses: &[Pose],
+    used: &dyn Fn(usize) -> bool,
+    cfg: &AnchorConfig,
+) -> Vec<Landmark> {
+    let mut by: BTreeMap<(usize, usize), Vec<&Fit>> = BTreeMap::new();
+    for f in fits.iter().filter(|f| used(f.tree)) {
+        by.entry((f.tree, f.slice)).or_default().push(f);
+    }
+    let mut kept: Vec<Vec<&Fit>> = Vec::new();
+    for list in by.into_values() {
+        let c: Vec<V3> = list.iter().map(|f| poses[f.k].apply(f.q)).collect();
+        let mid = |axis: usize| median(&mut c.iter().map(|v| v[axis]).collect::<Vec<f64>>());
+        let (Some(mx), Some(my)) = (mid(0), mid(1)) else {
+            continue;
+        };
+        let near: Vec<&Fit> = list
+            .iter()
+            .zip(&c)
+            .filter(|(_, v)| (v[0] - mx).hypot(v[1] - my) <= cfg.pull)
+            .map(|(f, _)| *f)
+            .collect();
+        if near.len() >= 2 {
+            kept.push(near);
+        }
+    }
+    let mut count: HashMap<usize, f64> = HashMap::new();
+    for f in kept.iter().flatten() {
+        *count.entry(f.k).or_default() += 1.0;
+    }
+    kept.iter()
+        .map(|list| Landmark {
+            obs: list
+                .iter()
+                .map(|f| {
+                    let s = (cfg.keyframe_cap / count[&f.k]).min(1.0);
+                    PointObs {
+                        k: f.k,
+                        q: f.q,
+                        w: [
+                            [s * f.w[0][0], s * f.w[0][1]],
+                            [s * f.w[1][0], s * f.w[1][1]],
+                        ],
+                    }
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+/// Two passes over one slice of one trunk.
+#[derive(Clone, Copy, Debug)]
+pub struct Pair {
+    pub tree: usize,
+    pub slice: usize,
+    /// The passes' middle times (s, sensor clock).
+    pub t: [f64; 2],
+    /// The second pass's centre less the first's (m).
+    pub d: P2,
+    /// The part of `d` a shift of every centre along its line of sight would explain (m,
+    /// positive: centres lie too far from the sensor), where the two views differ enough.
+    pub along_ray: Option<f64>,
+}
+
+impl Pair {
+    pub fn gap(&self) -> f64 {
+        self.d[0].hypot(self.d[1])
+    }
+}
+
+pub struct Score {
+    /// Per pass with three or more sightings: the RMS distance of its sightings' centres from
+    /// their mean (m). What a sighting is worth, drift apart.
+    pub within: Vec<f64>,
+    pub pairs: Vec<Pair>,
+}
+
+/// How the sightings of each slice of each trunk agree at the poses given.
+pub fn score(fits: &[Fit], kfs: &[Keyframe], poses: &[Pose], cfg: &AnchorConfig) -> Score {
+    let mut by: BTreeMap<(usize, usize), Vec<&Fit>> = BTreeMap::new();
+    for f in fits {
+        by.entry((f.tree, f.slice)).or_default().push(f);
+    }
+    let (mut within, mut pairs) = (Vec::new(), Vec::new());
+    for ((tree, slice), mut list) in by {
+        list.sort_by_key(|f| f.k);
+        let mut passes: Vec<Vec<&Fit>> = Vec::new();
+        for f in list {
+            match passes.last_mut() {
+                Some(p) if kfs[f.k].t - kfs[p[p.len() - 1].k].t <= cfg.pass_gap => p.push(f),
+                _ => passes.push(vec![f]),
+            }
+        }
+        // (middle time, mean centre, mean view) of each pass with two or more sightings.
+        let mut means = Vec::new();
+        for p in passes.iter().filter(|p| p.len() >= 2) {
+            let n = p.len() as f64;
+            let c: Vec<V3> = p.iter().map(|f| poses[f.k].apply(f.q)).collect();
+            let m = [
+                c.iter().map(|v| v[0]).sum::<f64>() / n,
+                c.iter().map(|v| v[1]).sum::<f64>() / n,
+            ];
+            if p.len() >= 3 {
+                let ss: f64 = c
+                    .iter()
+                    .map(|v| (v[0] - m[0]).powi(2) + (v[1] - m[1]).powi(2))
+                    .sum();
+                within.push((ss / n).sqrt());
+            }
+            let v = [
+                p.iter().map(|f| f.view[0]).sum::<f64>() / n,
+                p.iter().map(|f| f.view[1]).sum::<f64>() / n,
+            ];
+            let t = p.iter().map(|f| kfs[f.k].t).sum::<f64>() / n;
+            means.push((t, m, v));
+        }
+        for a in 0..means.len() {
+            for b in a + 1..means.len() {
+                let d = [means[b].1[0] - means[a].1[0], means[b].1[1] - means[a].1[1]];
+                let e = [means[b].2[0] - means[a].2[0], means[b].2[1] - means[a].2[1]];
+                let e2 = e[0] * e[0] + e[1] * e[1];
+                pairs.push(Pair {
+                    tree,
+                    slice,
+                    t: [means[a].0, means[b].0],
+                    d,
+                    along_ray: (e2 > 0.5).then(|| (d[0] * e[0] + d[1] * e[1]) / e2),
+                });
+            }
+        }
+    }
+    Score { within, pairs }
+}
+
+pub struct Solution {
+    pub poses: Vec<Pose>,
+    /// The sightings at the poses the pass started from, and at those it ended on.
+    pub before: Vec<Fit>,
+    pub after: Vec<Fit>,
+    pub landmarks: usize,
+    /// The sigma a sighting was trusted to at best (m).
+    pub sigma: f64,
+    /// How far the keyframe that moved most moved in each round (m).
+    pub rounds: Vec<f64>,
+}
+
+/// The tree-anchor pass: from the poses `start`, fits every sighting, solves the graph of
+/// `edges` with the trunks of the trees for which `used` holds as landmarks, and again from
+/// the result until the keyframes settle.
+pub fn solve(
+    kfs: &[Keyframe],
+    start: &[Pose],
+    edges: &[Edge],
+    groups: &[Group],
+    trees: &[Tree],
+    radius: &[[f64; SLICES]],
+    used: &dyn Fn(usize) -> bool,
+    cfg: &AnchorConfig,
+    graph_cfg: &graph::GraphConfig,
+) -> Solution {
+    let odo: Vec<Pose> = kfs.iter().map(|k| k.pose).collect();
+    // What a sighting is worth is measured: the scatter of a pass's sightings of one trunk,
+    // where drift plays no part, becomes the floor of every sighting's sigma.
+    let mut within = score(&fits(groups, trees, radius, start, cfg), kfs, start, cfg).within;
+    let floor = median(&mut within).unwrap_or(cfg.sigma_floor);
+    let cfg = &AnchorConfig {
+        sigma_floor: cfg.sigma_floor.max(floor),
+        ..*cfg
+    };
+    let before = fits(groups, trees, radius, start, cfg);
+    let mut poses = start.to_vec();
+    let mut now = before.clone();
+    let (mut rounds, mut count) = (Vec::new(), 0);
+    for _ in 0..cfg.rounds {
+        let marks = landmarks(&now, &poses, used, cfg);
+        count = marks.len();
+        let next = graph::solve_from(&odo, &poses, edges, &marks, graph_cfg);
+        let moved = poses
+            .iter()
+            .zip(&next)
+            .map(|(a, b)| graph::apart(a, b))
+            .fold(0.0f64, f64::max);
+        poses = next;
+        now = fits(groups, trees, radius, &poses, cfg);
+        rounds.push(moved);
+        if moved < cfg.settle {
+            break;
+        }
+    }
+    Solution {
+        poses,
+        before,
+        after: now,
+        landmarks: count,
+        sigma: cfg.sigma_floor,
+        rounds,
+    }
+}
+
+/// A plain table of the sightings, for figures: tree, slice, keyframe, time, the centre at
+/// `a` and at `b`, the radius and the fit's quality.
+pub fn write_fits(
+    path: &Path,
+    fits: &[Fit],
+    kfs: &[Keyframe],
+    trees: &[Tree],
+    radius: &[[f64; SLICES]],
+    a: &[Pose],
+    b: &[Pose],
+    held: &dyn Fn(usize) -> bool,
+) -> io::Result<()> {
+    let mut w = BufWriter::new(File::create(path)?);
+    writeln!(
+        w,
+        "tree\tslice\theld\tkeyframe\tt\tx_before\ty_before\tx_after\ty_after\tradius\tinliers\tarc_deg\trms"
+    )?;
+    for f in fits {
+        let (p, q) = (a[f.k].apply(f.q), b[f.k].apply(f.q));
+        writeln!(
+            w,
+            "{}\t{}\t{}\t{}\t{:.3}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.0}\t{:.4}",
+            trees[f.tree].id,
+            f.slice,
+            u8::from(held(f.tree)),
+            f.k,
+            kfs[f.k].t,
+            p[0],
+            p[1],
+            q[0],
+            q[1],
+            radius[f.tree][f.slice],
+            f.inliers,
+            f.arc.to_degrees(),
+            f.rms
+        )?;
+    }
+    w.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn arc_points(c: P2, r: f64, from: f64, to: f64, n: usize) -> Vec<P2> {
+        (0..n)
+            .map(|i| {
+                let a = from + (to - from) * i as f64 / (n - 1) as f64;
+                // A fixed ripple of a few millimetres stands in for range noise.
+                let e = 0.004 * ((i * 7919) % 13) as f64 / 13.0 - 0.002;
+                [c[0] + (r + e) * a.cos(), c[1] + (r + e) * a.sin()]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_third_of_a_circle_gives_its_centre_and_radius() {
+        let p = arc_points([3.0, -2.0], 0.12, 0.4, 0.4 + 2.2, 80);
+        let (c, r, rms) = fit_free(&p).unwrap();
+        assert!(
+            (c[0] - 3.0).abs() < 0.004 && (c[1] + 2.0).abs() < 0.004,
+            "{c:?}"
+        );
+        assert!((r - 0.12).abs() < 0.004, "{r}");
+        assert!(rms < 0.003);
+        assert!((arc(&p, c).to_degrees() - 126.0).abs() < 5.0);
+        let (c, _, on, _) = fit_fixed(&p, 0.12, [3.05, -1.95], 0.15, 0.03).unwrap();
+        assert!(
+            (c[0] - 3.0).abs() < 0.003 && (c[1] + 2.0).abs() < 0.003,
+            "{c:?}"
+        );
+        assert_eq!(on.len(), 80);
+    }
+
+    #[test]
+    fn the_nearest_trunk_within_reach() {
+        let tree = |id, x: f64| Tree {
+            id,
+            x,
+            y: 0.0,
+            z: 1.3,
+            dbh: 0.2,
+        };
+        let index = TreeIndex::new(vec![tree(7, 0.0), tree(9, 1.9)], 0.6);
+        assert_eq!(index.nearest([0.3, 0.1, 1.0]), Some(0));
+        assert_eq!(index.nearest([1.5, 0.0, 2.0]), Some(1));
+        assert_eq!(index.nearest([0.3, 0.1, 4.0]), None);
+        assert_eq!(index.nearest([0.9, 0.9, 1.0]), None);
+    }
+}

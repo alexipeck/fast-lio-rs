@@ -17,6 +17,7 @@
 //! The fits run on Piper (one scalable node); everything else is a pure function of the
 //! keyframes, so a run gives the same result every time.
 
+pub mod anchor;
 pub mod graph;
 pub mod keyframe;
 pub mod math;
@@ -310,6 +311,23 @@ pub fn loop_edge(kfs: &[Keyframe], m: &Match, cfg: &LoopConfig) -> graph::Edge {
         z,
         info,
     }
+}
+
+/// The graph's edges: the odometry between neighbours and the kept redetections.
+pub fn kept_edges(
+    kfs: &[Keyframe],
+    matches: &[Match],
+    verdicts: &[Verdict],
+    cfg: &LoopConfig,
+) -> Vec<graph::Edge> {
+    let odo: Vec<Pose> = kfs.iter().map(|k| k.pose).collect();
+    let mut edges = graph::odometry_edges(&odo, &cfg.graph);
+    for (v, m) in verdicts.iter().zip(matches) {
+        if *v == Verdict::Kept {
+            edges.push(loop_edge(kfs, m, cfg));
+        }
+    }
+    edges
 }
 
 pub struct Solution {

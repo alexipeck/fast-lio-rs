@@ -2,6 +2,8 @@
 //! keyframe's roll and pitch held to the odometry's (which the accelerometer keeps level).
 //! Solved by Gauss-Newton on a skyline Cholesky factor.
 
+#[cfg(test)]
+use crate::math::I3;
 use crate::math::{M3, M6, Pose, V3, apply, exp, hat, log, mul, sub, transpose};
 
 /// "Keyframe `b` sits at `z` in keyframe `a`'s frame", with the information of the residual
@@ -12,6 +14,87 @@ pub struct Edge {
     pub b: usize,
     pub z: Pose,
     pub info: M6,
+}
+
+/// One sighting of a landmark: the point `q` in keyframe `k`'s frame, and the information of
+/// its horizontal place in the world.
+#[derive(Clone, Copy, Debug)]
+pub struct PointObs {
+    pub k: usize,
+    pub q: V3,
+    pub w: M2,
+}
+
+/// A point that stands still in the world's horizontal plane (a trunk's centre at one height),
+/// seen from several keyframes. Where it stands is not given: the solve finds it with the path.
+#[derive(Clone, Debug, Default)]
+pub struct Landmark {
+    pub obs: Vec<PointObs>,
+}
+
+pub type M2 = [[f64; 2]; 2];
+
+pub fn inv2(m: &M2) -> Option<M2> {
+    let d = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+    (d.abs() > 1e-300 && d.is_finite())
+        .then(|| [[m[1][1] / d, -m[0][1] / d], [-m[1][0] / d, m[0][0] / d]])
+}
+
+/// Where a landmark stands by its sightings at the poses `x` (a robust weighted mean), each
+/// sighting's horizontal place, and the weight each was given.
+pub fn landmark_centre(
+    lm: &Landmark,
+    x: &[Pose],
+    cfg: &GraphConfig,
+) -> Option<([f64; 2], Vec<[f64; 2]>, Vec<f64>)> {
+    let p: Vec<[f64; 2]> = lm
+        .obs
+        .iter()
+        .map(|o| {
+            let v = x[o.k].apply(o.q);
+            [v[0], v[1]]
+        })
+        .collect();
+    if p.len() < 2 {
+        return None;
+    }
+    let median = |axis: usize| {
+        let mut v: Vec<f64> = p.iter().map(|q| q[axis]).collect();
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    let mut c = [median(0), median(1)];
+    let mut wt = vec![0.0; p.len()];
+    for _ in 0..6 {
+        let (mut s, mut b) = ([[0.0; 2]; 2], [0.0; 2]);
+        for (i, o) in lm.obs.iter().enumerate() {
+            let r = [p[i][0] - c[0], p[i][1] - c[1]];
+            let m = (r[0] * (o.w[0][0] * r[0] + o.w[0][1] * r[1])
+                + r[1] * (o.w[1][0] * r[0] + o.w[1][1] * r[1]))
+                .max(0.0)
+                .sqrt();
+            wt[i] = if m <= cfg.point_huber {
+                1.0
+            } else {
+                cfg.point_huber / m
+            };
+            for a in 0..2 {
+                for d in 0..2 {
+                    s[a][d] += wt[i] * o.w[a][d];
+                    b[a] += wt[i] * o.w[a][d] * p[i][d];
+                }
+            }
+        }
+        if wt.iter().filter(|w| **w > 0.0).count() < 2 {
+            return None;
+        }
+        let si = inv2(&s)?;
+        c = [
+            si[0][0] * b[0] + si[0][1] * b[1],
+            si[1][0] * b[0] + si[1][1] * b[1],
+        ];
+    }
+    Some((c, p, wt))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -25,6 +108,8 @@ pub struct GraphConfig {
     /// Roll and pitch against the odometry's (rad).
     pub level: f64,
     pub iterations: usize,
+    /// Landmark sightings: full weight up to this many sigmas, falling off beyond.
+    pub point_huber: f64,
 }
 
 impl Default for GraphConfig {
@@ -36,6 +121,7 @@ impl Default for GraphConfig {
             odo_r1: 0.1f64.to_radians(),
             level: 0.2f64.to_radians(),
             iterations: 30,
+            point_huber: 2.5,
         }
     }
 }
@@ -107,6 +193,7 @@ pub fn chi2(e: &Edge, x: &[Pose]) -> f64 {
 
 /// A symmetric positive-definite matrix kept by rows from each row's first non-zero column to
 /// the diagonal.
+#[derive(Clone)]
 struct Skyline {
     first: Vec<usize>,
     start: Vec<usize>,
@@ -193,6 +280,11 @@ impl Skyline {
     }
 }
 
+/// Element (`row`, `col`) of S⁻¹ B.
+fn sbj(si: &M2, b: &[[f64; 6]; 2], row: usize, col: usize) -> f64 {
+    si[row][0] * b[0][col] + si[row][1] * b[1][col]
+}
+
 fn jt_info(j: &M6, info: &M6) -> M6 {
     let mut m = [[0.0; 6]; 6];
     for a in 0..6 {
@@ -207,17 +299,73 @@ fn jt_info(j: &M6, info: &M6) -> M6 {
     m
 }
 
+/// What the solve lowers: the edges' χ², roll and pitch against the odometry's, and the
+/// landmarks' sightings about where each landmark then stands (Huber).
+pub fn cost(
+    odo: &[Pose],
+    x: &[Pose],
+    edges: &[Edge],
+    landmarks: &[Landmark],
+    cfg: &GraphConfig,
+) -> f64 {
+    let mut s: f64 = edges.iter().map(|e| chi2(e, x)).sum();
+    let level = 1.0 / (cfg.level * cfg.level);
+    for k in 1..x.len() {
+        let d: V3 = log(&mul(&x[k].r, &transpose(&odo[k].r)));
+        s += level * (d[0] * d[0] + d[1] * d[1]);
+    }
+    for lm in landmarks {
+        let Some((c, p, _)) = landmark_centre(lm, x, cfg) else {
+            continue;
+        };
+        for (o, p) in lm.obs.iter().zip(&p) {
+            let r = [p[0] - c[0], p[1] - c[1]];
+            let m2 = (r[0] * (o.w[0][0] * r[0] + o.w[0][1] * r[1])
+                + r[1] * (o.w[1][0] * r[0] + o.w[1][1] * r[1]))
+                .max(0.0);
+            let k = cfg.point_huber;
+            s += if m2 <= k * k {
+                m2
+            } else {
+                2.0 * k * m2.sqrt() - k * k
+            };
+        }
+    }
+    s
+}
+
 /// The keyframes' poses that best satisfy the edges, from the odometry's. Keyframe 0 stays put.
 pub fn solve(odo: &[Pose], edges: &[Edge], cfg: &GraphConfig) -> Vec<Pose> {
+    solve_from(odo, odo, edges, &[], cfg)
+}
+
+/// As [`solve`], starting at `start`, with landmarks: each is where its sightings agree it is,
+/// found together with the poses (it is eliminated from the equations, so only poses are
+/// solved for). Roll and pitch are still held to `odo`'s.
+pub fn solve_from(
+    odo: &[Pose],
+    start: &[Pose],
+    edges: &[Edge],
+    landmarks: &[Landmark],
+    cfg: &GraphConfig,
+) -> Vec<Pose> {
     let n = odo.len();
-    let mut x = odo.to_vec();
+    let mut x = start.to_vec();
     let mut least: Vec<usize> = (0..n).collect();
     for e in edges {
         let (lo, hi) = (e.a.min(e.b), e.a.max(e.b));
         least[hi] = least[hi].min(lo);
     }
+    for lm in landmarks {
+        if let Some(lo) = lm.obs.iter().map(|o| o.k).min() {
+            for o in &lm.obs {
+                least[o.k] = least[o.k].min(lo);
+            }
+        }
+    }
     let first: Vec<usize> = (0..6 * n).map(|v| 6 * least[v / 6]).collect();
     let level = 1.0 / (cfg.level * cfg.level);
+    let mut damping = 0.0f64;
     for _ in 0..cfg.iterations {
         let mut h = Skyline::new(first.clone());
         let mut g = vec![0.0; 6 * n];
@@ -268,26 +416,111 @@ pub fn solve(odo: &[Pose], edges: &[Edge], cfg: &GraphConfig) -> Vec<Pose> {
                 }
             }
         }
+        for lm in landmarks {
+            let Some((c, p, wt)) = landmark_centre(lm, &x, cfg) else {
+                continue;
+            };
+            // Each sighting's Jacobian (2×6) times its weighted information, and the sum of
+            // the weighted informations.
+            let mut s = [[0.0; 2]; 2];
+            let mut rows: Vec<(usize, [[f64; 6]; 2], [[f64; 6]; 2], [f64; 2])> = Vec::new();
+            for (i, o) in lm.obs.iter().enumerate() {
+                if wt[i] <= 0.0 {
+                    continue;
+                }
+                let r = &x[o.k].r;
+                let rq = mul(r, &hat(o.q));
+                let mut a = [[0.0; 6]; 2];
+                for row in 0..2 {
+                    for col in 0..3 {
+                        a[row][col] = -rq[row][col];
+                        a[row][col + 3] = r[row][col];
+                    }
+                }
+                let w = [
+                    [wt[i] * o.w[0][0], wt[i] * o.w[0][1]],
+                    [wt[i] * o.w[1][0], wt[i] * o.w[1][1]],
+                ];
+                let mut b = [[0.0; 6]; 2];
+                for row in 0..2 {
+                    for col in 0..6 {
+                        b[row][col] = w[row][0] * a[0][col] + w[row][1] * a[1][col];
+                    }
+                    for col in 0..2 {
+                        s[row][col] += w[row][col];
+                    }
+                }
+                rows.push((o.k, a, b, [p[i][0] - c[0], p[i][1] - c[1]]));
+            }
+            let Some(si) = inv2(&s) else { continue };
+            for (ki, ai, bi, ri) in &rows {
+                for a in 0..6 {
+                    g[6 * ki + a] += bi[0][a] * ri[0] + bi[1][a] * ri[1];
+                }
+                let mut own = [[0.0; 6]; 6];
+                for a in 0..6 {
+                    for b in 0..6 {
+                        own[a][b] = ai[0][a] * bi[0][b] + ai[1][a] * bi[1][b];
+                    }
+                }
+                add(&mut h, *ki, *ki, &own);
+                for (kj, _, bj, _) in &rows {
+                    if kj > ki {
+                        continue;
+                    }
+                    // −B_iᵀ S⁻¹ B_j, in the block of the later keyframe's rows.
+                    let mut m = [[0.0; 6]; 6];
+                    for a in 0..6 {
+                        for b in 0..6 {
+                            m[a][b] =
+                                -(bi[0][a] * sbj(&si, bj, 0, b) + bi[1][a] * sbj(&si, bj, 1, b));
+                        }
+                    }
+                    add(&mut h, *ki, *kj, &m);
+                }
+            }
+        }
         for a in 0..6 {
             *h.at(a, a) += 1e12;
         }
         for i in 0..6 * n {
             *h.at(i, i) += 1e-9;
         }
-        if !h.factor() {
-            break;
-        }
-        h.solve(&mut g);
+        // Levenberg-Marquardt: a step is taken only if it lowers the cost; if it does not,
+        // the diagonal is raised and the step tried again, shorter.
+        let before = cost(odo, &x, edges, landmarks, cfg);
         let mut biggest = 0.0f64;
-        for k in 0..n {
-            let d = &g[6 * k..6 * k + 6];
-            let w = [-d[0], -d[1], -d[2]];
-            let v = [-d[3], -d[4], -d[5]];
-            x[k].t = crate::math::add(x[k].t, apply(&x[k].r, v));
-            x[k].r = mul(&x[k].r, &exp(w));
-            biggest = d.iter().fold(biggest, |m, v| m.max(v.abs()));
+        let mut taken = false;
+        while damping < 1e8 {
+            let mut hd = h.clone();
+            for i in 0..6 * n {
+                let d = *hd.at(i, i);
+                *hd.at(i, i) = d * (1.0 + damping);
+            }
+            if !hd.factor() {
+                damping = (damping * 10.0).max(1e-6);
+                continue;
+            }
+            let mut d = g.clone();
+            hd.solve(&mut d);
+            let mut y = x.clone();
+            for k in 0..n {
+                let d = &d[6 * k..6 * k + 6];
+                let w = [-d[0], -d[1], -d[2]];
+                let v = [-d[3], -d[4], -d[5]];
+                y[k].t = crate::math::add(y[k].t, apply(&y[k].r, v));
+                y[k].r = mul(&y[k].r, &exp(w));
+            }
+            if cost(odo, &y, edges, landmarks, cfg) <= before {
+                biggest = d.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+                x = y;
+                damping /= 5.0;
+                taken = true;
+                break;
+            }
+            damping = (damping * 10.0).max(1e-6);
         }
-        if biggest < 1e-7 {
+        if !taken || biggest < 1e-7 {
             break;
         }
     }
@@ -346,5 +579,58 @@ mod tests {
             apart(&x[40], &truth[40])
         );
         assert!(apart(&x[20], &truth[20]) < 0.03);
+    }
+
+    /// Out along a line and back with a drifting odometry and no redetection: trees seen on
+    /// both legs bring the way back onto the way out.
+    #[test]
+    fn landmarks_pull_the_chain() {
+        let step = Pose {
+            r: I3,
+            t: [1.0, 0.0, 0.0],
+        };
+        let turn = Pose {
+            r: exp([0.0, 0.0, std::f64::consts::PI]),
+            t: [0.0, 0.5, 0.0],
+        };
+        let drift = Pose {
+            r: exp([0.0, 0.0, 0.003]),
+            t: [0.008, -0.004, 0.0],
+        };
+        let (mut truth, mut odo) = (vec![Pose::IDENTITY], vec![Pose::IDENTITY]);
+        for k in 0..40 {
+            let s = if k == 20 { turn } else { step };
+            truth.push(truth[k].mul(&s));
+            odo.push(odo[k].mul(&s).mul(&drift));
+        }
+        // A tree every 2 m, 3 m to one side or the other, seen from within 6 m.
+        let mut landmarks = Vec::new();
+        for i in 0..11 {
+            let tree = [2.0 * i as f64, if i % 2 == 0 { 3.0 } else { -3.0 }, 1.0];
+            let obs: Vec<PointObs> = truth
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| crate::math::norm(sub(p.t, tree)) < 6.0)
+                .map(|(k, p)| PointObs {
+                    k,
+                    q: p.inv().apply(tree),
+                    w: [[1e4, 0.0], [0.0, 1e4]],
+                })
+                .collect();
+            landmarks.push(Landmark { obs });
+        }
+        let cfg = GraphConfig::default();
+        let edges = odometry_edges(&odo, &cfg);
+        let x = solve_from(&odo, &odo, &edges, &landmarks, &cfg);
+        assert!(apart(&odo[40], &truth[40]) > 0.3);
+        assert!(
+            apart(&x[40], &truth[40]) < 0.03,
+            "{}",
+            apart(&x[40], &truth[40])
+        );
+        // The far end has no fixed reference, but the two legs must agree there.
+        let gap = |p: &[Pose]| p[19].inv().mul(&p[22]).t;
+        let d = sub(gap(&x), gap(&truth));
+        assert!(crate::math::norm(d) < 0.02, "{d:?}");
     }
 }
