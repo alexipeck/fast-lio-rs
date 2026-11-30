@@ -683,13 +683,8 @@ fn run(a: Args) -> Result<(), String> {
     if let (Some(rpm), Some(block)) = (s.spin_rpm(), s.block_period_us()) {
         let assumed = jt128::decoder::ASSUMED_BLOCK_US;
         eprintln!(
-            "spin: {rpm:.1} RPM ({:.2} frames a second); firing blocks {block:.2} µs apart by the packets' times, {assumed:.0} µs assumed{}",
-            rpm / 60.0,
-            if (block / assumed - 1.0).abs() > 0.02 {
-                ": MORE THAN 2 % APART, the points' times within a packet are off"
-            } else {
-                ""
-            }
+            "spin: {rpm:.1} RPM ({:.2} frames a second); firing blocks {block:.2} µs apart by the packets' times, which place the points ({assumed:.0} µs in Hesai's SDK)",
+            rpm / 60.0
         );
     }
     eprintln!(

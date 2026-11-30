@@ -56,6 +56,10 @@ pub struct DecoderConfig {
     /// SDK's `distance_correction_flag`, off by default there. Moves each such
     /// point by 2.0 cm.
     pub optical_centre: bool,
+    /// Place each firing block 111 µs before the next, as Hesai's SDK does whatever the spin
+    /// rate (`OTHER_BLOCK_NS_OFFSET2`), instead of by the spacing the packets' own times give.
+    /// Off by default: the spacing is measured (111.46 µs on the unit in hand at 600 RPM).
+    pub sdk_block_spacing: bool,
 }
 
 impl Default for DecoderConfig {
@@ -66,6 +70,7 @@ impl Default for DecoderConfig {
             firetime_azimuth_correction: true,
             wake_hold: 0.5,
             optical_centre: true,
+            sdk_block_spacing: false,
         }
     }
 }
@@ -105,14 +110,14 @@ impl DecoderStats {
     }
 
     /// The measured time between firing blocks (µs), from the packets' own timestamps. The
-    /// decoder places each block [`ASSUMED_BLOCK_US`] before the next, as Hesai's SDK does
-    /// whatever the spin rate; this is the check on that.
+    /// decoder places the blocks by this spacing (a running mean of it); with
+    /// `sdk_block_spacing` it uses [`ASSUMED_BLOCK_US`], Hesai's SDK's figure at any rate.
     pub fn block_period_us(&self) -> Option<f64> {
         (self.interval_blocks > 0).then(|| self.interval_us as f64 / self.interval_blocks as f64)
     }
 }
 
-/// The block spacing the decoder assumes (µs): the SDK's `OTHER_BLOCK_NS_OFFSET2`.
+/// The SDK's block spacing (µs), `OTHER_BLOCK_NS_OFFSET2`: the decoder's starting value.
 pub const ASSUMED_BLOCK_US: f64 = -BLOCK_NS_OFFSET2 as f64 * 1e-3;
 
 struct ChannelCalib {
@@ -165,6 +170,9 @@ pub struct Decoder {
     last_sequence: Option<u32>,
     /// The last decoded packet's sequence number and time (µs), for the block spacing.
     last_timed: Option<(u32, i64)>,
+    /// Time between firing blocks in use (ns): the SDK's 111 µs until the stream has given
+    /// its own, and throughout with `sdk_block_spacing`.
+    block_ns: f64,
     imu_last: Option<(f64, [i16; 6], ImuSample)>,
     pub stats: DecoderStats,
 }
@@ -210,6 +218,7 @@ impl Decoder {
             frame: Vec::new(),
             last_sequence: None,
             last_timed: None,
+            block_ns: -BLOCK_NS_OFFSET2 as f64,
             imu_last: None,
             stats: DecoderStats::default(),
         }
@@ -275,6 +284,12 @@ impl Decoder {
             if now == seq.wrapping_add(1) && (1..2_000).contains(&dt) {
                 self.stats.interval_us += dt as u64;
                 self.stats.interval_blocks += firings;
+                // The spacing in use follows the stream: a running mean over about 64
+                // packets, since one interval is only good to a microsecond.
+                let sample = dt as f64 * 1e3 / firings.max(1) as f64;
+                if !self.cfg.sdk_block_spacing && (50_000.0..400_000.0).contains(&sample) {
+                    self.block_ns += (sample - self.block_ns) / 64.0;
+                }
             }
         }
         self.last_timed = p.sequence().map(|s| (s, t_pkt_us));
@@ -305,8 +320,8 @@ impl Decoder {
         let sign = if self.rotation_flag > 0 { 1.0 } else { -1.0 };
         let speed = f64::from(p.motor_speed_raw()) * 0.1;
         for b in 0..p.block_num {
-            let block_offset =
-                BLOCK_NS_OFFSET1 + BLOCK_NS_OFFSET2 * ((p.block_num - b - 1) / k) as i64;
+            let block_offset = BLOCK_NS_OFFSET1
+                - (self.block_ns * ((p.block_num - b - 1) / k) as f64).round() as i64;
             let raw_az = i32::from(p.azimuth(b)) * 256;
             for ch in 0..p.laser_num.min(CHANNELS) {
                 let (dist, refl) = p.channel(b, ch);

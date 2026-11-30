@@ -101,7 +101,10 @@ fn assert_points_match(frames: &[Frame], csv: &str) {
 #[ignore = "needs data/room-2.pcap and data/sdk_points_optical.csv"]
 fn points_match_the_sdk_with_its_optical_centre() {
     // `jt128_dump ... optical`: the SDK's distance_correction_flag on, as in our default.
-    let (frames, _) = decode(DecoderConfig::default());
+    let (frames, _) = decode(DecoderConfig {
+        sdk_block_spacing: true,
+        ..DecoderConfig::default()
+    });
     assert_points_match(&frames, "sdk_points_optical.csv");
 }
 
@@ -111,6 +114,7 @@ fn points_and_imu_match_the_sdk() {
     // The SDK's own default leaves its optical-centre correction off.
     let (frames, imu) = decode(DecoderConfig {
         optical_centre: false,
+        sdk_block_spacing: true,
         ..DecoderConfig::default()
     });
     assert_points_match(&frames, "sdk_points.csv");
