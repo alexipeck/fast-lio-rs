@@ -28,8 +28,8 @@ without its own loops. --no-loops solves with the odometry alone.
 without them) add the tree-anchor pass: the path is solved again with each trunk a landmark.
 Every --hold-out-th tree is fitted and scored but kept out of the solve (0: none). OUT then
 also holds base.tum (the path before the pass), fits.tsv, pairs.tsv and sections.tsv.
---inject-drift is a test of the pass: the path before it is turned by that much for every
-metre travelled and the redetections are dropped, then the trunks (sighted as before) are
+--inject-drift is a test of the pass: the heading of the path before it is turned by that much
+(about the vertical) for every metre travelled and the redetections are dropped, then the trunks (sighted as before) are
 left to pull it back; the report says how far the drifted and the pulled-back paths lie
 from the path before. Nothing of it is written to OUT.";
 
@@ -237,19 +237,19 @@ fn anchor_pass(
         report("after ", &pick(&sol.after, true), kfs, &sol.poses, &cfg);
     }
     if a.inject != 0.0 {
-        // A drifted copy of the path: each step between keyframes turned a little more.
+        // A drifted copy of the path: after each step between keyframes the heading is turned
+        // a little more, about the world's vertical.
         let mut drifted = vec![start[0]];
         for k in 1..start.len() {
             let step = start[k - 1].inv().mul(&start[k]);
-            let turn = Pose {
-                r: lio_loop::math::exp([
-                    0.0,
-                    0.0,
-                    (a.inject * lio_loop::math::norm(step.t)).to_radians(),
-                ]),
-                t: [0.0; 3],
-            };
-            drifted.push(drifted[k - 1].mul(&step).mul(&turn));
+            let mut next = drifted[k - 1].mul(&step);
+            let turn = lio_loop::math::exp([
+                0.0,
+                0.0,
+                (a.inject * lio_loop::math::norm(step.t)).to_radians(),
+            ]);
+            next.r = lio_loop::math::mul(&turn, &next.r);
+            drifted.push(next);
         }
         let chain = graph::odometry_edges(&drifted, &a.cfg.graph);
         let weighed = AnchorConfig {
@@ -284,6 +284,28 @@ fn anchor_pass(
             quantile(&mut now.clone(), 0.5),
             quantile(&mut now.clone(), 0.9),
             quantile(&mut now, 1.0),
+        );
+        let heading = |p: &[Pose]| -> f64 {
+            p.iter()
+                .zip(start)
+                .map(|(p, q)| {
+                    let d = lio_loop::math::mul(&p.r, &lio_loop::math::transpose(&q.r));
+                    d[1][0].atan2(d[0][0]).to_degrees().abs()
+                })
+                .fold(0.0, f64::max)
+        };
+        let height = |p: &[Pose]| -> f64 {
+            p.iter()
+                .zip(start)
+                .map(|(p, q)| (p.t[2] - q.t[2]).abs())
+                .fold(0.0, f64::max)
+        };
+        eprintln!(
+            "  heading off by at most {:.2} deg drifted, {:.2} deg pulled back; height by {:.3} m, {:.3} m",
+            heading(&drifted),
+            heading(&pulled),
+            height(&drifted),
+            height(&pulled)
         );
         eprintln!("  the trees held out of it, on the drifted path and pulled back:");
         report("drifted", &pick(&sol.before, true), kfs, &drifted, &cfg);

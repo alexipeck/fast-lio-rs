@@ -66,7 +66,7 @@ What the pass does with the sightings:
 - Every fourth tree is held out of the solve (`--hold-out`) and scored: how far apart the passes
   put its centre before and after.
 
-`--inject-drift DEG-PER-M` tests the pass: the path is turned by that much per metre travelled,
+`--inject-drift DEG-PER-M` tests the pass: the heading is turned by that much per metre travelled,
 the redetections are dropped, and the trunks are left to pull it back.
 
 `OUT2` also holds `base.tum` (the path before), `fits.tsv` (the sightings), `pairs.tsv` (pairs of
