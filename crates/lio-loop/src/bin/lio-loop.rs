@@ -20,6 +20,7 @@ const USAGE: &str = "lio-loop DUMP OUT [--withhold T0:T1]... [--no-loops] [--thr
       [--min-inliers 800] [--min-agree 0.8] [--min-hold 0.03] [--max-rms 0.05] [--passes 2] [--min-travel 15]
       [--trees QSM-STATS.csv --trunk-points FILE [--hold-out 4] [--min-dbh 0.07] [--merge 0.7]
        [--min-arc 90] [--trunk-inliers 40] [--sigma-ray 0.12] [--hold 0.3] [--pull 0.5]
+       [--straight 0.03] [--straight-slices 3]
        [--inject-drift DEG-PER-M]]
 DUMP holds keyframes.bin and frames.tum (lio-sch16t --keyframes). --withhold leaves out every
 redetection with either keyframe between T0 and T1 (s from the first frame), to score a place
@@ -90,6 +91,8 @@ fn parse_args() -> Result<Args, String> {
             "--sigma-ray" => anchor.sigma_ray = number(value()?)?,
             "--hold" => anchor.hold = number(value()?)?,
             "--pull" => anchor.pull = number(value()?)?,
+            "--straight" => anchor.straight = number(value()?)?,
+            "--straight-slices" => anchor.straight_slices = number(value()?)? as usize,
             "--inject-drift" => inject = number(value()?)?,
             "-h" | "--help" => return Err(String::new()),
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
@@ -163,9 +166,10 @@ fn report(label: &str, fits: &[Fit], kfs: &[Keyframe], poses: &[Pose], cfg: &Anc
     let s = anchor::score(fits, kfs, poses, cfg);
     let mut gaps: Vec<f64> = s.pairs.iter().map(anchor::Pair::gap).collect();
     let mut ray: Vec<f64> = s.pairs.iter().filter_map(|p| p.along_ray).collect();
+    let mut side: Vec<f64> = s.pairs.iter().map(anchor::Pair::across).collect();
     let (mut within, mut across) = (s.within.clone(), s.across.clone());
     eprintln!(
-        "  {label}: {} sightings; within a pass {:.3} m, {:.3} m across the line of sight (median RMS); between passes {:.3} m median, {:.3} m at 90 % ({} pairs); along the line of sight {:+.3} m median ({} pairs)",
+        "  {label}: {} sightings; within a pass {:.3} m, {:.3} m across the line of sight (median RMS); between passes {:.3} m median, {:.3} m at 90 % ({} pairs); along the line of sight {:+.3} m median ({} pairs); across it {:.3} m median, {:.3} m at 90 %",
         fits.len(),
         quantile(&mut within, 0.5),
         quantile(&mut across, 0.5),
@@ -174,6 +178,8 @@ fn report(label: &str, fits: &[Fit], kfs: &[Keyframe], poses: &[Pose], cfg: &Anc
         gaps.len(),
         quantile(&mut ray, 0.5),
         ray.len(),
+        quantile(&mut side, 0.5),
+        quantile(&mut side, 0.9),
     );
 }
 
@@ -218,9 +224,12 @@ fn anchor_pass(
         &cfg,
         &a.cfg.graph,
     );
+    // The score is read from the sightings on a straight trunk where there are any: the others
+    // are in the solve, but too rough to measure with.
+    let any_straight = sol.before.iter().any(|f| f.straight);
     let pick = |fits: &[Fit], want_held: bool| -> Vec<Fit> {
         fits.iter()
-            .filter(|f| held(f.tree) == want_held)
+            .filter(|f| held(f.tree) == want_held && (f.straight || !any_straight))
             .copied()
             .collect()
     };
@@ -255,6 +264,7 @@ fn anchor_pass(
         let weighed = AnchorConfig {
             offset: sol.offset,
             sigma_floor: sol.sigma,
+            sigma_loose: sol.sigma_loose,
             ..cfg
         };
         let (pulled, marks, rounds) = anchor::settle(
@@ -323,9 +333,12 @@ fn anchor_pass(
         .collect();
     let rounds: Vec<String> = sol.rounds.iter().map(|m| format!("{m:.4}")).collect();
     eprintln!(
-        "{} landmarks, a sighting trusted to {:.3} m at best; rounds moved a keyframe at most {} m; against the start a keyframe moved {:.3} m across at the median, {:.3} m at most, and {:.3} m in height at most; {:.1} s",
+        "{} landmarks from {} sightings ({} on a straight trunk), trusted to {:.3} m and {:.3} m at best; rounds moved a keyframe at most {} m; against the start a keyframe moved {:.3} m across at the median, {:.3} m at most, and {:.3} m in height at most; {:.1} s",
         sol.landmarks,
+        sol.before.len(),
+        sol.before.iter().filter(|f| f.straight).count(),
         sol.sigma,
+        sol.sigma_loose,
         rounds.join(", "),
         quantile(&mut across.clone(), 0.5),
         quantile(&mut across, 1.0),
@@ -348,22 +361,26 @@ fn anchor_pass(
         std::io::BufWriter::new(std::fs::File::create(a.out.join("pairs.tsv")).map_err(io)?);
     writeln!(
         w,
-        "when\ttree\tslice\theld\tt_a\tt_b\tdx\tdy\tgap\talong_ray\trange"
+        "when\ttree\tslice\theld\tt_a\tt_b\tdx\tdy\tgap\talong_ray\trange\tacross"
     )
     .map_err(io)?;
-    // raw: at the start, before the sightings' offset was taken out.
+    // raw: at the start, before the sightings' offset was taken out (every sighting). before
+    // and after: the sightings the report is read from.
+    let scored: Vec<Fit> = sol
+        .before
+        .iter()
+        .filter(|f| f.straight || !any_straight)
+        .copied()
+        .collect();
     for (when, pairs) in [
         ("raw", sol.raw.clone()),
-        ("before", anchor::score(&sol.before, kfs, start, &cfg).pairs),
-        (
-            "after",
-            anchor::score(&sol.after, kfs, &sol.poses, &cfg).pairs,
-        ),
+        ("before", anchor::score(&scored, kfs, start, &cfg).pairs),
+        ("after", anchor::score(&scored, kfs, &sol.poses, &cfg).pairs),
     ] {
         for p in pairs {
             writeln!(
                 w,
-                "{when}\t{}\t{}\t{}\t{:.1}\t{:.1}\t{:+.4}\t{:+.4}\t{:.4}\t{}\t{:.2}",
+                "{when}\t{}\t{}\t{}\t{:.1}\t{:.1}\t{:+.4}\t{:+.4}\t{:.4}\t{}\t{:.2}\t{:.4}",
                 trees[p.tree].id,
                 p.slice,
                 u8::from(held(p.tree)),
@@ -373,7 +390,8 @@ fn anchor_pass(
                 p.d[1],
                 p.gap(),
                 p.along_ray.map_or(String::new(), |v| format!("{v:+.4}")),
-                p.range
+                p.range,
+                p.across()
             )
             .map_err(io)?;
         }
