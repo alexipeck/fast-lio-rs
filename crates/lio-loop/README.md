@@ -11,7 +11,7 @@ So a place seen before is looked for only near where it should be, over shift an
 
 | Step | What it does |
 | --- | --- |
-| Keyframes (`keyframe`) | Every metre of travel, 20° of turning or 10 s, the last second of points (ten frames, one point a 0.15 m cube) as a cloud in the sensor's frame, with the odometry's pose |
+| Keyframes (`keyframe`) | Every metre of travel, 20° of turning or 10 s, the last second of points (ten frames at 10 Hz, twenty at 20 Hz; one point a 0.15 m cube) as a cloud in the sensor's frame, with the odometry's pose |
 | Candidates (`candidates`) | For each keyframe, the older keyframes the odometry puts within reach (3 m plus the drift allowed for: 1 m plus 1 % of the travel since, at most 8 m), at the same height (1 m plus 0.2 % of the travel since), after at least 15 m of travel. The nearest of each old pass, two passes a keyframe |
 | Search (`register`) | The old map there is five keyframes placed by the odometry. Every shift (0.4 m steps) and heading (1° steps) in the window is scored by how many of the keyframe's points land in a cell the old map occupies |
 | Fit (`register`) | The best three go to a point-to-plane fit. It reports the points that agree (within 8 cm of the old surface), their RMS, and how firmly the weakest direction of shift is held |

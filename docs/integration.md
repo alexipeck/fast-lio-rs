@@ -21,7 +21,7 @@ This is for anyone, person or model, connecting `lio` to another program. It cov
   - provisional (pre-correction) rays;
   - a depth map;
   - covariances;
-  - 20 Hz operation;
+  - 20 Hz operation checked on a capture (see §3.1);
   - an external IMU.
 
 ## 2. Rules to keep
@@ -40,7 +40,7 @@ This is for anyone, person or model, connecting `lio` to another program. It cov
 | Setting | What `lio` expects |
 |---|---|
 | Protocol | Hesai UDP 1.4, JT128 (status-info version ≥ 137). Other packets on the port, such as fault messages, are skipped |
-| Spin rate | 600 RPM: 10 frames per second. 20 Hz is not supported for now |
+| Spin rate | 600 RPM (10 frames a second), tested. 1,200 RPM (20 frames a second) is handled the same way and not yet run on a capture: a frame is one turn wherever the azimuth passes the start, the firing-delay correction uses each packet's motor speed, and FAST-LIO measures the frame length. `lio` prints the spin rate and the measured time between firing blocks; the decoder assumes 111 µs as Hesai's SDK does at any rate, and the first 20 Hz capture must confirm that line |
 | Returns | Single return (strongest), as recorded. Dual return is decoded but untested: each echo would become its own point |
 | IMU | Must be on in the packets (status flag `0x02`). FAST-LIO cannot run without it |
 | Destination | Any address and port that `--bind` covers. The default is `0.0.0.0:2368`, which is also the sensor's usual destination port |

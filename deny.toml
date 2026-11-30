@@ -26,3 +26,7 @@ allow-wildcard-paths = true
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+# Piper (the pipeline lio-loop's fits run on) comes from its repository until it is on
+# crates.io (Alexi, 29 Nov 2026). It declares no licence yet, so `cargo deny check licenses`
+# still names it.
+allow-git = ["https://github.com/alexipeck/piper"]
