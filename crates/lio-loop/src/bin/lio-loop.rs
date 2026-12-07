@@ -18,6 +18,7 @@ use lio_loop::{LoopConfig, Verdict, candidates, graph, kept_edges, run_jobs, sol
 
 const USAGE: &str = "lio-loop DUMP OUT [--withhold T0:T1]... [--no-loops] [--threads N]
       [--min-inliers 800] [--min-agree 0.8] [--min-hold 0.03] [--max-rms 0.05] [--passes 2] [--min-travel 15]
+      [--reach 3] [--drift-max 8] [--target-stride 3] [--min-share 0.25] [--few-inliers 300]
       [--trees QSM-STATS.csv --trunk-points FILE [--hold-out 4] [--min-dbh 0.07] [--merge 0.7]
        [--min-arc 90] [--trunk-inliers 40] [--sigma-ray 0.12] [--hold 0.3] [--pull 0.5]
        [--straight 0.03] [--straight-slices 3] [--anchor check|always|never] [--drift-factor 3]
@@ -84,6 +85,11 @@ fn parse_args() -> Result<Args, String> {
             "--max-rms" => cfg.max_rms = number(value()?)?,
             "--passes" => cfg.passes = number(value()?)? as usize,
             "--min-travel" => cfg.min_travel = number(value()?)?,
+            "--reach" => cfg.reach = number(value()?)?,
+            "--drift-max" => cfg.drift_max = number(value()?)?,
+            "--target-stride" => cfg.target_stride = number(value()?)? as usize,
+            "--min-share" => cfg.min_share = number(value()?)?,
+            "--few-inliers" => cfg.few_inliers = number(value()?)? as usize,
             "--trees" => trees = Some(PathBuf::from(value()?)),
             "--trunk-points" => trunk_points = Some(PathBuf::from(value()?)),
             "--hold-out" => hold_out = number(value()?)? as usize,
