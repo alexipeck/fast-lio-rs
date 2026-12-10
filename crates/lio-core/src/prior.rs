@@ -50,6 +50,12 @@ pub struct PriorConfig {
     pub time_tol: f64,
     /// Voxel (m) for thinning the corrected map: one point per cell; 0 keeps every point.
     pub map_voxel: f64,
+    /// A prior in every frame (the path interpolated to the frame's end), not only at keyframes.
+    pub every_frame: bool,
+    /// If > 0, each prior row's sigma is set so that its information is this share of the
+    /// frame's scan rows' information along the same direction (position along the levelled
+    /// axis, rotation about gravity), in place of `sigma_h`, `sigma_v`, `sigma_yaw`.
+    pub share: f64,
 }
 
 impl Default for PriorConfig {
@@ -61,18 +67,26 @@ impl Default for PriorConfig {
             huber: 3.0,
             time_tol: 0.15,
             map_voxel: 0.1,
+            every_frame: false,
+            share: 0.0,
         }
     }
 }
 
 /// What a rerun is given, in the levelled world: the corrected path (every frame, by time), the
 /// times of the keyframes at which it is a prior (empty: no priors) and the corrected map.
+///
+/// `track`, if not empty, is the corrected motion densely (e.g. at every IMU sample, by time):
+/// each frame is then de-skewed by it, every point moved by the track's motion from its time to
+/// the frame's end, instead of by the IMU propagated from the filter's state. Only its motion
+/// within a frame is used, so its world frame does not matter.
 #[derive(Clone, Debug, Default)]
 pub struct RerunInput {
     pub path: Vec<PosePrior>,
     pub keyframe_times: Vec<f64>,
     pub map: Vec<[f32; 3]>,
     pub cfg: PriorConfig,
+    pub track: Vec<PosePrior>,
 }
 
 /// `path` (sorted by time) at `t`: position linear, rotation slerped; None outside it.
@@ -136,10 +150,13 @@ pub fn levelling_from_gravity(g: &Vec3) -> Quat {
 /// state are both in the filter's world (the levelled prior turned by `lv`⁻¹).
 /// `lv` turns the filter's world into the levelled one, `up` is the filter's up (−gravity, unit).
 /// Returns (rows over [pos, rot] as the 12-wide measurement rows, residuals, normalised
-/// residuals before weighting, Huber weight). `r` is the scan rows' noise.
+/// residuals before weighting, Huber weight). `r` is the scan rows' noise. `sig` replaces the
+/// configured sigmas (x, y, z, heading) if given.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prior_rows(
     p: &PosePrior,
     cfg: &PriorConfig,
+    sig: Option<[f64; 4]>,
     lv: &Quat,
     up: &Vec3,
     pos: &Vec3,
@@ -155,7 +172,7 @@ pub(crate) fn prior_rows(
     let w = crate::so3::log(&dq);
     let yaw = up.dot(&w);
     let row_yaw = rot.conjugate().rotate(up);
-    let sig = [cfg.sigma_h, cfg.sigma_h, cfg.sigma_v, cfg.sigma_yaw];
+    let sig = sig.unwrap_or([cfg.sigma_h, cfg.sigma_h, cfg.sigma_v, cfg.sigma_yaw]);
     let res = [d[0], d[1], d[2], yaw];
     let norm: [f64; 4] = std::array::from_fn(|i| res[i] / sig[i]);
     let e = norm.iter().map(|v| v * v).sum::<f64>().sqrt();
@@ -181,6 +198,38 @@ pub(crate) fn prior_rows(
         h[i] = res[i] * s;
     }
     (rows, h, norm, weight)
+}
+
+/// The prior's sigmas for [`PriorConfig::share`]: for each prior row, the scan rows'
+/// information along its direction, Σ (row · direction)² / `r` (levelled x, y, z on the
+/// position columns; the body's up, `rot`ᵀ·`up`, on the rotation columns), and the sigma that
+/// gives the prior `share` of it. Rows with no information get a sigma of 1e9 (no pull).
+pub(crate) fn share_sigmas(
+    h_x: &[[f64; 12]],
+    lv: &Quat,
+    up: &Vec3,
+    rot: &Quat,
+    share: f64,
+    r: f64,
+) -> [f64; 4] {
+    let lvm: Mat3 = lv.to_matrix();
+    let yaw = rot.conjugate().rotate(up);
+    let mut info = [0.0; 4];
+    for row in h_x {
+        for (i, v) in info.iter_mut().take(3).enumerate() {
+            let a = lvm[(i, 0)] * row[0] + lvm[(i, 1)] * row[1] + lvm[(i, 2)] * row[2];
+            *v += a * a;
+        }
+        let b = yaw[0] * row[3] + yaw[1] * row[4] + yaw[2] * row[5];
+        info[3] += b * b;
+    }
+    info.map(|v| {
+        if v > 0.0 {
+            (r / (share * v)).sqrt()
+        } else {
+            1e9
+        }
+    })
 }
 
 /// One point per `voxel` cell (the first given), all of them if `voxel` is 0.
@@ -244,6 +293,7 @@ mod tests {
         let (rows, h, norm, w) = prior_rows(
             &prior,
             &cfg,
+            None,
             &lv,
             &up,
             &Vec3::zeros(),
@@ -276,7 +326,7 @@ mod tests {
         let mut kf = Esekf::default();
         let limit = [0.001; crate::state::DOF];
         kf.update_iterated_dyn_share_modified(0.001, 4, &limit, |s, d| {
-            let (rows, h, _, _) = prior_rows(&prior, &cfg, &lv, &up, &s.pos, &s.rot, 0.001);
+            let (rows, h, _, _) = prior_rows(&prior, &cfg, None, &lv, &up, &s.pos, &s.rot, 0.001);
             d.h_x = rows.to_vec();
             d.h = h.to_vec();
         });
