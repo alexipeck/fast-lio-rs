@@ -19,7 +19,7 @@ use lio_loop::{LoopConfig, Verdict, candidates, graph, kept_edges, run_jobs, sol
 const USAGE: &str = "lio-loop DUMP OUT [--withhold T0:T1]... [--no-loops] [--threads N]
       [--min-inliers 800] [--min-agree 0.8] [--min-hold 0.03] [--max-rms 0.05] [--passes 2] [--min-travel 15]
       [--reach 3] [--drift-max 8] [--target-stride 3] [--min-share 0.25] [--few-inliers 300]
-      [--trees QSM-STATS.csv --trunk-points FILE [--hold-out 4] [--min-dbh 0.07] [--merge 0.7]
+      [--trees QSM-STATS.csv --trunk-points FILE [--ground FILE] [--hold-out 4] [--min-dbh 0.07] [--merge 0.7]
        [--min-arc 90] [--trunk-inliers 40] [--sigma-ray 0.12] [--hold 0.3] [--pull 0.5]
        [--straight 0.03] [--straight-slices 3] [--anchor check|always|never] [--drift-factor 3]
        [--inject-drift DEG-PER-M]]
@@ -46,6 +46,7 @@ struct Args {
     cfg: LoopConfig,
     trees: Option<PathBuf>,
     trunk_points: Option<PathBuf>,
+    ground: Option<PathBuf>,
     hold_out: usize,
     min_dbh: f64,
     merge: f64,
@@ -57,7 +58,7 @@ fn parse_args() -> Result<Args, String> {
     let mut cfg = LoopConfig::default();
     let mut withhold = Vec::new();
     let mut no_loops = false;
-    let (mut trees, mut trunk_points) = (None, None);
+    let (mut trees, mut trunk_points, mut ground) = (None, None, None);
     let (mut hold_out, mut min_dbh, mut merge) = (4usize, 0.07, 0.7);
     let mut anchor = AnchorConfig::default();
     let mut inject = 0.0;
@@ -92,6 +93,7 @@ fn parse_args() -> Result<Args, String> {
             "--few-inliers" => cfg.few_inliers = number(value()?)? as usize,
             "--trees" => trees = Some(PathBuf::from(value()?)),
             "--trunk-points" => trunk_points = Some(PathBuf::from(value()?)),
+            "--ground" => ground = Some(PathBuf::from(value()?)),
             "--hold-out" => hold_out = number(value()?)? as usize,
             "--min-dbh" => min_dbh = number(value()?)?,
             "--merge" => merge = number(value()?)?,
@@ -125,6 +127,7 @@ fn parse_args() -> Result<Args, String> {
     Ok(Args {
         trees,
         trunk_points,
+        ground,
         hold_out,
         min_dbh,
         merge,
@@ -230,6 +233,13 @@ fn drift_line(label: &str, d: &anchor::Drift, cfg: &AnchorConfig) {
     );
 }
 
+fn height_line(label: &str, c: &anchor::HeightCheck) {
+    eprintln!(
+        "height check, {label}: {} ground sightings of {} trees, {} seen on two passes or more; a sighting {:.3} m from its pass (median); two passes {:.3} m apart (median), {:.3} m at 90 % ({} pairs)",
+        c.sightings, c.trees, c.trees_passes, c.within, c.gap, c.gap90, c.pairs
+    );
+}
+
 /// The tree-anchor pass over the redetection step's result. Returns the keyframes' poses.
 fn anchor_pass(
     a: &Args,
@@ -260,6 +270,32 @@ fn anchor_pass(
         measured,
         trees.len() * anchor::SLICES
     );
+    // The ground under the trunks, as height landmarks (--ground): trunks say nothing of height.
+    let (gfits, heights, height_drift) = match &a.ground {
+        Some(path) => {
+            let gpoints = anchor::read_trunk_points(path).map_err(io)?;
+            let ggroups = anchor::group(kfs, frames, &gpoints, &trees);
+            drop(gpoints);
+            let gf = anchor::ground_fits(&ggroups, &anchor::fits(&groups, &trees, &radius, start, &cfg), &trees, start);
+            let check = anchor::height_check(&gf, kfs, start, &used, &cfg);
+            let sigma = (1.4826 * check.within).max(0.01);
+            height_line("before, the trees in the solve", &check);
+            if (0..trees.len()).any(held) {
+                height_line("before, the trees held out", &anchor::height_check(&gf, kfs, start, &held, &cfg));
+            }
+            let marks = anchor::height_marks(&gf, start, &used, sigma, &cfg);
+            eprintln!(
+                "ground: {} sightings from {} keyframe-tree groups; {} height landmarks, a sighting trusted to {:.3} m; {}",
+                gf.len(),
+                ggroups.len(),
+                marks.len(),
+                sigma,
+                if check.run { "the passes disagree in height" } else { "the passes agree in height" }
+            );
+            (gf, marks, check.run)
+        }
+        None => (Vec::new(), Vec::new(), false),
+    };
     let sol = anchor::solve(
         kfs,
         start,
@@ -268,9 +304,17 @@ fn anchor_pass(
         &trees,
         &radius,
         &used,
+        &heights,
+        height_drift,
         &cfg,
         &a.cfg.graph,
     );
+    if !gfits.is_empty() {
+        height_line("after, the trees in the solve", &anchor::height_check(&gfits, kfs, &sol.poses, &used, &cfg));
+        if (0..trees.len()).any(held) {
+            height_line("after, the trees held out", &anchor::height_check(&gfits, kfs, &sol.poses, &held, &cfg));
+        }
+    }
     // The score is read from the sightings on a straight trunk where there are any: the others
     // are in the solve, but too rough to measure with.
     let any_straight = sol.before.iter().any(|f| f.straight);
@@ -327,6 +371,7 @@ fn anchor_pass(
             &chain,
             &sol.before,
             &used,
+            &heights,
             &weighed,
             &a.cfg.graph,
         );
