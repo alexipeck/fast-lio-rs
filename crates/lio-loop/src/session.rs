@@ -751,6 +751,7 @@ pub fn chain(kfs: &[Keyframe], kf_start: &[usize], cfg: &graph::GraphConfig) -> 
                 b: w[0],
                 z: kfs[0].pose.inv().mul(&kfs[w[0]].pose),
                 info: graph::diagonal(PRIOR_TURN, PRIOR_SHIFT),
+                odo: false,
             });
         }
     }

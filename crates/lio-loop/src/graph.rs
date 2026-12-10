@@ -14,6 +14,9 @@ pub struct Edge {
     pub b: usize,
     pub z: Pose,
     pub info: M6,
+    /// An odometry step ([`odometry_edges`]): with a scale solved ([`ScaleConfig`]), its shift
+    /// is the odometry's times (1 + the scale of its stretch of the path).
+    pub odo: bool,
 }
 
 /// One sighting of a landmark: the point `q` in keyframe `k`'s frame, and the information of
@@ -220,6 +223,99 @@ pub struct GraphConfig {
     /// IMU factors between neighbouring keyframes, with their velocity and bias unknowns
     /// (`--imu-factors`; [`crate::imu`]). Used by a solve over the chain's own keyframes.
     pub imu: Option<&'static crate::imu::ImuChain>,
+    /// A scale on the odometry's steps, solved with the poses (`--scale`; off: None).
+    pub scale: Option<ScaleConfig>,
+}
+
+/// The odometry's scale as unknowns ([`solve_cal`]): every odometry step's shift is taken as
+/// the odometry's times (1 + s), s the scale error of the stretch of path it lies in. One s for
+/// the whole path (`segment` 0) or one for every `segment` m of odometry travelled, each held
+/// to the one before by `walk` (a random walk). The first is held to zero by `sigma`. The
+/// odometry's own information then no longer holds the path's size: what is metric across
+/// keyframes (loops, trunks, the ground) does, against `sigma`.
+#[derive(Clone, Copy, Debug)]
+pub struct ScaleConfig {
+    /// The first segment's scale about zero (a fraction: 0.01 is 1 %).
+    pub sigma: f64,
+    /// The segments' length (m of odometry travelled); 0: one scale for the whole path.
+    pub segment: f64,
+    /// How far a segment's scale may move from the one before (a fraction, per segment).
+    pub walk: f64,
+}
+
+impl Default for ScaleConfig {
+    fn default() -> Self {
+        Self {
+            sigma: 0.02,
+            segment: 0.0,
+            walk: 0.001,
+        }
+    }
+}
+
+/// Which scale unknown each edge's shift takes (None: not an odometry step, or no scale
+/// solved), and how many there are.
+pub fn scale_segments(edges: &[Edge], cfg: &GraphConfig) -> (Vec<Option<usize>>, usize) {
+    let Some(sc) = cfg.scale else {
+        return (vec![None; edges.len()], 0);
+    };
+    if !edges.iter().any(|e| e.odo) {
+        return (vec![None; edges.len()], 0);
+    }
+    let mut travel = 0.0;
+    let mut last = 0;
+    let seg: Vec<Option<usize>> = edges
+        .iter()
+        .map(|e| {
+            if !e.odo {
+                return None;
+            }
+            let j = if sc.segment > 0.0 {
+                (travel / sc.segment) as usize
+            } else {
+                0
+            };
+            travel += crate::math::norm(e.z.t);
+            last = last.max(j);
+            Some(j)
+        })
+        .collect();
+    (seg, last + 1)
+}
+
+/// The edge with its shift scaled by (1 + `s`).
+fn scaled(e: &Edge, s: f64) -> Edge {
+    let mut e = e.clone();
+    e.z.t = [
+        e.z.t[0] * (1.0 + s),
+        e.z.t[1] * (1.0 + s),
+        e.z.t[2] * (1.0 + s),
+    ];
+    e
+}
+
+/// What a solve found of the odometry's scale ([`ScaleConfig`]): each segment's, its sigma
+/// (the poses, landmarks and calibration marginalised; NaN if the information was not
+/// positive), and where each segment starts (m of odometry travelled).
+#[derive(Clone, Debug, Default)]
+pub struct ScaleSolve {
+    pub s: Vec<f64>,
+    pub sd: Vec<f64>,
+    pub from: Vec<f64>,
+}
+
+thread_local! {
+    static LAST_SCALE: std::cell::RefCell<Option<ScaleSolve>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The scale the last solve on this thread found, if it solved one.
+pub fn last_scale() -> Option<ScaleSolve> {
+    LAST_SCALE.with(|c| c.borrow().clone())
+}
+
+/// As [`last_scale`], and forgets it.
+pub fn take_last_scale() -> Option<ScaleSolve> {
+    LAST_SCALE.with(|c| c.borrow_mut().take())
 }
 
 impl Default for GraphConfig {
@@ -235,6 +331,7 @@ impl Default for GraphConfig {
             point_huber: 2.5,
             cal_info: [1.0; CAL],
             imu: None,
+            scale: None,
         }
     }
 }
@@ -263,6 +360,7 @@ pub fn odometry_edges(odo: &[Pose], cfg: &GraphConfig) -> Vec<Edge> {
                     cfg.odo_r0 + cfg.odo_r1 * step,
                     cfg.odo_t0 + cfg.odo_t1 * step,
                 ),
+                odo: true,
             }
         })
         .collect()
@@ -474,7 +572,44 @@ pub fn cost_cal(
     heights: &[HeightMark],
     cfg: &GraphConfig,
 ) -> f64 {
-    let mut s: f64 = edges.iter().map(|e| chi2(e, x)).sum();
+    cost_scaled(odo, x, theta, &[], &[], edges, landmarks, heights, cfg)
+}
+
+/// The scale unknowns' own terms: the first held to zero, each to the one before.
+fn scale_prior_cost(sc: &[f64], cfg: &GraphConfig) -> f64 {
+    let Some(c) = cfg.scale.filter(|_| !sc.is_empty()) else {
+        return 0.0;
+    };
+    let mut s = (sc[0] / c.sigma).powi(2);
+    for w in sc.windows(2) {
+        s += ((w[1] - w[0]) / c.walk).powi(2);
+    }
+    s
+}
+
+/// As [`cost_cal`], with the odometry's scale `sc` on the edges `seg` gives one
+/// ([`scale_segments`]; both empty: none).
+#[allow(clippy::too_many_arguments)]
+fn cost_scaled(
+    odo: &[Pose],
+    x: &[Pose],
+    theta: &[[f64; CAL]],
+    sc: &[f64],
+    seg: &[Option<usize>],
+    edges: &[Edge],
+    landmarks: &[Landmark],
+    heights: &[HeightMark],
+    cfg: &GraphConfig,
+) -> f64 {
+    let mut s: f64 = edges
+        .iter()
+        .enumerate()
+        .map(|(i, e)| match seg.get(i).copied().flatten() {
+            Some(j) => chi2(&scaled(e, sc[j]), x),
+            None => chi2(e, x),
+        })
+        .sum();
+    s += scale_prior_cost(sc, cfg);
     for t in theta {
         s += (0..CAL).map(|p| cfg.cal_info[p] * t[p] * t[p]).sum::<f64>();
     }
@@ -552,25 +687,28 @@ pub fn solve_with(
 
 /// Where the unknowns of [`solve_cal`] sit: each keyframe's `kd` in turn (its pose's 6, then,
 /// with IMU factors, its velocity's 3 and, with `--imu-bias`, its bias's 6), then the IMU's
-/// shared unknowns ([`crate::imu::ImuChain::globals`]), then from `cb` each lens's [`CAL`];
-/// `nv` in all.
+/// shared unknowns ([`crate::imu::ImuChain::globals`]), then from `cb` each lens's [`CAL`],
+/// then from `cs` the odometry's scale segments ([`ScaleConfig`]); `nv` in all.
 struct Layout {
     imu: Option<&'static crate::imu::ImuChain>,
     kd: usize,
     cb: usize,
+    cs: usize,
     nv: usize,
 }
 
 impl Layout {
-    fn new(n: usize, nl: usize, cfg: &GraphConfig) -> Layout {
+    fn new(n: usize, nl: usize, ns: usize, cfg: &GraphConfig) -> Layout {
         let imu = cfg.imu.filter(|m| m.len() == n);
         let kd = imu.map_or(6, |m| m.dim());
         let cb = kd * n + imu.map_or(0, |m| m.globals());
+        let cs = cb + CAL * nl;
         Layout {
             imu,
             kd,
             cb,
-            nv: cb + CAL * nl,
+            cs,
+            nv: cs + ns,
         }
     }
 }
@@ -583,6 +721,8 @@ pub struct CalSolve {
     /// Their covariance at the solution, the poses and landmarks marginalised: [`CAL`] × lenses
     /// square, in `theta`'s order. None without lenses, or if the information was not positive.
     pub cov: Option<Vec<Vec<f64>>>,
+    /// The odometry's scale as solved (None: not solved).
+    pub scale: Option<ScaleSolve>,
 }
 
 /// As [`solve_with`], with the calibration of the lenses whose sightings carry
@@ -600,12 +740,14 @@ pub fn solve_cal(
 ) -> CalSolve {
     let n = odo.len();
     let nl = theta0.len();
-    let lay = Layout::new(n, nl, cfg);
-    let (kd, cb, dim) = (lay.kd, lay.cb, lay.nv);
+    let (seg, ns) = scale_segments(edges, cfg);
+    let lay = Layout::new(n, nl, ns, cfg);
+    let (kd, cb, cs, dim) = (lay.kd, lay.cb, lay.cs, lay.nv);
     let imu = lay.imu;
     let mut st = imu.map(|m| m.state());
     let mut x = start.to_vec();
     let mut theta = theta0.to_vec();
+    let mut sc = vec![0.0; ns];
     let mut least: Vec<usize> = (0..n).collect();
     if imu.is_some() {
         // The IMU factors tie each keyframe to the one before.
@@ -647,6 +789,7 @@ pub fn solve_cal(
             odo,
             &x,
             &theta,
+            (&sc, &seg),
             st.as_ref(),
             edges,
             landmarks,
@@ -656,7 +799,8 @@ pub fn solve_cal(
         );
         // Levenberg-Marquardt: a step is taken only if it lowers the cost; if it does not,
         // the diagonal is raised and the step tried again, shorter.
-        let before = cost_cal(odo, &x, &theta, edges, landmarks, heights, cfg) + imu_cost(&x, &st);
+        let before = cost_scaled(odo, &x, &theta, &sc, &seg, edges, landmarks, heights, cfg)
+            + imu_cost(&x, &st);
         let mut biggest = 0.0f64;
         let mut taken = false;
         while damping < 1e8 {
@@ -694,11 +838,15 @@ pub fn solve_cal(
                     *v -= d[cb + CAL * l + p];
                 }
             }
-            if cost_cal(odo, &y, &yt, edges, landmarks, heights, cfg) + imu_cost(&y, &sy) <= before
+            let ys: Vec<f64> = sc.iter().enumerate().map(|(j, v)| v - d[cs + j]).collect();
+            if cost_scaled(odo, &y, &yt, &ys, &seg, edges, landmarks, heights, cfg)
+                + imu_cost(&y, &sy)
+                <= before
             {
                 biggest = d.iter().fold(0.0f64, |m, v| m.max(v.abs()));
                 x = y;
                 theta = yt;
+                sc = ys;
                 st = sy;
                 damping /= 5.0;
                 taken = true;
@@ -710,13 +858,15 @@ pub fn solve_cal(
             break;
         }
     }
-    // The calibration's covariance: its rows are last, so the bottom-right block L_c of the
-    // factor of the whole information gives the marginal information L_c L_cᵀ.
-    let cov = if nl > 0 {
+    // The covariance of the calibration and the scale: their rows are last, so the
+    // bottom-right block L_t of the factor of the whole information gives their marginal
+    // information L_t L_tᵀ.
+    let (cov, scale) = if nl + ns > 0 {
         let (mut h, _) = assemble(
             odo,
             &x,
             &theta,
+            (&sc, &seg),
             st.as_ref(),
             edges,
             landmarks,
@@ -724,8 +874,8 @@ pub fn solve_cal(
             cfg,
             &first,
         );
-        if h.factor() {
-            let m = CAL * nl;
+        let joint = if h.factor() {
+            let m = CAL * nl + ns;
             let lc: Vec<Vec<f64>> = (0..m)
                 .map(|a| {
                     let row = h.row(cb + a);
@@ -744,10 +894,36 @@ pub fn solve_cal(
             invert(info)
         } else {
             None
-        }
+        };
+        let m = CAL * nl;
+        let cov = joint
+            .as_ref()
+            .filter(|_| nl > 0)
+            .map(|c| c[..m].iter().map(|r| r[..m].to_vec()).collect());
+        let scale = (ns > 0).then(|| {
+            let mut from = vec![f64::NAN; ns];
+            let mut travel = 0.0;
+            for (e, j) in edges.iter().zip(&seg) {
+                if let Some(j) = j {
+                    if from[*j].is_nan() {
+                        from[*j] = travel;
+                    }
+                    travel += crate::math::norm(e.z.t);
+                }
+            }
+            ScaleSolve {
+                s: sc.clone(),
+                sd: (0..ns)
+                    .map(|j| joint.as_ref().map_or(f64::NAN, |c| c[m + j][m + j].sqrt()))
+                    .collect(),
+                from,
+            }
+        });
+        (cov, scale)
     } else {
-        None
+        (None, None)
     };
+    LAST_SCALE.with(|c| *c.borrow_mut() = scale.clone());
     if let (Some(m), Some(s)) = (imu, st) {
         m.set_state(s);
     }
@@ -755,6 +931,7 @@ pub fn solve_cal(
         poses: x,
         theta,
         cov,
+        scale,
     }
 }
 
@@ -796,6 +973,7 @@ fn assemble(
     odo: &[Pose],
     x: &[Pose],
     theta: &[[f64; CAL]],
+    (sc, seg): (&[f64], &[Option<usize>]),
     st: Option<&crate::imu::ImuState>,
     edges: &[Edge],
     landmarks: &[Landmark],
@@ -805,8 +983,8 @@ fn assemble(
 ) -> (Skyline, Vec<f64>) {
     let n = x.len();
     let nl = theta.len();
-    let lay = Layout::new(n, nl, cfg);
-    let (kd, cb, dim) = (lay.kd, lay.cb, lay.nv);
+    let lay = Layout::new(n, nl, sc.len(), cfg);
+    let (kd, cb, cs, dim) = (lay.kd, lay.cb, lay.cs, lay.nv);
     debug_assert_eq!(dim, first.len());
     let imu = lay.imu;
     // Keyframe 0's tilt is held by the gauge without the IMU and weighed with it.
@@ -824,9 +1002,38 @@ fn assemble(
             }
         }
     };
-    for e in edges {
+    for (i, e) in edges.iter().enumerate() {
+        let j = seg.get(i).copied().flatten();
+        let es;
+        let e = match j {
+            Some(j) => {
+                es = scaled(e, sc[j]);
+                &es
+            }
+            None => e,
+        };
         let (r, ja, jb) = linearise(e, x);
         let (wa, wb) = (jt_info(&ja, &e.info), jt_info(&jb, &e.info));
+        if let Some(j) = j {
+            // The residual's shift is R_zᵀ (y.t − (1 + s) t_z): along s, −R_zᵀ t_z / (1 + s)
+            // with z already scaled.
+            let rzt = transpose(&e.z.r);
+            let t = e.z.t.map(|v| v / (1.0 + sc[j]));
+            let mut js = [0.0; 6];
+            for a in 0..3 {
+                js[3 + a] = -(0..3).map(|b| rzt[a][b] * t[b]).sum::<f64>();
+            }
+            // jsᵀ info: a row of 6.
+            let wsr: [f64; 6] =
+                std::array::from_fn(|b| (0..6).map(|k| js[k] * e.info[k][b]).sum::<f64>());
+            let row = cs + j;
+            g[row] += (0..6).map(|k| wsr[k] * r[k]).sum::<f64>();
+            *h.at(row, row) += (0..6).map(|k| wsr[k] * js[k]).sum::<f64>();
+            for a in 0..6 {
+                *h.at(row, kd * e.a + a) += (0..6).map(|k| wsr[k] * ja[k][a]).sum::<f64>();
+                *h.at(row, kd * e.b + a) += (0..6).map(|k| wsr[k] * jb[k][a]).sum::<f64>();
+            }
+        }
         let prod = |w: &M6, j: &M6| {
             let mut m = [[0.0; 6]; 6];
             for a in 0..6 {
@@ -1015,6 +1222,21 @@ fn assemble(
             let i = cb + CAL * l + p;
             g[i] += cfg.cal_info[p] * v;
             *h.at(i, i) += cfg.cal_info[p];
+        }
+    }
+    // The scale: the first segment's held to zero, each to the one before.
+    if let Some(c) = cfg.scale.filter(|_| !sc.is_empty()) {
+        let w0 = 1.0 / (c.sigma * c.sigma);
+        g[cs] += w0 * sc[0];
+        *h.at(cs, cs) += w0;
+        let w = 1.0 / (c.walk * c.walk);
+        for j in 1..sc.len() {
+            let r = sc[j] - sc[j - 1];
+            g[cs + j] += w * r;
+            g[cs + j - 1] -= w * r;
+            *h.at(cs + j, cs + j) += w;
+            *h.at(cs + j - 1, cs + j - 1) += w;
+            *h.at(cs + j, cs + j - 1) -= w;
         }
     }
     if imu.is_none() {
@@ -1213,6 +1435,7 @@ mod tests {
                 b,
                 z: truth[a].inv().mul(&truth[b]),
                 info: diagonal(0.002, 0.02),
+                odo: false,
             });
         }
         let x = solve(&odo, &edges, &cfg);
@@ -1414,5 +1637,133 @@ mod tests {
         let gap = |p: &[Pose]| p[19].inv().mul(&p[22]).t;
         let d = sub(gap(&x), gap(&truth));
         assert!(crate::math::norm(d) < 0.02, "{d:?}");
+    }
+
+    /// A lawn of trees and a path that goes out and back past them twice (four legs 4 m
+    /// apart), its odometry's steps `stretch`ed: the truth's steps times stretch[leg].
+    fn stretched_walk(stretch: [f64; 4]) -> (Vec<Pose>, Vec<Pose>, Vec<Landmark>) {
+        let step = Pose {
+            r: I3,
+            t: [1.0, 0.0, 0.0],
+        };
+        let turn = |side: f64| Pose {
+            r: exp([0.0, 0.0, std::f64::consts::PI]),
+            t: [0.0, side * 4.0, 0.0],
+        };
+        let (mut truth, mut odo) = (vec![Pose::IDENTITY], vec![Pose::IDENTITY]);
+        for k in 0..160 {
+            let leg = k / 40;
+            let s = match k % 40 {
+                39 if leg < 3 => turn(if leg % 2 == 0 { -1.0 } else { 1.0 }),
+                _ => step,
+            };
+            truth.push(truth[k].mul(&s));
+            let mut st = s;
+            st.t = st.t.map(|v| v * stretch[leg]);
+            odo.push(odo[k].mul(&st));
+        }
+        let mut landmarks = Vec::new();
+        for i in 0..20 {
+            let tree = [2.0 * i as f64, -6.0 + 4.0 * (i % 4) as f64 + 1.0, 1.0];
+            let obs: Vec<PointObs> = truth
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| crate::math::norm(sub(p.t, tree)) < 8.0)
+                .map(|(k, p)| PointObs {
+                    k,
+                    q: p.inv().apply(tree),
+                    w: [[1e4, 0.0], [0.0, 1e4]],
+                    cal: None,
+                })
+                .collect();
+            landmarks.push(Landmark { obs, prior: None });
+        }
+        (truth, odo, landmarks)
+    }
+
+    /// The odometry's steps 0.5 % long: trunks seen from keyframes metres apart find the
+    /// scale, and the far end comes back; without the scale unknown it stays out.
+    #[test]
+    fn trunks_find_the_scale() {
+        let (truth, odo, landmarks) = stretched_walk([1.005; 4]);
+        let plain = GraphConfig::default();
+        let edges = odometry_edges(&odo, &plain);
+        assert!(edges.iter().all(|e| e.odo));
+        let x = solve_from(&odo, &odo, &edges, &landmarks, &plain);
+        let end = |x: &[Pose]| apart(&x[39], &truth[39]);
+        assert!(end(&odo) > 0.15, "{}", end(&odo));
+        let with = GraphConfig {
+            scale: Some(ScaleConfig::default()),
+            ..plain
+        };
+        let s = solve_cal(&odo, &odo, &[], &edges, &landmarks, &[], &with);
+        let sc = s.scale.expect("a scale");
+        assert_eq!(sc.s.len(), 1);
+        let want = 1.0 / 1.005 - 1.0;
+        assert!((sc.s[0] - want).abs() < 2e-4, "{:?} against {want}", sc.s);
+        assert!(sc.sd[0] > 0.0 && sc.sd[0] < 0.003, "{:?}", sc.sd);
+        assert!(
+            end(&s.poses) < end(&x) / 3.0,
+            "{} {}",
+            end(&s.poses),
+            end(&x)
+        );
+        assert!(last_scale().is_some_and(|l| l.s == sc.s));
+    }
+
+    /// With the odometry alone the scale stays at zero, and its sigma is the prior's.
+    #[test]
+    fn odometry_alone_keeps_the_scale() {
+        let (_, odo, _) = stretched_walk([1.005; 4]);
+        let cfg = GraphConfig {
+            scale: Some(ScaleConfig::default()),
+            ..GraphConfig::default()
+        };
+        let edges = odometry_edges(&odo, &cfg);
+        let s = solve_cal(&odo, &odo, &[], &edges, &[], &[], &cfg);
+        let sc = s.scale.unwrap();
+        assert!(sc.s[0].abs() < 1e-9, "{:?}", sc.s);
+        assert!((sc.sd[0] - 0.02).abs() < 1e-4, "{:?}", sc.sd);
+        let moved = s
+            .poses
+            .iter()
+            .zip(&odo)
+            .map(|(a, b)| apart(a, b))
+            .fold(0.0, f64::max);
+        assert!(moved < 1e-6, "{moved}");
+        // Off, nothing is solved or kept.
+        let s = solve_cal(&odo, &odo, &[], &edges, &[], &[], &GraphConfig::default());
+        assert!(s.scale.is_none() && last_scale().is_none());
+    }
+
+    /// A scale that changes along the path: segments of 40 m, loosely tied, find each leg's.
+    #[test]
+    fn segments_follow_a_changing_scale() {
+        let stretch = [1.006, 1.002, 0.998, 0.994];
+        let (_, odo, landmarks) = stretched_walk(stretch);
+        let cfg = GraphConfig {
+            scale: Some(ScaleConfig {
+                segment: 40.0,
+                walk: 0.01,
+                ..ScaleConfig::default()
+            }),
+            ..GraphConfig::default()
+        };
+        let edges = odometry_edges(&odo, &cfg);
+        let s = solve_cal(&odo, &odo, &[], &edges, &landmarks, &[], &cfg);
+        let sc = s.scale.unwrap();
+        assert!(sc.s.len() >= 4, "{:?}", sc.from);
+        // Each leg's middle segment against the stretch it had.
+        for (leg, f) in stretch.iter().enumerate() {
+            let at = 40.0 * leg as f64 + 20.0;
+            let j = sc.from.iter().rposition(|v| *v <= at).unwrap();
+            let want = 1.0 / f - 1.0;
+            assert!(
+                (sc.s[j] - want).abs() < 1.5e-3,
+                "leg {leg}: {} against {want} ({:?})",
+                sc.s[j],
+                sc.s
+            );
+        }
     }
 }
