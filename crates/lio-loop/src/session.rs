@@ -340,11 +340,13 @@ pub fn refine(first: &[Tree], other: &[Tree], o: Offset, cfg: &MatchConfig) -> T
     }
 }
 
-fn distinct(a: &Offset, b: &Offset, cfg: &MatchConfig) -> bool {
+fn distinct(a: &Offset, b: &Offset, at: V3, cfg: &MatchConfig) -> bool {
     let turn = (a.yaw - b.yaw + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU)
         - std::f64::consts::PI;
-    // Compared where the trees are, not at the origin: the shift of the tables' middle.
-    (a.t[0] - b.t[0]).hypot(a.t[1] - b.t[1]) > cfg.distinct_shift || turn.abs() > cfg.distinct_turn
+    // Compared where the trees are, not at the origin: a turn of a degree moves a table 100 m
+    // from its origin by nearly 2 m there.
+    let (p, q) = (a.apply(at), b.apply(at));
+    (p[0] - q[0]).hypot(p[1] - q[1]) > cfg.distinct_shift || turn.abs() > cfg.distinct_turn
 }
 
 /// The offset that puts `other`'s trees on `first`'s (see the module's notes), or why there is
@@ -373,6 +375,12 @@ pub fn match_trees(first: &[Tree], other: &[Tree], cfg: &MatchConfig) -> Result<
     let mut order: Vec<usize> = (0..other.len()).collect();
     order.sort_by(|&a, &b| other[b].dbh.total_cmp(&other[a].dbh).then(a.cmp(&b)));
     order.truncate(cfg.base);
+    let n = other.len() as f64;
+    let mid: V3 = [
+        other.iter().map(|t| t.x).sum::<f64>() / n,
+        other.iter().map(|t| t.y).sum::<f64>() / n,
+        0.0,
+    ];
     // The best offset of each distinct region: (offset, trees landing).
     let mut found: Vec<(Offset, usize)> = Vec::new();
     let mut tried = 0usize;
@@ -409,7 +417,7 @@ pub fn match_trees(first: &[Tree], other: &[Tree], cfg: &MatchConfig) -> Result<
                     if n < cfg.min_trees {
                         continue;
                     }
-                    match found.iter_mut().find(|(f, _)| !distinct(f, &o, cfg)) {
+                    match found.iter_mut().find(|(f, _)| !distinct(f, &o, mid, cfg)) {
                         Some(f) if n > f.1 => *f = (o, n),
                         Some(_) => {}
                         None => found.push((o, n)),
@@ -432,7 +440,7 @@ pub fn match_trees(first: &[Tree], other: &[Tree], cfg: &MatchConfig) -> Result<
     let mut m = refine(first, other, start, cfg);
     m.runner_up = found
         .iter()
-        .filter(|(o, _)| distinct(o, &m.offset, cfg) && distinct(o, &start, cfg))
+        .filter(|(o, _)| distinct(o, &m.offset, mid, cfg) && distinct(o, &start, mid, cfg))
         .map(|f| f.1)
         .max()
         .unwrap_or(0);
@@ -1011,6 +1019,40 @@ mod tests {
             m.pairs.len()
         );
         assert!(m.runner_up * 3 < m.best, "{} {}", m.best, m.runner_up);
+    }
+
+    /// The same with the session's world far from its trees (its origin 150 m away) and its
+    /// table bent as a drifting path bends it (a degree of turn across the site): the match is
+    /// not split into near-copies of itself, and still lands the trees.
+    #[test]
+    fn far_and_bent_tables_still_match() {
+        let mut rng = Lcg(23);
+        let site = forest(&mut rng, 150, 60.0);
+        let first: Vec<Tree> = site.iter().filter(|t| t.x < 40.0).cloned().collect();
+        let truth = Offset {
+            yaw: -100f64.to_radians(),
+            t: [-120.0, 90.0, -3.0],
+        };
+        let mut other = session_table(&mut rng, &site, 20.0, &truth);
+        let (cx, cy) = (other[0].x, other[0].y);
+        for t in &mut other {
+            // A bend: each tree turned about the table's first tree by 0.02 deg a metre from it.
+            let (dx, dy) = (t.x - cx, t.y - cy);
+            let a = (0.02 * dx.hypot(dy)).to_radians();
+            let (s, c) = a.sin_cos();
+            t.x = cx + c * dx - s * dy;
+            t.y = cy + s * dx + c * dy;
+        }
+        let m = match_trees(&first, &other, &MatchConfig::default()).unwrap();
+        assert!(m.pairs.len() >= 20, "{}", m.pairs.len());
+        assert!(m.runner_up * 2 < m.best, "{} {}", m.best, m.runner_up);
+        // Bent, the table has no one true offset: what counts is that the right trees pair.
+        let wrong = m
+            .pairs
+            .iter()
+            .filter(|&&(i, j)| first[i].id + 500 != other[j].id)
+            .count();
+        assert!(wrong <= 2, "{wrong} of {}", m.pairs.len());
     }
 
     /// Tables with nothing in common are refused, not matched.
