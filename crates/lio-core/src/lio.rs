@@ -14,6 +14,7 @@ use crate::imu_process::{ImuProcess, MeasureGroup, Timeline};
 use crate::mat::{Mat3, Vec3};
 use crate::plane::{NUM_MATCH_POINTS, esti_plane};
 use crate::point::Point;
+use crate::prior::{self, PosePrior, PriorConfig, PriorUse, RerunInput};
 use crate::so3::Quat;
 use crate::state::{DOF, State};
 use crate::voxel;
@@ -98,6 +99,27 @@ pub struct FrameOutput {
     pub downsampled_points: usize,
     pub effective_features: usize,
     pub map_points: usize,
+    /// Mean |point-to-plane distance| of the effective features at the last iteration (m).
+    pub residual_mean: f64,
+    /// Rerun only: effective features whose plane came from the corrected map.
+    pub prior_map_features: usize,
+    /// Rerun only: the pose prior applied in this frame, if any.
+    pub prior: Option<PriorUse>,
+}
+
+/// The rerun's working state (see [`crate::prior`]).
+struct Rerun {
+    /// As given, levelled; moved out once installed.
+    input: Option<RerunInput>,
+    cfg: PriorConfig,
+    /// Levelled from the filter's world, and the filter's up, once the IMU is initialised.
+    lv: Quat,
+    up: Vec3,
+    /// The corrected path in the filter's world, by time; keyframe times, and the next one due.
+    path: Vec<PosePrior>,
+    keys: Vec<f64>,
+    next_key: usize,
+    map: Option<IkdTree>,
 }
 
 pub struct Lio {
@@ -117,8 +139,13 @@ pub struct Lio {
     first_lidar_time: f64,
     local_map: Option<BoxPoint>,
     point_selected_surf: Vec<bool>,
+    point_from_prior: Vec<bool>,
     nearest_points: Vec<Vec<Point>>,
     limit: [f64; DOF],
+    rerun: Option<Rerun>,
+    /// Per-frame stats of the last update: (sum of |residual|, features from the corrected map).
+    last_stats: (f64, usize),
+    last_prior: Option<PriorUse>,
 }
 
 impl Lio {
@@ -143,13 +170,105 @@ impl Lio {
             first_lidar_time: 0.0,
             local_map: None,
             point_selected_surf: Vec::new(),
+            point_from_prior: Vec::new(),
             nearest_points: Vec::new(),
             limit: [0.001; DOF],
+            rerun: None,
+            last_stats: (0.0, 0),
+            last_prior: None,
         }
     }
 
-    pub fn config(&self) -> &LioConfig {
-        &self.cfg
+    /// Makes this run a rerun (UAV document 22): pose priors at their times and the corrected map
+    /// to match against, both in the levelled world (see [`crate::prior`]). Call before the first
+    /// frame. Nothing changes for a run without it.
+    pub fn set_rerun(&mut self, input: RerunInput) {
+        self.rerun = Some(Rerun {
+            cfg: input.cfg,
+            input: Some(input),
+            lv: Quat::IDENTITY,
+            up: Vec3::new(0.0, 0.0, 1.0),
+            path: Vec::new(),
+            keys: Vec::new(),
+            next_key: 0,
+            map: None,
+        });
+    }
+
+    /// The rotation from the filter's world to the levelled world the rerun's priors and map
+    /// came in, once the IMU is initialised. A driver levels its output with it on a rerun.
+    pub fn levelling(&self) -> Option<Quat> {
+        self.rerun
+            .as_ref()
+            .filter(|r| r.input.is_none())
+            .map(|r| r.lv)
+    }
+
+    /// Size of the corrected map, once installed.
+    pub fn prior_map_points(&self) -> usize {
+        self.rerun
+            .as_ref()
+            .and_then(|r| r.map.as_ref())
+            .map_or(0, IkdTree::valid_num)
+    }
+
+    /// Carries the rerun's priors and map into the filter's world, from its gravity.
+    fn install_rerun(&mut self) {
+        let map_size = self.cfg.filter_size_map as f32;
+        let grav = self.kf.x.grav.vec;
+        let Some(r) = self.rerun.as_mut() else { return };
+        let Some(input) = r.input.take() else { return };
+        let lv = prior::levelling_from_gravity(&grav);
+        let inv = lv.conjugate();
+        r.lv = lv;
+        r.up = (grav * -1.0).normalized();
+        r.keys = input.keyframe_times.clone();
+        r.keys.sort_by(f64::total_cmp);
+        r.path = input
+            .path
+            .iter()
+            .map(|p| PosePrior {
+                t: p.t,
+                pos: inv.rotate(&p.pos),
+                rot: inv * p.rot,
+            })
+            .collect();
+        r.path.sort_by(|a, b| a.t.total_cmp(&b.t));
+        if !input.map.is_empty() {
+            let pts: Vec<Point> = prior::thin(&input.map, r.cfg.map_voxel)
+                .into_iter()
+                .map(|p| {
+                    let v = inv.rotate(&Vec3::new(
+                        f64::from(p[0]),
+                        f64::from(p[1]),
+                        f64::from(p[2]),
+                    ));
+                    Point::new(v[0] as f32, v[1] as f32, v[2] as f32)
+                })
+                .collect();
+            let mut tree = IkdTree::default();
+            tree.set_downsample_param(map_size);
+            tree.build(pts);
+            r.map = Some(tree);
+        }
+    }
+
+    /// The prior for a frame ending at `t`, in the filter's world: due if a keyframe's time has
+    /// passed (by at most `time_tol`) since the last prior; the path interpolated to `t`.
+    fn prior_at(&mut self, t: f64) -> Option<PosePrior> {
+        let r = self.rerun.as_mut()?;
+        let mut due = None;
+        while let Some(&k) = r.keys.get(r.next_key) {
+            if k > t + 1e-6 {
+                break;
+            }
+            if t - k <= r.cfg.time_tol {
+                due = Some(k);
+            }
+            r.next_key += 1;
+        }
+        due?;
+        prior::interpolate(&r.path, t)
     }
 
     /// `imu_cbk`.
@@ -279,6 +398,13 @@ impl Lio {
             downsampled_points: down,
             effective_features: eff,
             map_points: self.tree.valid_num(),
+            residual_mean: if eff > 0 {
+                self.last_stats.0 / eff as f64
+            } else {
+                0.0
+            },
+            prior_map_features: self.last_stats.1,
+            prior: self.last_prior,
         }
     }
 
@@ -289,12 +415,17 @@ impl Lio {
             self.flg_first_scan = false;
             return self.output(FrameKind::FirstScan, None, 0, 0);
         }
+        self.last_stats = (0.0, 0);
+        self.last_prior = None;
         let meas = std::mem::take(&mut self.meas);
         let processed = self.imu.process(&meas, &mut self.kf);
         self.meas = meas;
         let Some((undistorted, timeline)) = processed else {
             return self.output(FrameKind::ImuInit, None, 0, 0);
         };
+        if self.rerun.as_ref().is_some_and(|r| r.input.is_some()) {
+            self.install_rerun();
+        }
         let state = self.kf.x;
         if undistorted.is_empty() {
             return self.output(FrameKind::Skipped, Some(timeline), 0, 0);
@@ -323,15 +454,36 @@ impl Lio {
         }
 
         let n = down_body.len();
+        let prior_now = self.prior_at(self.meas.lidar_end_time);
         if self.point_selected_surf.len() < n {
             self.point_selected_surf.resize(n, true);
         }
         self.nearest_points.resize(n, Vec::new());
+        self.point_from_prior.resize(n, false);
         let mut effective = 0;
+        let mut stats = (0.0, 0);
+        let rerun_frame = self.rerun.as_ref().map(|r| (r.lv, r.up, r.cfg));
+        let before = match (prior_now, rerun_frame) {
+            (Some(p), Some((lv, up, cfg))) => Some(
+                prior::prior_rows(
+                    &p,
+                    &cfg,
+                    &lv,
+                    &up,
+                    &self.kf.x.pos,
+                    &self.kf.x.rot,
+                    LASER_POINT_COV,
+                )
+                .2,
+            ),
+            _ => None,
+        };
         {
             let tree = &self.tree;
+            let prior_map = self.rerun.as_ref().and_then(|r| r.map.as_ref());
             let selected = &mut self.point_selected_surf[..n];
             let nearest = &mut self.nearest_points[..];
+            let from_prior = &mut self.point_from_prior[..n];
             let extrinsic_est = self.cfg.extrinsic_est_en;
             let body = &down_body;
             self.kf.update_iterated_dyn_share_modified(
@@ -339,9 +491,46 @@ impl Lio {
                 self.cfg.max_iteration,
                 &self.limit,
                 |s, d| {
-                    effective = h_share_model(s, body, tree, nearest, selected, extrinsic_est, d);
+                    let (eff, st) = h_share_model(
+                        s,
+                        body,
+                        tree,
+                        prior_map,
+                        nearest,
+                        selected,
+                        from_prior,
+                        extrinsic_est,
+                        d,
+                    );
+                    effective = eff;
+                    stats = st;
+                    if let (Some(p), Some((lv, up, cfg))) = (prior_now, rerun_frame) {
+                        let (rows, h, _, _) =
+                            prior::prior_rows(&p, &cfg, &lv, &up, &s.pos, &s.rot, LASER_POINT_COV);
+                        d.h_x.extend_from_slice(&rows);
+                        d.h.extend_from_slice(&h);
+                        d.valid = true;
+                    }
                 },
             );
+        }
+        self.last_stats = stats;
+        if let (Some(p), Some((lv, up, cfg)), Some(before)) = (prior_now, rerun_frame, before) {
+            let (_, _, after, weight) = prior::prior_rows(
+                &p,
+                &cfg,
+                &lv,
+                &up,
+                &self.kf.x.pos,
+                &self.kf.x.rot,
+                LASER_POINT_COV,
+            );
+            self.last_prior = Some(PriorUse {
+                t: p.t,
+                before,
+                after,
+                weight,
+            });
         }
         let corrected = self.kf.x;
         self.map_incremental(&down_body, &corrected, flg_ekf_inited);
@@ -458,22 +647,29 @@ type Match = Option<([f32; 3], f32)>;
 
 /// `h_share_model`: matches each downsampled point to a plane in the map and
 /// fills the measurement Jacobian and residuals. Returns the number of
-/// effective features.
+/// effective features, and (sum of their |residuals|, how many of them matched
+/// the rerun's corrected map). With a corrected map (`prior_map`, rerun only),
+/// each point looks for its neighbours there first and in `tree` only if that
+/// map has too few near it.
+#[allow(clippy::too_many_arguments)]
 fn h_share_model(
     s: &State,
     body: &[Point],
     tree: &IkdTree,
+    prior_map: Option<&IkdTree>,
     nearest: &mut [Vec<Point>],
     selected: &mut [bool],
+    from_prior: &mut [bool],
     extrinsic_est: bool,
     d: &mut DynShare,
-) -> usize {
+) -> (usize, (f64, usize)) {
     let search = d.converge;
-    let matches: Vec<Match> = body
+    let matches: Vec<(Match, bool)> = body
         .par_iter()
         .zip(nearest.par_iter_mut())
         .zip(selected.par_iter_mut())
-        .map_init(Vec::new, |dists, ((pb, near), sel)| {
+        .zip(from_prior.par_iter_mut())
+        .map_init(Vec::new, |dists, (((pb, near), sel), fp)| {
             let p_body = Vec3::new(f64::from(pb.x), f64::from(pb.y), f64::from(pb.z));
             let g = s
                 .rot
@@ -481,34 +677,48 @@ fn h_share_model(
                 + s.pos;
             let world = Point::new(g[0] as f32, g[1] as f32, g[2] as f32);
             if search {
-                tree.nearest_search(&world, NUM_MATCH_POINTS, f32::INFINITY, near, dists);
+                let mut found = false;
+                if let Some(pm) = prior_map {
+                    pm.nearest_search(&world, NUM_MATCH_POINTS, f32::INFINITY, near, dists);
+                    found = near.len() >= NUM_MATCH_POINTS && dists[NUM_MATCH_POINTS - 1] <= 5.0;
+                }
+                if !found {
+                    tree.nearest_search(&world, NUM_MATCH_POINTS, f32::INFINITY, near, dists);
+                }
                 *sel = near.len() >= NUM_MATCH_POINTS && dists[NUM_MATCH_POINTS - 1] <= 5.0;
+                *fp = found;
             }
+            let from_prior = *fp;
             if !*sel {
-                return None;
+                return (None, false);
             }
             *sel = false;
-            let abcd = esti_plane(near, 0.1)?;
+            let Some(abcd) = esti_plane(near, 0.1) else {
+                return (None, false);
+            };
             let pd2 = abcd[0] * world.x + abcd[1] * world.y + abcd[2] * world.z + abcd[3];
             // `float s = 1 - 0.9 * fabs(pd2) / sqrt(p_body.norm())`: computed in
             // double, stored as float, compared in double.
             let score = (1.0 - 0.9 * f64::from(pd2.abs()) / p_body.norm().sqrt()) as f32;
             if f64::from(score) > 0.9 {
                 *sel = true;
-                Some(([abcd[0], abcd[1], abcd[2]], pd2))
+                (Some(([abcd[0], abcd[1], abcd[2]], pd2)), from_prior)
             } else {
-                None
+                (None, false)
             }
         })
         .collect();
+    let mut stats = (0.0, 0);
 
     d.h_x.clear();
     d.h.clear();
-    for (i, m) in matches.iter().enumerate() {
+    for (i, (m, from_prior)) in matches.iter().enumerate() {
         let Some((normal, pd2)) = m else { continue };
         if !selected[i] {
             continue;
         }
+        stats.0 += f64::from(pd2.abs());
+        stats.1 += usize::from(*from_prior);
         let pb = &body[i];
         let be = Vec3::new(f64::from(pb.x), f64::from(pb.y), f64::from(pb.z));
         let point_this = s.offset_r_l_i.rotate(&be) + s.offset_t_l_i;
@@ -533,5 +743,5 @@ fn h_share_model(
     if d.h_x.is_empty() {
         d.valid = false;
     }
-    d.h_x.len()
+    (d.h_x.len(), stats)
 }

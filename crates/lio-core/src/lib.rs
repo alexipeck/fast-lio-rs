@@ -13,6 +13,7 @@ pub mod lio;
 pub mod mat;
 pub mod plane;
 pub mod point;
+pub mod prior;
 pub mod process;
 pub mod rays;
 pub mod s2;
