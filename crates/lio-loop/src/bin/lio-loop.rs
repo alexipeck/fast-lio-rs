@@ -6,6 +6,7 @@
 //! `keyframes.tum` (the keyframes after the solve) and `trajectory.tum` (the path at every
 //! frame after the solve).
 
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,6 +15,7 @@ use std::time::Instant;
 use lio_loop::anchor::{self, AnchorConfig, Fit, Tree};
 use lio_loop::keyframe::{Keyframe, read_keyframes, read_tum, write_tum};
 use lio_loop::math::{Pose, mul, sub, transpose};
+use lio_loop::overlap::{self, Kind, OverlapConfig};
 use lio_loop::terrain::{self, TerrainConfig};
 use lio_loop::{LoopConfig, Verdict, candidates, graph, kept_edges, run_jobs, solve};
 
@@ -25,6 +27,8 @@ const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--withhold T0:T1]... 
        [--straight 0.03] [--straight-slices 3] [--anchor check|always|never] [--drift-factor 3]
        [--inject-drift DEG-PER-M]]
       [--terrain [--terrain-cell 6] [--terrain-range 20] [--terrain-rounds 2]] [--gravity DEG]
+      [--overlap [--overlap-cell 2] [--overlap-share 0.3] [--overlap-reach 20] [--overlap-near 0]
+       [--overlap-passes 4] [--overlap-max 4000] [--overlap-agree 9] [--overlap-trunks 0.15]]
 DUMP holds keyframes.bin and frames.tum (lio-sch16t --keyframes). --withhold leaves out every
 redetection with either keyframe between T0 and T1 (s from the first frame), to score a place
 without its own loops. --no-loops solves with the odometry alone. --start replaces the dump's
@@ -52,7 +56,21 @@ the solved poses and solved again, --terrain-rounds fits in all. With trees it j
 tree-anchor pass (and --ground, if given); without, it is solved with the odometry (and the
 redetections) alone. --gravity holds every keyframe's tilt (where its rotation sends the
 world's up, not its heading) to the odometry's, which the IMU's gravity levels, to DEG
-(0.05 with --terrain, else off: roll and pitch then held to 0.2 deg as before; 0: off).";
+(0.05 with --terrain, else off: roll and pitch then held to 0.2 deg as before; 0: off).
+--overlap adds searches between every pair of keyframes whose views overlap, neighbouring lanes
+included: each keyframe's points within 30 m, placed at the start poses, counted in cells of
+--overlap-cell m; an older keyframe (every --target-stride-th, at least --min-travel m of travel
+back, its sensor within --overlap-reach m plus the drift allowed) is searched when
+--overlap-share of the smaller view's cells is in both; the best of each run of neighbouring old
+keyframes, at most --overlap-passes a keyframe, at most --overlap-max searches in all (most
+shared kept). --overlap-near M also pairs keyframes M m or more of travel apart when the travel
+between them is at least 1.5 times the distance between them (a turn onto the next lane). The
+searches are accepted as any other, but a confirming neighbour must have matched an old keyframe
+within --overlap-agree of this one's, and with --trees, the trunks seen from both sides must
+agree with the correction to --overlap-trunks m (median; 0: unchecked; none seen: kept). With
+--no-loops, the overlap searches alone run. loops.tsv then has four more columns: source
+(loops or the overlap kind), view_share, trunk slices seen from both sides and their median gap
+with the correction.";
 
 struct Args {
     dump: PathBuf,
@@ -73,6 +91,7 @@ struct Args {
     inject: f64,
     terrain: Option<TerrainConfig>,
     terrain_rounds: usize,
+    overlap: Option<OverlapConfig>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -87,6 +106,7 @@ fn parse_args() -> Result<Args, String> {
     let mut inject = 0.0;
     let (mut terrain_on, mut tcfg, mut terrain_rounds, mut gravity) =
         (false, TerrainConfig::default(), 2usize, None);
+    let (mut overlap_on, mut ocfg) = (false, OverlapConfig::default());
     let mut positional = Vec::new();
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -147,6 +167,15 @@ fn parse_args() -> Result<Args, String> {
             "--terrain-range" => tcfg.range = number(value()?)?,
             "--terrain-rounds" => terrain_rounds = (number(value()?)? as usize).max(1),
             "--gravity" => gravity = Some(number(value()?)?),
+            "--overlap" => overlap_on = true,
+            "--overlap-cell" => ocfg.cell = number(value()?)? as f32,
+            "--overlap-share" => ocfg.min_share = number(value()?)?,
+            "--overlap-reach" => ocfg.reach = number(value()?)?,
+            "--overlap-near" => ocfg.near_travel = number(value()?)?,
+            "--overlap-passes" => ocfg.passes = number(value()?)? as usize,
+            "--overlap-max" => ocfg.max_jobs = number(value()?)? as usize,
+            "--overlap-agree" => ocfg.agree_pair = number(value()?)? as usize,
+            "--overlap-trunks" => ocfg.trunk_tol = number(value()?)?,
             "-h" | "--help" => return Err(String::new()),
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             _ => positional.push(arg),
@@ -156,6 +185,10 @@ fn parse_args() -> Result<Args, String> {
         <[String; 2]>::try_from(positional).map_err(|_| "need DUMP and OUT".to_string())?;
     if trees.is_some() != trunk_points.is_some() {
         return Err("--trees and --trunk-points go together".into());
+    }
+    ocfg.range = cfg.register.max_range;
+    if overlap_on {
+        cfg.agree_pair = ocfg.agree_pair;
     }
     cfg.graph.gravity = gravity
         .unwrap_or(if terrain_on { 0.05 } else { 0.0 })
@@ -174,6 +207,7 @@ fn parse_args() -> Result<Args, String> {
         inject,
         terrain: terrain_on.then_some(tcfg),
         terrain_rounds,
+        overlap: overlap_on.then_some(ocfg),
         dump: dump.into(),
         out: out.into(),
         withhold,
@@ -768,6 +802,100 @@ fn anchor_pass(
     Ok(sol.poses)
 }
 
+/// Per overlap match: trunk slices seen from both sides, their median gap with and without it.
+type TrunkGaps = HashMap<(usize, usize), (usize, f64, f64)>;
+
+/// The trunk sightings at the start poses (the trees held out left out), and what they say of
+/// each overlap match: [`overlap::trunk_gap`].
+fn overlap_trunks(
+    a: &Args,
+    kfs: &[Keyframe],
+    frames: &[(f64, Pose)],
+    matches: &[lio_loop::register::Match],
+    extra: &HashMap<(usize, usize), (f64, Kind)>,
+    trees: &std::path::Path,
+    points: &std::path::Path,
+) -> Result<TrunkGaps, String> {
+    let io = |e: std::io::Error| e.to_string();
+    let began = Instant::now();
+    let trees: Vec<Tree> = anchor::read_trees(trees, a.min_dbh, a.merge).map_err(io)?;
+    let trunk = anchor::read_trunk_points(points).map_err(io)?;
+    let groups = anchor::group(kfs, frames, &trunk, &trees);
+    drop(trunk);
+    let start: Vec<Pose> = kfs.iter().map(|k| k.pose).collect();
+    let (radius, _) = anchor::radii(&groups, &trees, kfs, &start, &a.anchor);
+    let held = |t: usize| a.hold_out > 0 && t % a.hold_out == a.hold_out - 1;
+    let fits: Vec<Fit> = anchor::fits(&groups, &trees, &radius, &start, &a.anchor)
+        .into_iter()
+        .filter(|f| !held(f.tree))
+        .collect();
+    drop(groups);
+    let by = overlap::fits_by_keyframe(&fits, kfs.len());
+    let gaps: TrunkGaps = matches
+        .iter()
+        .filter(|m| extra.contains_key(&(m.i, m.j)))
+        .map(|m| {
+            (
+                (m.i, m.j),
+                overlap::trunk_gap(kfs, m, &by, a.cfg.register.target_span),
+            )
+        })
+        .collect();
+    eprintln!(
+        "overlap trunk check: {} sightings of {} trees (held out left out); {:.1} s",
+        fits.len(),
+        trees.len(),
+        began.elapsed().as_secs_f64()
+    );
+    Ok(gaps)
+}
+
+/// The overlap searches' fate, by kind, and what the trunks said of them.
+fn overlap_summary(
+    matches: &[lio_loop::register::Match],
+    verdicts: &[Verdict],
+    extra: &HashMap<(usize, usize), (f64, Kind)>,
+    trunk_gaps: &TrunkGaps,
+    rejected: &HashSet<(usize, usize)>,
+) {
+    for kind in [Kind::Revisit, Kind::Lane, Kind::Near] {
+        let mut c = [0usize; 6];
+        let (mut with, mut without) = (Vec::new(), Vec::new());
+        for (m, v) in matches.iter().zip(verdicts) {
+            if extra.get(&(m.i, m.j)).is_none_or(|e| e.1 != kind) {
+                continue;
+            }
+            if *v == Verdict::Withheld && rejected.contains(&(m.i, m.j)) {
+                c[5] += 1;
+            } else {
+                c[*v as usize] += 1;
+            }
+            if *v == Verdict::Kept
+                && let Some(g) = trunk_gaps.get(&(m.i, m.j))
+                && g.0 > 0
+            {
+                with.push(g.1);
+                without.push(g.2);
+            }
+        }
+        if c.iter().sum::<usize>() == 0 {
+            continue;
+        }
+        let n = with.len();
+        eprintln!(
+            "overlap, {kind:?}: {} searches, {} kept, {} poor fits, {} unconfirmed, {} trunks disagree, {} dropped after the first solve; {n} kept with trunks seen from both sides: {:.3} m apart with the correction, {:.3} m without (median)",
+            c.iter().sum::<usize>(),
+            c[Verdict::Kept as usize],
+            c[Verdict::PoorFit as usize],
+            c[Verdict::Alone as usize],
+            c[5],
+            c[Verdict::Outlier as usize],
+            quantile(&mut with, 0.5),
+            quantile(&mut without, 0.5),
+        );
+    }
+}
+
 /// Puts the keyframes on another path of the same frames (`--start`): each keyframe takes the
 /// pose of the frame it was made at. Returns that path as the frames' path.
 fn restart(
@@ -831,14 +959,51 @@ fn run(a: &Args) -> Result<(), String> {
         frames.len()
     );
 
-    let jobs = if a.no_loops {
+    let mut jobs = if a.no_loops {
         Vec::new()
     } else {
         candidates(&kfs, &a.cfg)
     };
+    // The searches by view overlap (--overlap) the revisit search did not make: (share, kind).
+    let mut extra: HashMap<(usize, usize), (f64, Kind)> = HashMap::new();
+    if let Some(oc) = &a.overlap {
+        let began = Instant::now();
+        let found = overlap::overlap_candidates(&kfs, &a.cfg, oc);
+        let mut have: HashSet<(usize, usize)> = jobs.iter().map(|j| (j.i, j.j)).collect();
+        let mut by = [0usize; 3];
+        for o in &found {
+            if have.insert((o.job.i, o.job.j)) {
+                jobs.push(o.job);
+                extra.insert((o.job.i, o.job.j), (o.share, o.kind));
+                by[o.kind as usize] += 1;
+            }
+        }
+        eprintln!(
+            "overlap: {} pairs by view overlap, {} of them not searched by the revisit search ({} revisits, {} neighbouring lanes, {} near in travel); {:.1} s",
+            found.len(),
+            extra.len(),
+            by[0],
+            by[1],
+            by[2],
+            began.elapsed().as_secs_f64()
+        );
+    }
     let searched = Instant::now();
     let matches = run_jobs(Arc::clone(&kfs), &jobs, &a.cfg)?;
     let search_s = searched.elapsed().as_secs_f64();
+    // What the trunks say of each overlap match (--overlap-trunks, with --trees).
+    let trunk_gaps = match (&a.overlap, &a.trees, &a.trunk_points) {
+        (Some(oc), Some(trees), Some(points)) if oc.trunk_tol > 0.0 && !extra.is_empty() => {
+            overlap_trunks(a, &kfs, &frames, &matches, &extra, trees, points)?
+        }
+        _ => HashMap::new(),
+    };
+    let tol = a.overlap.map_or(0.0, |o| o.trunk_tol);
+    let rejected: HashSet<(usize, usize)> = trunk_gaps
+        .iter()
+        .filter(|(_, g)| !overlap::trunks_agree(**g, tol))
+        .map(|(k, _)| *k)
+        .collect();
     let inside = |t: f64| {
         a.withhold
             .iter()
@@ -848,28 +1013,38 @@ fn run(a: &Args) -> Result<(), String> {
     let sol = solve(
         &kfs,
         &matches,
-        &|m| inside(kfs[m.i].t) || inside(kfs[m.j].t),
+        &|m| inside(kfs[m.i].t) || inside(kfs[m.j].t) || rejected.contains(&(m.i, m.j)),
         &a.cfg,
     );
     let solve_s = solved.elapsed().as_secs_f64();
+    let by_trunks = |m: &lio_loop::register::Match, v: &Verdict| {
+        *v == Verdict::Withheld && rejected.contains(&(m.i, m.j))
+    };
 
     std::fs::create_dir_all(&a.out).map_err(io)?;
     let mut w =
         std::io::BufWriter::new(std::fs::File::create(a.out.join("loops.tsv")).map_err(io)?);
     writeln!(
         w,
-        "i\tj\tt_i\tt_j\ttravel_between\twindow_xy\tcoarse\tshare\tmatched\tinliers\trms\thold\tshift_x\tshift_y\tshift_z\tturn_deg\tverdict"
+        "i\tj\tt_i\tt_j\ttravel_between\twindow_xy\tcoarse\tshare\tmatched\tinliers\trms\thold\tshift_x\tshift_y\tshift_z\tturn_deg\tverdict{}",
+        if a.overlap.is_some() {
+            "\tsource\tview_share\ttrunk_slices\ttrunk_gap"
+        } else {
+            ""
+        }
     )
     .map_err(io)?;
     let mut count = [0usize; 5];
     for (m, v) in matches.iter().zip(&sol.verdicts) {
-        count[*v as usize] += 1;
+        if !by_trunks(m, v) {
+            count[*v as usize] += 1;
+        }
         let p = kfs[m.i].pose.t;
         let s = sub(m.fix.apply(p), p);
         let job = jobs.iter().find(|j| j.i == m.i && j.j == m.j).unwrap();
         writeln!(
             w,
-            "{}\t{}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.3}\t{:.3}\t{}\t{}\t{:.4}\t{:.3}\t{:+.3}\t{:+.3}\t{:+.3}\t{:.2}\t{:?}",
+            "{}\t{}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.3}\t{:.3}\t{}\t{}\t{:.4}\t{:.3}\t{:+.3}\t{:+.3}\t{:+.3}\t{:.2}\t{}{}",
             m.i,
             m.j,
             kfs[m.i].t - t0,
@@ -886,11 +1061,32 @@ fn run(a: &Args) -> Result<(), String> {
             s[1],
             s[2],
             m.fix.angle().to_degrees(),
-            v
+            if by_trunks(m, v) {
+                "Trunks".to_string()
+            } else {
+                format!("{v:?}")
+            },
+            if a.overlap.is_some() {
+                let (src, share) = match extra.get(&(m.i, m.j)) {
+                    Some((share, kind)) => (format!("{kind:?}"), format!("{share:.3}")),
+                    None => ("loops".to_string(), String::new()),
+                };
+                let (n, gap) = trunk_gaps
+                    .get(&(m.i, m.j))
+                    .map_or((String::new(), String::new()), |g| {
+                        (g.0.to_string(), format!("{:.3}", g.1))
+                    });
+                format!("\t{src}\t{share}\t{n}\t{gap}")
+            } else {
+                String::new()
+            }
         )
         .map_err(io)?;
     }
     w.flush().map_err(io)?;
+    if a.overlap.is_some() {
+        overlap_summary(&matches, &sol.verdicts, &extra, &trunk_gaps, &rejected);
+    }
 
     let moved = kfs
         .iter()
@@ -917,13 +1113,18 @@ fn run(a: &Args) -> Result<(), String> {
     write_tum(&a.out.join("trajectory.tum"), &out).map_err(io)?;
 
     eprintln!(
-        "{} searches in {:.1} s: {} kept, {} poor fits, {} unconfirmed, {} withheld, {} dropped after the first solve; solve {:.1} s",
+        "{} searches in {:.1} s: {} kept, {} poor fits, {} unconfirmed, {} withheld, {} trunks disagree, {} dropped after the first solve; solve {:.1} s",
         matches.len(),
         search_s,
         count[Verdict::Kept as usize],
         count[Verdict::PoorFit as usize],
         count[Verdict::Alone as usize],
         count[Verdict::Withheld as usize],
+        matches
+            .iter()
+            .zip(&sol.verdicts)
+            .filter(|(m, v)| by_trunks(m, v))
+            .count(),
         count[Verdict::Outlier as usize],
         solve_s
     );

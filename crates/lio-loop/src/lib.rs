@@ -24,6 +24,7 @@ pub mod anchor;
 pub mod graph;
 pub mod keyframe;
 pub mod math;
+pub mod overlap;
 pub mod register;
 pub mod terrain;
 
@@ -70,6 +71,10 @@ pub struct LoopConfig {
     pub agree_within: usize,
     pub agree_shift: f64,
     pub agree_turn: f64,
+    /// and, unless 0, have matched an old keyframe within this many of this one's
+    /// ([`overlap`]: with several old passes a keyframe, a neighbour's match to another pass
+    /// confirms nothing).
+    pub agree_pair: usize,
     /// Scale of a redetection's information: metres of surface noise a point.
     pub loop_sigma: f64,
     /// A kept redetection is dropped after the first solve above this χ².
@@ -104,6 +109,7 @@ impl Default for LoopConfig {
             agree_within: 3,
             agree_shift: 0.2,
             agree_turn: 1f64.to_radians(),
+            agree_pair: 0,
             loop_sigma: 0.03,
             max_chi2: 30.0,
             register: RegisterConfig::default(),
@@ -282,6 +288,7 @@ pub fn accept(kfs: &[Keyframe], matches: &[Match], cfg: &LoopConfig) -> Vec<Verd
                 good[b]
                     && o.i != m.i
                     && o.i.abs_diff(m.i) <= cfg.agree_within
+                    && (cfg.agree_pair == 0 || o.j.abs_diff(m.j) <= cfg.agree_pair)
                     && norm(sub(o.fix.apply(p), here)) <= cfg.agree_shift
                     && Pose {
                         r: mul(&m.fix.r, &transpose(&o.fix.r)),
