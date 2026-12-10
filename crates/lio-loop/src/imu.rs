@@ -21,7 +21,14 @@
 //!
 //! Before the first solve, [`ImuChain::prefit`] fits the velocities, the gravity direction and
 //! the bias to the path the solve starts from, with the poses held: what the IMU and the path
-//! as given agree on, and where the solve starts.
+//! as given agree on, and where the solve starts. With the IMU, keyframe 0 is held only in place
+//! and heading: gravity fixes its tilt. The fitted gravity direction alone can level the output
+//! (`--imu-level`), with or without the factors in the solve.
+//!
+//! The noise is per sample (the sim injects 0.003 rad/s and 0.03 m/s² at 200 Hz); on the sim's
+//! truth with the injected bias the factors' χ² is 0.6 a term (median), so the model holds. The
+//! odometry's edges are far looser than the sim's odometry is (2.5 cm against a few mm a step),
+//! so at the true accelerometer noise the IMU's dead reckoning takes the positions over.
 
 use std::fs::File;
 use std::io::{self, BufReader, Read};
@@ -921,6 +928,36 @@ mod tests {
         assert!((s.tilt[0] - tilt[0]).abs() < 2e-3 && (s.tilt[1] - tilt[1]).abs() < 2e-3);
         for (v, t) in s.v.iter().zip(&r.vel) {
             assert!(crate::math::norm(sub(*v, *t)) < 0.01, "{v:?} {t:?}");
+        }
+    }
+
+    /// With a bias state at every keyframe (`--imu-bias`), the fit finds the same constant bias at
+    /// both ends of the run.
+    #[test]
+    fn walking_bias_finds_a_constant_bias() {
+        let bias = [0.01, -0.02, 0.005, 0.05, -0.03, 0.02];
+        let gw = [0.0, 0.0, -9.81];
+        let r = run(bias, gw);
+        let data = ImuData {
+            samples: r.samples.clone(),
+            lever: [0.0; 3],
+            acc_unit: 1.0,
+        };
+        let times: Vec<f64> = r.poses.iter().map(|p| p.0).collect();
+        let x: Vec<Pose> = r.poses.iter().map(|p| p.1).collect();
+        let cfg = ImuConfig {
+            bias: BiasMode::Walk,
+            ..ImuConfig::default()
+        };
+        let chain: &'static ImuChain =
+            Box::leak(Box::new(ImuChain::new(cfg, data, times, &r.poses)));
+        assert_eq!(chain.dim(), 15);
+        chain.prefit(&x, 30);
+        let s = chain.state();
+        for b in [&s.b[0], s.b.last().unwrap()] {
+            for i in 0..6 {
+                assert!((b[i] - bias[i]).abs() < 3e-3, "{b:?}");
+            }
         }
     }
 
