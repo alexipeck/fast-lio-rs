@@ -1254,6 +1254,10 @@ pub struct Solution {
     pub sigma_loose: f64,
     /// How far the keyframe that moved most moved in each round (m).
     pub rounds: Vec<f64>,
+    /// With `--wide`: its plan (which sightings, the LiDAR's then the photos', are of one trunk;
+    /// the constellation edges), and how many of `rounds` were coarse.
+    pub wide: Option<crate::wide::Plan>,
+    pub coarse: usize,
 }
 
 /// The tree-anchor pass: finds every sighting at the poses `start`, then (where [`drift`] says
@@ -1273,6 +1277,47 @@ pub fn solve(
     photos: &[Fit],
     cfg: &AnchorConfig,
     graph_cfg: &graph::GraphConfig,
+) -> Solution {
+    solve_wide(
+        kfs,
+        start,
+        edges,
+        groups,
+        trees,
+        radius,
+        used,
+        heights,
+        height_drift,
+        photos,
+        cfg,
+        graph_cfg,
+        None,
+    )
+}
+
+/// What `--wide` adds to [`solve`]: from the sightings (the LiDAR's, then the photos') and the
+/// settings the pass arrived at, its plan ([`crate::wide::Plan`]), and the coarse rounds'
+/// settings.
+pub type WideHook<'a> = (
+    &'a dyn Fn(&[Fit], &AnchorConfig) -> crate::wide::Plan,
+    crate::wide::WideConfig,
+);
+
+/// As [`solve`]; with `wide`, the solve runs on its association ([`crate::wide::settle`]).
+pub fn solve_wide(
+    kfs: &[Keyframe],
+    start: &[Pose],
+    edges: &[Edge],
+    groups: &[Group],
+    trees: &[Tree],
+    radius: &[[f64; SLICES]],
+    used: &dyn Fn(usize) -> bool,
+    heights: &[graph::HeightMark],
+    height_drift: bool,
+    photos: &[Fit],
+    cfg: &AnchorConfig,
+    graph_cfg: &graph::GraphConfig,
+    wide: Option<WideHook>,
 ) -> Solution {
     let odo: Vec<Pose> = kfs.iter().map(|k| k.pose).collect();
     // The sightings' offset along the line of sight, from the trees in the solve.
@@ -1306,11 +1351,33 @@ pub fn solve(
     // the poses under one fixed set of sightings.
     let before = fits(groups, trees, radius, start, cfg);
     let drift = drift(&before, kfs, start, used, cfg);
+    let all = [before.as_slice(), photos].concat();
+    let plan = wide.as_ref().map(|(make, _)| make(&all, cfg));
+    let mut coarse = 0;
     let (poses, count, rounds) = if drift.run || (height_drift && cfg.gate != Gate::Never) {
         // Photo bearings join the trunks' landmarks in the solve only: the drift check and
         // the scores stay the LiDAR's.
-        let all = [before.as_slice(), photos].concat();
-        settle(&odo, start, edges, &all, used, heights, cfg, graph_cfg)
+        match (&plan, &wide) {
+            (Some(plan), Some((_, wcfg))) if wcfg.solve && !plan.plain => {
+                let more = [edges, plan.edges.as_slice()].concat();
+                let (p, n, r, c) = crate::wide::settle(
+                    &odo,
+                    &plan.from,
+                    &plan.from,
+                    &more,
+                    &all,
+                    &plan.assoc,
+                    used,
+                    heights,
+                    cfg,
+                    wcfg,
+                    graph_cfg,
+                );
+                coarse = c;
+                (p, n, r)
+            }
+            _ => settle(&odo, start, edges, &all, used, heights, cfg, graph_cfg),
+        }
     } else {
         (start.to_vec(), 0, Vec::new())
     };
@@ -1325,6 +1392,8 @@ pub fn solve(
         sigma: cfg.sigma_floor,
         sigma_loose: cfg.sigma_loose,
         rounds,
+        wide: plan,
+        coarse,
     }
 }
 
