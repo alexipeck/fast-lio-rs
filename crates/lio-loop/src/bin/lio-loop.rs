@@ -16,7 +16,7 @@ use lio_loop::keyframe::{Keyframe, read_keyframes, read_tum, write_tum};
 use lio_loop::math::{Pose, mul, sub, transpose};
 use lio_loop::{LoopConfig, Verdict, candidates, graph, kept_edges, run_jobs, solve};
 
-const USAGE: &str = "lio-loop DUMP OUT [--withhold T0:T1]... [--no-loops] [--threads N]
+const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--withhold T0:T1]... [--no-loops] [--threads N]
       [--min-inliers 800] [--min-agree 0.8] [--min-hold 0.03] [--max-rms 0.05] [--passes 2] [--min-travel 15]
       [--reach 3] [--drift-max 8] [--target-stride 3] [--min-share 0.25] [--few-inliers 300]
       [--trees QSM-STATS.csv --trunk-points FILE [--ground FILE] [--hold-out 4] [--min-dbh 0.07] [--merge 0.7]
@@ -25,7 +25,9 @@ const USAGE: &str = "lio-loop DUMP OUT [--withhold T0:T1]... [--no-loops] [--thr
        [--inject-drift DEG-PER-M]]
 DUMP holds keyframes.bin and frames.tum (lio-sch16t --keyframes). --withhold leaves out every
 redetection with either keyframe between T0 and T1 (s from the first frame), to score a place
-without its own loops. --no-loops solves with the odometry alone.
+without its own loops. --no-loops solves with the odometry alone. --start replaces the dump's
+path (frames.tum and every keyframe's pose) with another path of the same frames, such as an
+earlier pass's trajectory.tum: the keyframes' points stay as gathered, the solve starts there.
 --trees and --trunk-points (lio-sch16t --trunk-points, placed by this run's trajectory.tum
 without them) add the tree-anchor pass: the path is solved again with each trunk a landmark.
 Every --hold-out-th tree is fitted and scored but kept out of the solve (0: none). OUT then
@@ -40,6 +42,7 @@ from the path before. Nothing of it is written to OUT.";
 
 struct Args {
     dump: PathBuf,
+    start: Option<PathBuf>,
     out: PathBuf,
     withhold: Vec<(f64, f64)>,
     no_loops: bool,
@@ -58,6 +61,7 @@ fn parse_args() -> Result<Args, String> {
     let mut cfg = LoopConfig::default();
     let mut withhold = Vec::new();
     let mut no_loops = false;
+    let mut start = None;
     let (mut trees, mut trunk_points, mut ground) = (None, None, None);
     let (mut hold_out, mut min_dbh, mut merge) = (4usize, 0.07, 0.7);
     let mut anchor = AnchorConfig::default();
@@ -79,6 +83,7 @@ fn parse_args() -> Result<Args, String> {
                 withhold.push((number(a.into())?, number(b.into())?));
             }
             "--no-loops" => no_loops = true,
+            "--start" => start = Some(PathBuf::from(value()?)),
             "--threads" => cfg.threads = number(value()?)? as usize,
             "--min-inliers" => cfg.min_inliers = number(value()?)? as usize,
             "--min-agree" => cfg.min_agree = number(value()?)?,
@@ -125,6 +130,7 @@ fn parse_args() -> Result<Args, String> {
         return Err("--trees and --trunk-points go together".into());
     }
     Ok(Args {
+        start,
         trees,
         trunk_points,
         ground,
@@ -276,12 +282,20 @@ fn anchor_pass(
             let gpoints = anchor::read_trunk_points(path).map_err(io)?;
             let ggroups = anchor::group(kfs, frames, &gpoints, &trees);
             drop(gpoints);
-            let gf = anchor::ground_fits(&ggroups, &anchor::fits(&groups, &trees, &radius, start, &cfg), &trees, start);
+            let gf = anchor::ground_fits(
+                &ggroups,
+                &anchor::fits(&groups, &trees, &radius, start, &cfg),
+                &trees,
+                start,
+            );
             let check = anchor::height_check(&gf, kfs, start, &used, &cfg);
             let sigma = (1.4826 * check.within).max(0.01);
             height_line("before, the trees in the solve", &check);
             if (0..trees.len()).any(held) {
-                height_line("before, the trees held out", &anchor::height_check(&gf, kfs, start, &held, &cfg));
+                height_line(
+                    "before, the trees held out",
+                    &anchor::height_check(&gf, kfs, start, &held, &cfg),
+                );
             }
             let marks = anchor::height_marks(&gf, start, &used, sigma, &cfg);
             eprintln!(
@@ -290,7 +304,11 @@ fn anchor_pass(
                 ggroups.len(),
                 marks.len(),
                 sigma,
-                if check.run { "the passes disagree in height" } else { "the passes agree in height" }
+                if check.run {
+                    "the passes disagree in height"
+                } else {
+                    "the passes agree in height"
+                }
             );
             (gf, marks, check.run)
         }
@@ -310,9 +328,15 @@ fn anchor_pass(
         &a.cfg.graph,
     );
     if !gfits.is_empty() {
-        height_line("after, the trees in the solve", &anchor::height_check(&gfits, kfs, &sol.poses, &used, &cfg));
+        height_line(
+            "after, the trees in the solve",
+            &anchor::height_check(&gfits, kfs, &sol.poses, &used, &cfg),
+        );
         if (0..trees.len()).any(held) {
-            height_line("after, the trees held out", &anchor::height_check(&gfits, kfs, &sol.poses, &held, &cfg));
+            height_line(
+                "after, the trees held out",
+                &anchor::height_check(&gfits, kfs, &sol.poses, &held, &cfg),
+            );
         }
     }
     // The score is read from the sightings on a straight trunk where there are any: the others
@@ -528,11 +552,55 @@ fn anchor_pass(
     Ok(sol.poses)
 }
 
+/// Puts the keyframes on another path of the same frames (`--start`): each keyframe takes the
+/// pose of the frame it was made at. Returns that path as the frames' path.
+fn restart(
+    kfs: &mut [Keyframe],
+    frames: &[(f64, Pose)],
+    start: Vec<(f64, Pose)>,
+) -> Result<Vec<(f64, Pose)>, String> {
+    if start.len() != frames.len() {
+        return Err(format!(
+            "--start has {} poses, the dump {} frames",
+            start.len(),
+            frames.len()
+        ));
+    }
+    if let Some((i, _)) = frames
+        .iter()
+        .zip(&start)
+        .enumerate()
+        .find(|(_, (f, s))| (f.0 - s.0).abs() > 1e-6)
+    {
+        return Err(format!(
+            "--start is not of this run: its pose {i} is at {:.6}, the frame at {:.6}",
+            start[i].0, frames[i].0
+        ));
+    }
+    for k in kfs.iter_mut() {
+        let i = start.partition_point(|(t, _)| *t < k.t - 1e-6);
+        match start.get(i) {
+            Some((t, p)) if (t - k.t).abs() <= 1e-6 => k.pose = *p,
+            _ => {
+                return Err(format!(
+                    "keyframe {} at {:.6} has no frame in --start",
+                    k.id, k.t
+                ));
+            }
+        }
+    }
+    Ok(start)
+}
+
 fn run(a: &Args) -> Result<(), String> {
     let io = |e: std::io::Error| e.to_string();
     let started = Instant::now();
-    let kfs = Arc::new(read_keyframes(&a.dump.join("keyframes.bin")).map_err(io)?);
-    let frames = read_tum(&a.dump.join("frames.tum")).map_err(io)?;
+    let mut kfs = read_keyframes(&a.dump.join("keyframes.bin")).map_err(io)?;
+    let mut frames = read_tum(&a.dump.join("frames.tum")).map_err(io)?;
+    if let Some(p) = &a.start {
+        frames = restart(&mut kfs, &frames, read_tum(p).map_err(io)?)?;
+    }
+    let kfs = Arc::new(kfs);
     if kfs.len() < 2 || frames.is_empty() {
         return Err("too few keyframes or frames".into());
     }
