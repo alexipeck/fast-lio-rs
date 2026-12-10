@@ -21,12 +21,14 @@
 //! keyframes, so a run gives the same result every time.
 
 pub mod anchor;
+pub mod constellation;
 pub mod graph;
 pub mod keyframe;
 pub mod math;
 pub mod register;
 pub mod session;
 pub mod terrain;
+pub mod wide;
 
 use std::sync::{Arc, OnceLock};
 

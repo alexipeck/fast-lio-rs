@@ -12,10 +12,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use lio_loop::anchor::{self, AnchorConfig, Fit, Tree};
+use lio_loop::constellation::{self, ConstConfig};
 use lio_loop::keyframe::{Keyframe, read_keyframes, read_tum, write_tum};
 use lio_loop::math::{Pose, mul, sub, transpose};
 use lio_loop::session::{self, Merged, Offset, SessionArgs};
 use lio_loop::terrain::{self, TerrainConfig};
+use lio_loop::wide::{self, WideConfig};
 use lio_loop::{LoopConfig, Verdict, candidates, graph, kept_edges, run_jobs, solve};
 
 const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--withhold T0:T1]... [--no-loops] [--threads N]
@@ -28,6 +30,8 @@ const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--withhold T0:T1]... 
        [--inject-drift DEG-PER-M]]
       [--terrain [--terrain-cell 6] [--terrain-range 20] [--terrain-rounds 2]] [--gravity DEG]
       [--session DUMP [--session-trees CSV] [--session-offset X,Y,Z,DEG]]... [--session-window 2] [--session-turn 3]
+      [--wide [--wide-map FILE] [--wide-window 30] [--wide-min-move 0.4] [--wide-min-found 6] [--wide-coarse-rounds 10] [--wide-coarse-huber 1000] [--wide-global-pull] [--wide-no-fine]
+       | --wide-score [--wide-map FILE]]
 DUMP holds keyframes.bin and frames.tum (lio-sch16t --keyframes). --withhold leaves out every
 redetection with either keyframe between T0 and T1 (s from the first frame), to score a place
 without its own loops. --no-loops solves with the odometry alone. --start replaces the dump's
@@ -70,7 +74,19 @@ session keeps its own odometry, with no link to the others'; the sessions are ti
 they share (and the ground, terrain) and by redetections between them, searched within
 --session-window m and --session-turn deg of the placing. OUT then also holds sessions.tsv,
 merged-trees.csv (and merged-trunks.bin, merged-ground.bin), and each session's path in the
-first's world as trajectory-sN.tum and keyframes-sN.tum (N from 1; trajectory.tum is the first's).";
+first's world as trajectory-sN.tum and keyframes-sN.tum (N from 1; trajectory.tum is the first's).
+--wide (with trees): trunks under drift of metres. The passes over one trunk that the drifted
+path puts metres apart (two trees in Arbor's table, or one whose far sightings are another
+stem) are found to be one trunk, and the solve first holds each pass's sightings together only
+among themselves (coarse rounds), then within --pull of the whole trunk as without --wide.
+--wide-map FILE gives that association (lines treeID t0 t1 group) instead of finding it.
+--wide-score finds (or reads) it and only scores the held-out trunks by it. The coarse rounds
+use a Huber of --wide-coarse-huber sigmas (quadratic: passes metres apart pull in proportion);
+--wide-global-pull keeps the fine rounds' sightings within --pull of the whole trunk's median
+(as without --wide) rather than each pass's; --wide-no-fine stops after the coarse rounds.
+The patterns are of --wide-window s windows; a match is used only where it moves its pattern
+by --wide-min-move m or more (median), with --wide-min-found trunks found in it and the next best
+place scoring at most 0.7 of it. Nothing found: the pass is as without --wide.";
 
 #[derive(Clone)]
 struct Args {
@@ -96,6 +112,11 @@ struct Args {
     sessions: Vec<SessionArgs>,
     session_window: f64,
     session_turn: f64,
+    wide: Option<WideConfig>,
+    wide_map: Option<PathBuf>,
+    wide_window: f64,
+    wide_min_move: f64,
+    wide_min_found: usize,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -113,6 +134,12 @@ fn parse_args() -> Result<Args, String> {
         (false, TerrainConfig::default(), 2usize, None);
     let mut sessions: Vec<SessionArgs> = Vec::new();
     let (mut session_window, mut session_turn) = (2.0, 3.0);
+    let (mut wide, mut wide_map): (Option<WideConfig>, Option<PathBuf>) = (None, None);
+    let (mut wide_window, mut wide_min_move, mut wide_min_found) = (
+        ConstConfig::default().window,
+        ConstConfig::default().min_move,
+        ConstConfig::default().min_found,
+    );
     let mut positional = Vec::new();
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -205,6 +232,39 @@ fn parse_args() -> Result<Args, String> {
             }
             "--session-window" => session_window = number(value()?)?,
             "--session-turn" => session_turn = number(value()?)?,
+            "--wide" => wide = Some(WideConfig::default()),
+            "--wide-score" => {
+                wide = Some(WideConfig {
+                    solve: false,
+                    ..WideConfig::default()
+                })
+            }
+            "--wide-map" => wide_map = Some(PathBuf::from(value()?)),
+            "--wide-window" => wide_window = number(value()?)?,
+            "--wide-min-move" => wide_min_move = number(value()?)?,
+            "--wide-min-found" => wide_min_found = number(value()?)? as usize,
+            "--wide-coarse-rounds" => {
+                let n = number(value()?)? as usize;
+                if let Some(w) = wide.as_mut() {
+                    w.coarse_rounds = n;
+                }
+            }
+            "--wide-coarse-huber" => {
+                let n = number(value()?)?;
+                if let Some(w) = wide.as_mut() {
+                    w.coarse_huber = n;
+                }
+            }
+            "--wide-global-pull" => {
+                if let Some(w) = wide.as_mut() {
+                    w.by_pass = false;
+                }
+            }
+            "--wide-no-fine" => {
+                if let Some(w) = wide.as_mut() {
+                    w.fine = false;
+                }
+            }
             "-h" | "--help" => return Err(String::new()),
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             _ => positional.push(arg),
@@ -251,6 +311,11 @@ fn parse_args() -> Result<Args, String> {
         sessions,
         session_window,
         session_turn,
+        wide,
+        wide_map,
+        wide_window,
+        wide_min_move,
+        wide_min_found,
         dump: dump.into(),
         out: out.into(),
         withhold,
@@ -673,7 +738,85 @@ fn anchor_pass(
         height_drift |= t.check.run;
         terrain_sigma = Some(t.sigma);
     }
-    let mut sol = anchor::solve(
+    // --wide: which sightings are of one trunk, from a file or found: each window's trunk
+    // pattern looked for in the others' points, the matches solved as edges with the odometry,
+    // and the passes over the trunks joined at those poses.
+    let map_err = std::cell::RefCell::new(None);
+    let ccfg = ConstConfig {
+        window: a.wide_window,
+        min_move: a.wide_min_move,
+        min_found: a.wide_min_found,
+        ..ConstConfig::default()
+    };
+    let make = |fits: &[Fit], c: &AnchorConfig| -> wide::Plan {
+        if let Some(p) = &a.wide_map {
+            let assoc = wide::read_map(p, fits, kfs, &trees, c.pass_gap).unwrap_or_else(|e| {
+                *map_err.borrow_mut() = Some(e.to_string());
+                wide::by_tree(fits, kfs, c.pass_gap)
+            });
+            return wide::Plan {
+                assoc,
+                edges: Vec::new(),
+                from: start.to_vec(),
+                plain: false,
+            };
+        }
+        let began = Instant::now();
+        let (found, tried) = constellation::find(kfs, start, fits, &trees, &radius, &used, &ccfg);
+        for f in &tried {
+            let kept = found.iter().any(|g| g.a == f.a && g.b == f.b);
+            eprintln!(
+                "wide: window {} ({} trunks) in window {}: turn {:+.2} deg, shift ({:+.2}, {:+.2}) m about ({:.2}, {:.2}), trunks moved {:.2} m; {} trunks found, score {:.2}, next best {:.2}{}",
+                f.a,
+                f.trunks,
+                f.b,
+                f.theta.to_degrees(),
+                f.shift[0],
+                f.shift[1],
+                f.pivot[0],
+                f.pivot[1],
+                f.moved,
+                f.found,
+                f.score,
+                f.second,
+                if kept { "; kept" } else { "" }
+            );
+        }
+        let cedges = constellation::edges(&found, kfs, start, &ccfg);
+        let odo: Vec<Pose> = kfs.iter().map(|k| k.pose).collect();
+        let from = if cedges.is_empty() {
+            start.to_vec()
+        } else {
+            graph::solve_with(
+                &odo,
+                start,
+                &[edges, cedges.as_slice()].concat(),
+                &[],
+                &[],
+                &a.cfg.graph,
+            )
+        };
+        let moved = start
+            .iter()
+            .zip(&from)
+            .map(|(p, q)| graph::apart(p, q))
+            .fold(0.0f64, f64::max);
+        let assoc = constellation::join(fits, kfs, &from, &radius, &used, c, &ccfg);
+        eprintln!(
+            "wide: {} window pairs searched, {} patterns kept; the coarse solve on them moved a keyframe {:.3} m at most; {:.1} s",
+            tried.len(),
+            found.len(),
+            moved,
+            began.elapsed().as_secs_f64()
+        );
+        wide::Plan {
+            assoc,
+            plain: cedges.is_empty(),
+            edges: cedges,
+            from,
+        }
+    };
+    let mut sol = anchor::solve_wide(
         kfs,
         start,
         edges,
@@ -687,7 +830,12 @@ fn anchor_pass(
         &theta0,
         &cfg,
         &a.cfg.graph,
+        a.wide
+            .map(|w| (&make as &dyn Fn(&[Fit], &AnchorConfig) -> wide::Plan, w)),
     );
+    if let Some(e) = map_err.into_inner() {
+        return Err(format!("--wide-map: {e}"));
+    }
     // The patches fitted again at the solved poses (a keyframe moved sideways no longer sits
     // over a cell's centre), and the trunks' settle run again from there.
     if let Some(sigma) = terrain_sigma {
@@ -706,21 +854,45 @@ fn anchor_pass(
                     .cloned()
                     .chain(t.marks.iter().cloned())
                     .collect();
-                let s = anchor::settle_cal(
-                    &odo,
-                    start,
-                    &sol.poses,
-                    &sol.calib,
-                    edges,
-                    &[sol.before.as_slice(), photos.as_slice()].concat(),
-                    &used,
-                    &heights,
-                    &weighed,
-                    &a.cfg.graph,
-                );
-                let (poses, rounds) = (s.poses, s.rounds);
-                sol.calib = s.theta;
-                sol.calib_cov = s.cov;
+                let all = [sol.before.as_slice(), photos.as_slice()].concat();
+                let (poses, rounds) = match (&sol.wide, a.wide) {
+                    (Some(plan), Some(w)) if w.solve && !plan.plain => {
+                        let (p, _, r, _) = wide::settle(
+                            &odo,
+                            &plan.from,
+                            &sol.poses,
+                            &[edges, plan.edges.as_slice()].concat(),
+                            &all,
+                            &plan.assoc,
+                            &used,
+                            &heights,
+                            &weighed,
+                            &WideConfig {
+                                coarse_rounds: 0,
+                                ..w
+                            },
+                            &a.cfg.graph,
+                        );
+                        (p, r)
+                    }
+                    _ => {
+                        let s = anchor::settle_cal(
+                            &odo,
+                            start,
+                            &sol.poses,
+                            &sol.calib,
+                            edges,
+                            &all,
+                            &used,
+                            &heights,
+                            &weighed,
+                            &a.cfg.graph,
+                        );
+                        sol.calib = s.theta;
+                        sol.calib_cov = s.cov;
+                        (s.poses, s.rounds)
+                    }
+                };
                 let rounds: Vec<String> = rounds.iter().map(|m| format!("{m:.4}")).collect();
                 eprintln!(
                     "terrain round {}: patches fitted again, {} height landmarks; rounds moved a keyframe at most {} m",
@@ -769,6 +941,36 @@ fn anchor_pass(
         eprintln!("the trees held out of it:");
         report("before", &pick(&sol.before, true), kfs, start, &cfg);
         report("after ", &pick(&sol.after, true), kfs, &sol.poses, &cfg);
+    }
+    if let Some(assoc) = sol.wide.as_ref().map(|p| &p.assoc) {
+        // The association covers the LiDAR's sightings first, then the photos'.
+        let lidar = wide::Assoc {
+            group: assoc.group[..sol.before.len()].to_vec(),
+            node: assoc.node[..sol.before.len()].to_vec(),
+        };
+        let joined = wide::remap(&sol.before, &lidar);
+        let mut members: std::collections::HashMap<u32, std::collections::BTreeSet<usize>> =
+            std::collections::HashMap::new();
+        for (f, g) in sol.before.iter().zip(&lidar.group) {
+            members.entry(*g).or_default().insert(f.tree);
+        }
+        let multi = members.values().filter(|m| m.len() > 1).count();
+        let dropped = lidar.group.iter().filter(|g| **g == wide::DROP).count();
+        eprintln!(
+            "wide: {} trunks joined from two trees or more, {} sightings left out; rounds coarse {} of {}",
+            multi,
+            dropped,
+            sol.coarse,
+            sol.rounds.len()
+        );
+        eprintln!("the trees in the solve, passes joined as --wide joins them:");
+        report("before", &pick(&joined, false), kfs, start, &cfg);
+        report("after ", &pick(&joined, false), kfs, &sol.poses, &cfg);
+        if (0..trees.len()).any(held) {
+            eprintln!("the trees held out of it, passes joined as --wide joins them:");
+            report("before", &pick(&joined, true), kfs, start, &cfg);
+            report("after ", &pick(&joined, true), kfs, &sol.poses, &cfg);
+        }
     }
     if a.inject != 0.0 {
         // A drifted copy of the path: after each step between keyframes the heading is turned
