@@ -14,6 +14,7 @@ use std::time::Instant;
 use lio_loop::anchor::{self, AnchorConfig, Fit, Tree};
 use lio_loop::keyframe::{Keyframe, read_keyframes, read_tum, write_tum};
 use lio_loop::math::{Pose, mul, sub, transpose};
+use lio_loop::terrain::{self, TerrainConfig};
 use lio_loop::{LoopConfig, Verdict, candidates, graph, kept_edges, run_jobs, solve};
 
 const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--withhold T0:T1]... [--no-loops] [--threads N]
@@ -23,6 +24,7 @@ const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--withhold T0:T1]... 
        [--min-arc 90] [--trunk-inliers 40] [--sigma-ray 0.12] [--hold 0.3] [--pull 0.5]
        [--straight 0.03] [--straight-slices 3] [--anchor check|always|never] [--drift-factor 3]
        [--inject-drift DEG-PER-M]]
+      [--terrain [--terrain-cell 6] [--terrain-range 20] [--terrain-rounds 2]] [--gravity DEG]
 DUMP holds keyframes.bin and frames.tum (lio-sch16t --keyframes). --withhold leaves out every
 redetection with either keyframe between T0 and T1 (s from the first frame), to score a place
 without its own loops. --no-loops solves with the odometry alone. --start replaces the dump's
@@ -38,7 +40,16 @@ across the line of sight, than --drift-factor times the scatter within a pass (-
 --inject-drift is a test of the pass: the heading of the path before it is turned by that much
 (about the vertical) for every metre travelled and the redetections are dropped, then the trunks (sighted as before) are
 left to pull it back; the report says how far the drifted and the pulled-back paths lie
-from the path before. Nothing of it is written to OUT.";
+from the path before. Nothing of it is written to OUT.
+--terrain adds the ground as height landmarks shared between passes, from each keyframe's own
+points (no trees or extra file needed): on a world grid of --terrain-cell m, each keyframe's
+returns within --terrain-range m of it give a plane on the ground's lower envelope, read at the
+cell's centre; a cell seen over more than 20 s is one landmark. The patches are fitted again at
+the solved poses and solved again, --terrain-rounds fits in all. With trees it joins the
+tree-anchor pass (and --ground, if given); without, it is solved with the odometry (and the
+redetections) alone. --gravity holds every keyframe's tilt (where its rotation sends the
+world's up, not its heading) to the odometry's, which the IMU's gravity levels, to DEG
+(0.05 with --terrain, else off: roll and pitch then held to 0.2 deg as before; 0: off).";
 
 struct Args {
     dump: PathBuf,
@@ -55,6 +66,8 @@ struct Args {
     merge: f64,
     anchor: AnchorConfig,
     inject: f64,
+    terrain: Option<TerrainConfig>,
+    terrain_rounds: usize,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -66,6 +79,8 @@ fn parse_args() -> Result<Args, String> {
     let (mut hold_out, mut min_dbh, mut merge) = (4usize, 0.07, 0.7);
     let mut anchor = AnchorConfig::default();
     let mut inject = 0.0;
+    let (mut terrain_on, mut tcfg, mut terrain_rounds, mut gravity) =
+        (false, TerrainConfig::default(), 2usize, None);
     let mut positional = Vec::new();
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -119,6 +134,11 @@ fn parse_args() -> Result<Args, String> {
             }
             "--drift-factor" => anchor.gate_factor = number(value()?)?,
             "--inject-drift" => inject = number(value()?)?,
+            "--terrain" => terrain_on = true,
+            "--terrain-cell" => tcfg.cell = number(value()?)?,
+            "--terrain-range" => tcfg.range = number(value()?)?,
+            "--terrain-rounds" => terrain_rounds = (number(value()?)? as usize).max(1),
+            "--gravity" => gravity = Some(number(value()?)?),
             "-h" | "--help" => return Err(String::new()),
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             _ => positional.push(arg),
@@ -129,6 +149,9 @@ fn parse_args() -> Result<Args, String> {
     if trees.is_some() != trunk_points.is_some() {
         return Err("--trees and --trunk-points go together".into());
     }
+    cfg.graph.gravity = gravity
+        .unwrap_or(if terrain_on { 0.05 } else { 0.0 })
+        .to_radians();
     Ok(Args {
         start,
         trees,
@@ -139,6 +162,8 @@ fn parse_args() -> Result<Args, String> {
         merge,
         anchor,
         inject,
+        terrain: terrain_on.then_some(tcfg),
+        terrain_rounds,
         dump: dump.into(),
         out: out.into(),
         withhold,
@@ -246,6 +271,108 @@ fn height_line(label: &str, c: &anchor::HeightCheck) {
     );
 }
 
+fn terrain_line(label: &str, c: &anchor::HeightCheck) {
+    eprintln!(
+        "terrain check, {label}: {} ground sightings of {} patches, {} seen on two passes or more; a sighting {:.3} m from its pass (median); two passes {:.3} m apart (median), {:.3} m at 90 % ({} pairs)",
+        c.sightings, c.trees, c.trees_passes, c.within, c.gap, c.gap90, c.pairs
+    );
+}
+
+/// The terrain patches at `poses` ([`terrain::terrain_fits`]), their check and their height
+/// landmarks, a sighting trusted to `sigma` (from the check, robust, if not given).
+struct Terrain {
+    fits: Vec<anchor::GroundFit>,
+    check: anchor::HeightCheck,
+    marks: Vec<graph::HeightMark>,
+    sigma: f64,
+}
+
+fn terrain_at(a: &Args, kfs: &[Keyframe], poses: &[Pose], sigma: Option<f64>) -> Terrain {
+    let tc = a.terrain.unwrap_or_default();
+    let fits = terrain::terrain_fits(kfs, poses, &tc);
+    let check = anchor::height_check(&fits, kfs, poses, &|_| true, &a.anchor);
+    let sigma = sigma.unwrap_or((1.4826 * check.within).max(0.01));
+    let marks = terrain::terrain_marks(&fits, kfs, poses, sigma, &a.anchor);
+    Terrain {
+        fits,
+        check,
+        marks,
+        sigma,
+    }
+}
+
+fn terrain_summary(a: &Args, kfs: &[Keyframe], t: &Terrain) {
+    let (shared, passes) = terrain::shared_cells(&t.fits, kfs, &a.anchor);
+    let (slope, slope90) = terrain::slopes(&t.fits);
+    let tc = a.terrain.unwrap_or_default();
+    eprintln!(
+        "terrain: {} sightings of {} patches of {} m within {} m; {} patches seen on two passes or more, {} seen over more than {} s; {} height landmarks, a sighting trusted to {:.3} m; slope {:.3} (median), {:.3} at 90 %; gravity {}; {}",
+        t.fits.len(),
+        t.check.trees,
+        tc.cell,
+        tc.range,
+        passes,
+        shared.len(),
+        a.anchor.pass_gap,
+        t.marks.len(),
+        t.sigma,
+        slope,
+        slope90,
+        if a.cfg.graph.gravity > 0.0 {
+            format!("{:.3} deg", a.cfg.graph.gravity.to_degrees())
+        } else {
+            "off".into()
+        },
+        if t.check.run {
+            "the passes disagree in height"
+        } else {
+            "the passes agree in height"
+        }
+    );
+}
+
+/// The terrain patches without trees: the path solved with the odometry, the kept
+/// redetections and the patches, fitted again at the solved poses `--terrain-rounds` times.
+fn terrain_pass(a: &Args, kfs: &[Keyframe], start: &[Pose], edges: &[graph::Edge]) -> Vec<Pose> {
+    let began = Instant::now();
+    let odo: Vec<Pose> = kfs.iter().map(|k| k.pose).collect();
+    let first = terrain_at(a, kfs, start, None);
+    terrain_line("before", &first.check);
+    terrain_summary(a, kfs, &first);
+    let solve = match a.anchor.gate {
+        anchor::Gate::Always => true,
+        anchor::Gate::Never => false,
+        anchor::Gate::Check => first.check.run,
+    };
+    if !solve {
+        eprintln!("terrain: not solved");
+        return start.to_vec();
+    }
+    let (sigma, mut marks) = (first.sigma, first.marks);
+    let mut poses = start.to_vec();
+    for round in 0..a.terrain_rounds {
+        if round > 0 {
+            marks = terrain_at(a, kfs, &poses, Some(sigma)).marks;
+        }
+        let next = graph::solve_with(&odo, &poses, edges, &[], &marks, &a.cfg.graph);
+        let moved = poses
+            .iter()
+            .zip(&next)
+            .map(|(p, q)| graph::apart(p, q))
+            .fold(0.0f64, f64::max);
+        eprintln!(
+            "terrain round {}: {} height landmarks; a keyframe moved {:.4} m at most",
+            round + 1,
+            marks.len(),
+            moved
+        );
+        poses = next;
+    }
+    terrain_line("after", &terrain_at(a, kfs, &poses, Some(sigma)).check);
+    eprintln!("terrain pass: {:.1} s", began.elapsed().as_secs_f64());
+    poses
+}
+
 /// The tree-anchor pass over the redetection step's result. Returns the keyframes' poses.
 fn anchor_pass(
     a: &Args,
@@ -314,7 +441,19 @@ fn anchor_pass(
         }
         None => (Vec::new(), Vec::new(), false),
     };
-    let sol = anchor::solve(
+    // The ground in large patches, shared between passes (--terrain): no trees needed.
+    let ground_marks = heights.clone();
+    let (mut heights, mut height_drift) = (heights, height_drift);
+    let mut terrain_sigma = None;
+    if a.terrain.is_some() {
+        let t = terrain_at(a, kfs, start, None);
+        terrain_line("before", &t.check);
+        terrain_summary(a, kfs, &t);
+        heights.extend(t.marks.iter().cloned());
+        height_drift |= t.check.run;
+        terrain_sigma = Some(t.sigma);
+    }
+    let mut sol = anchor::solve(
         kfs,
         start,
         edges,
@@ -327,6 +466,47 @@ fn anchor_pass(
         &cfg,
         &a.cfg.graph,
     );
+    // The patches fitted again at the solved poses (a keyframe moved sideways no longer sits
+    // over a cell's centre), and the trunks' settle run again from there.
+    if let Some(sigma) = terrain_sigma {
+        if !sol.rounds.is_empty() {
+            let odo: Vec<Pose> = kfs.iter().map(|k| k.pose).collect();
+            let weighed = AnchorConfig {
+                offset: sol.offset,
+                sigma_floor: sol.sigma,
+                sigma_loose: sol.sigma_loose,
+                ..cfg
+            };
+            for round in 1..a.terrain_rounds {
+                let t = terrain_at(a, kfs, &sol.poses, Some(sigma));
+                heights = ground_marks
+                    .iter()
+                    .cloned()
+                    .chain(t.marks.iter().cloned())
+                    .collect();
+                let (poses, _, rounds) = anchor::settle_from(
+                    &odo,
+                    start,
+                    &sol.poses,
+                    edges,
+                    &sol.before,
+                    &used,
+                    &heights,
+                    &weighed,
+                    &a.cfg.graph,
+                );
+                let rounds: Vec<String> = rounds.iter().map(|m| format!("{m:.4}")).collect();
+                eprintln!(
+                    "terrain round {}: patches fitted again, {} height landmarks; rounds moved a keyframe at most {} m",
+                    round + 1,
+                    t.marks.len(),
+                    rounds.join(", ")
+                );
+                sol.poses = poses;
+            }
+        }
+        terrain_line("after", &terrain_at(a, kfs, &sol.poses, Some(sigma)).check);
+    }
     if !gfits.is_empty() {
         height_line(
             "after, the trees in the solve",
@@ -687,6 +867,11 @@ fn run(a: &Args) -> Result<(), String> {
             write_tum(&a.out.join("base.tum"), &base).map_err(io)?;
             let edges = kept_edges(&kfs, &matches, &sol.verdicts, &a.cfg);
             anchor_pass(a, &kfs, &frames, &sol.poses, &edges, trees, points)?
+        }
+        _ if a.terrain.is_some() => {
+            write_tum(&a.out.join("base.tum"), &base).map_err(io)?;
+            let edges = kept_edges(&kfs, &matches, &sol.verdicts, &a.cfg);
+            terrain_pass(a, &kfs, &sol.poses, &edges)
         }
         _ => sol.poses.clone(),
     };

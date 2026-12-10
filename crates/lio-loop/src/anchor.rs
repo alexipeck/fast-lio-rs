@@ -470,7 +470,7 @@ fn fit_free(p: &[P2]) -> Option<(P2, f64, f64)> {
     Some((c, r, (ss / n).sqrt()))
 }
 
-fn solve3(h: &[[f64; 3]; 3], g: &[f64; 3]) -> Option<[f64; 3]> {
+pub(crate) fn solve3(h: &[[f64; 3]; 3], g: &[f64; 3]) -> Option<[f64; 3]> {
     let mut a = [[0.0; 4]; 3];
     for i in 0..3 {
         a[i][..3].copy_from_slice(&h[i]);
@@ -586,7 +586,7 @@ fn slices(g: &Group, tree: &Tree, pose: &Pose) -> [Vec<P2>; SLICES] {
     out
 }
 
-fn median(v: &mut [f64]) -> Option<f64> {
+pub(crate) fn median(v: &mut [f64]) -> Option<f64> {
     if v.is_empty() {
         return None;
     }
@@ -757,7 +757,7 @@ fn straight(found: &[Vec<Sight>], z: &[f64], cfg: &AnchorConfig) -> Vec<Option<u
 }
 
 /// Runs `f` over `items` on every core, keeping the order.
-fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+pub(crate) fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let chunk = items.len().div_ceil(threads).max(1);
     std::thread::scope(|scope| {
@@ -1331,7 +1331,25 @@ pub fn settle(
     cfg: &AnchorConfig,
     graph_cfg: &graph::GraphConfig,
 ) -> (Vec<Pose>, usize, Vec<f64>) {
-    let mut poses = start.to_vec();
+    settle_from(
+        odo, start, start, edges, sightings, used, heights, cfg, graph_cfg,
+    )
+}
+
+/// As [`settle`], from the poses `from` (an earlier solve's) rather than `start`; the trunks are
+/// still held loosely to where `start` puts them.
+pub fn settle_from(
+    odo: &[Pose],
+    start: &[Pose],
+    from: &[Pose],
+    edges: &[Edge],
+    sightings: &[Fit],
+    used: &dyn Fn(usize) -> bool,
+    heights: &[graph::HeightMark],
+    cfg: &AnchorConfig,
+    graph_cfg: &graph::GraphConfig,
+) -> (Vec<Pose>, usize, Vec<f64>) {
+    let mut poses = from.to_vec();
     let (mut rounds, mut count) = (Vec::new(), 0);
     for _ in 0..cfg.rounds {
         let marks = landmarks(sightings, &poses, start, used, cfg);
@@ -1362,6 +1380,8 @@ pub struct GroundFit {
     pub points: usize,
     /// The returns on the ground's lower envelope, their RMS about it (m).
     pub rms: f64,
+    /// The fitted ground's slope (rise over run).
+    pub slope: f64,
 }
 
 /// A ground sighting needs this many returns, spread at least this far (m, the smaller
@@ -1376,7 +1396,12 @@ pub const GROUND_LIFT: f64 = 0.04;
 /// lower envelope (returns above it are dropped and the plane fitted again), read at the
 /// trunk's centre: that keyframe's own sighting of the trunk's lowest slice where it has one,
 /// so that sideways drift on a slope does not turn into height, else where the tree was mapped.
-pub fn ground_fits(ground: &[Group], fits: &[Fit], trees: &[Tree], start: &[Pose]) -> Vec<GroundFit> {
+pub fn ground_fits(
+    ground: &[Group],
+    fits: &[Fit],
+    trees: &[Tree],
+    start: &[Pose],
+) -> Vec<GroundFit> {
     let mut centre: HashMap<(usize, usize), (usize, V3)> = HashMap::new();
     for f in fits {
         let e = centre.entry((f.k, f.tree)).or_insert((f.slice, f.q));
@@ -1405,7 +1430,10 @@ pub fn ground_fits(ground: &[Group], fits: &[Fit], trees: &[Tree], start: &[Pose
             })
             .collect();
         let n = p.len() as f64;
-        let (mx, my) = (p.iter().map(|v| v[0]).sum::<f64>() / n, p.iter().map(|v| v[1]).sum::<f64>() / n);
+        let (mx, my) = (
+            p.iter().map(|v| v[0]).sum::<f64>() / n,
+            p.iter().map(|v| v[1]).sum::<f64>() / n,
+        );
         let (mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0);
         for v in &p {
             sxx += (v[0] - mx).powi(2);
@@ -1435,7 +1463,12 @@ pub fn ground_fits(ground: &[Group], fits: &[Fit], trees: &[Tree], start: &[Pose
             plane = solve3(&h, &b)?;
             let res = |v: &V3| v[2] - (plane[0] + plane[1] * v[0] + plane[2] * v[1]);
             let next: Vec<bool> = p.iter().map(|v| res(v) <= GROUND_LIFT).collect();
-            let kept: Vec<f64> = p.iter().zip(&next).filter(|(_, k)| **k).map(|(v, _)| res(v)).collect();
+            let kept: Vec<f64> = p
+                .iter()
+                .zip(&next)
+                .filter(|(_, k)| **k)
+                .map(|(v, _)| res(v))
+                .collect();
             if kept.len() < GROUND_POINTS {
                 return None;
             }
@@ -1451,6 +1484,7 @@ pub fn ground_fits(ground: &[Group], fits: &[Fit], trees: &[Tree], start: &[Pose
             q: pose.inv().apply([c[0], c[1], plane[0]]),
             points: keep.iter().filter(|k| **k).count(),
             rms,
+            slope: plane[1].hypot(plane[2]),
         })
     };
     in_parallel(ground, one).into_iter().flatten().collect()
@@ -1483,7 +1517,9 @@ pub fn height_check(
 ) -> HeightCheck {
     let mut by: BTreeMap<usize, Vec<(f64, f64)>> = BTreeMap::new();
     for g in gf.iter().filter(|g| pick(g.tree)) {
-        by.entry(g.tree).or_default().push((kfs[g.k].t, poses[g.k].apply(g.q)[2]));
+        by.entry(g.tree)
+            .or_default()
+            .push((kfs[g.k].t, poses[g.k].apply(g.q)[2]));
     }
     let (mut within, mut gaps) = (Vec::new(), Vec::new());
     let mut out = HeightCheck {
@@ -1547,7 +1583,13 @@ pub fn height_marks(
     by.into_values()
         .filter(|list| list.len() >= 2)
         .map(|list| {
-            let at = median(&mut list.iter().map(|g| start[g.k].apply(g.q)[2]).collect::<Vec<f64>>()).unwrap_or(0.0);
+            let at = median(
+                &mut list
+                    .iter()
+                    .map(|g| start[g.k].apply(g.q)[2])
+                    .collect::<Vec<f64>>(),
+            )
+            .unwrap_or(0.0);
             graph::HeightMark {
                 prior: Some((at, 1.0 / (cfg.hold * cfg.hold))),
                 obs: list
