@@ -27,7 +27,7 @@ const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--withhold T0:T1]... 
        [--straight 0.03] [--straight-slices 3] [--anchor check|always|never] [--drift-factor 3]
        [--inject-drift DEG-PER-M]]
       [--terrain [--terrain-cell 6] [--terrain-range 20] [--terrain-rounds 2]] [--gravity DEG]
-      [--wide [--wide-map FILE] [--wide-coarse-rounds 10] [--wide-coarse-huber 1000] [--wide-global-pull] [--wide-no-fine]
+      [--wide [--wide-map FILE] [--wide-window 30] [--wide-min-move 0.4] [--wide-coarse-rounds 10] [--wide-coarse-huber 1000] [--wide-global-pull] [--wide-no-fine]
        | --wide-score [--wide-map FILE]]
 DUMP holds keyframes.bin and frames.tum (lio-sch16t --keyframes). --withhold leaves out every
 redetection with either keyframe between T0 and T1 (s from the first frame), to score a place
@@ -66,7 +66,8 @@ among themselves (coarse rounds), then within --pull of the whole trunk as witho
 use a Huber of --wide-coarse-huber sigmas (quadratic: passes metres apart pull in proportion);
 --wide-global-pull keeps the fine rounds' sightings within --pull of the whole trunk's median
 (as without --wide) rather than each pass's; --wide-no-fine stops after the coarse rounds.
-Nothing found (no pattern moved by 0.4 m or more): the pass is as without --wide.";
+The patterns are of --wide-window s windows; a match is used only where it moves its pattern
+by --wide-min-move m or more (median). Nothing found: the pass is as without --wide.";
 
 struct Args {
     dump: PathBuf,
@@ -89,6 +90,8 @@ struct Args {
     terrain_rounds: usize,
     wide: Option<WideConfig>,
     wide_map: Option<PathBuf>,
+    wide_window: f64,
+    wide_min_move: f64,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -104,6 +107,10 @@ fn parse_args() -> Result<Args, String> {
     let (mut terrain_on, mut tcfg, mut terrain_rounds, mut gravity) =
         (false, TerrainConfig::default(), 2usize, None);
     let (mut wide, mut wide_map): (Option<WideConfig>, Option<PathBuf>) = (None, None);
+    let (mut wide_window, mut wide_min_move) = (
+        ConstConfig::default().window,
+        ConstConfig::default().min_move,
+    );
     let mut positional = Vec::new();
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -172,6 +179,8 @@ fn parse_args() -> Result<Args, String> {
                 })
             }
             "--wide-map" => wide_map = Some(PathBuf::from(value()?)),
+            "--wide-window" => wide_window = number(value()?)?,
+            "--wide-min-move" => wide_min_move = number(value()?)?,
             "--wide-coarse-rounds" => {
                 let n = number(value()?)? as usize;
                 if let Some(w) = wide.as_mut() {
@@ -223,6 +232,8 @@ fn parse_args() -> Result<Args, String> {
         terrain_rounds,
         wide,
         wide_map,
+        wide_window,
+        wide_min_move,
         dump: dump.into(),
         out: out.into(),
         withhold,
@@ -541,7 +552,11 @@ fn anchor_pass(
     // pattern looked for in the others' points, the matches solved as edges with the odometry,
     // and the passes over the trunks joined at those poses.
     let map_err = std::cell::RefCell::new(None);
-    let ccfg = ConstConfig::default();
+    let ccfg = ConstConfig {
+        window: a.wide_window,
+        min_move: a.wide_min_move,
+        ..ConstConfig::default()
+    };
     let make = |fits: &[Fit], c: &AnchorConfig| -> wide::Plan {
         if let Some(p) = &a.wide_map {
             let assoc = wide::read_map(p, fits, kfs, &trees, c.pass_gap).unwrap_or_else(|e| {
@@ -560,13 +575,15 @@ fn anchor_pass(
         for f in &tried {
             let kept = found.iter().any(|g| g.a == f.a && g.b == f.b);
             eprintln!(
-                "wide: window {} ({} trunks) in window {}: turn {:+.2} deg, shift ({:+.2}, {:+.2}) m, trunks moved {:.2} m; {} trunks found, score {:.2}, next best {:.2}{}",
+                "wide: window {} ({} trunks) in window {}: turn {:+.2} deg, shift ({:+.2}, {:+.2}) m about ({:.2}, {:.2}), trunks moved {:.2} m; {} trunks found, score {:.2}, next best {:.2}{}",
                 f.a,
                 f.trunks,
                 f.b,
                 f.theta.to_degrees(),
                 f.shift[0],
                 f.shift[1],
+                f.pivot[0],
+                f.pivot[1],
                 f.moved,
                 f.found,
                 f.score,
