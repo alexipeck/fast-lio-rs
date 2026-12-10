@@ -19,7 +19,7 @@ use lio_loop::{LoopConfig, Verdict, candidates, graph, kept_edges, run_jobs, sol
 const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--withhold T0:T1]... [--no-loops] [--threads N]
       [--min-inliers 800] [--min-agree 0.8] [--min-hold 0.03] [--max-rms 0.05] [--passes 2] [--min-travel 15]
       [--reach 3] [--drift-max 8] [--target-stride 3] [--min-share 0.25] [--few-inliers 300]
-      [--trees QSM-STATS.csv --trunk-points FILE [--ground FILE] [--hold-out 4] [--min-dbh 0.07] [--merge 0.7]
+      [--trees QSM-STATS.csv --trunk-points FILE [--ground FILE] [--photos BEARINGS.tsv [--photo-sigma 0.4]] [--hold-out 4] [--min-dbh 0.07] [--merge 0.7]
        [--min-arc 90] [--trunk-inliers 40] [--sigma-ray 0.12] [--hold 0.3] [--pull 0.5]
        [--straight 0.03] [--straight-slices 3] [--anchor check|always|never] [--drift-factor 3]
        [--inject-drift DEG-PER-M]]
@@ -30,6 +30,9 @@ path (frames.tum and every keyframe's pose) with another path of the same frames
 earlier pass's trajectory.tum: the keyframes' points stay as gathered, the solve starts there.
 --trees and --trunk-points (lio-sch16t --trunk-points, placed by this run's trajectory.tum
 without them) add the tree-anchor pass: the path is solved again with each trunk a landmark.
+--photos (rescan bearings, on the camera job placed on DUMP's path) adds each photo's bearing to
+a trunk's axis to that trunk's landmark at breast height, holding it across the camera's line of
+sight to --photo-sigma degrees; photos of held-out trees stay out, and the checks stay LiDAR's.
 Every --hold-out-th tree is fitted and scored but kept out of the solve (0: none). OUT then
 also holds base.tum (the path before the pass), fits.tsv, pairs.tsv and sections.tsv.
 The solve runs only where the path shows drift: where two passes put a trunk further apart,
@@ -50,6 +53,8 @@ struct Args {
     trees: Option<PathBuf>,
     trunk_points: Option<PathBuf>,
     ground: Option<PathBuf>,
+    photos: Option<PathBuf>,
+    photo_sigma: f64,
     hold_out: usize,
     min_dbh: f64,
     merge: f64,
@@ -63,6 +68,7 @@ fn parse_args() -> Result<Args, String> {
     let mut no_loops = false;
     let mut start = None;
     let (mut trees, mut trunk_points, mut ground) = (None, None, None);
+    let (mut photos, mut photo_sigma) = (None, 0.4);
     let (mut hold_out, mut min_dbh, mut merge) = (4usize, 0.07, 0.7);
     let mut anchor = AnchorConfig::default();
     let mut inject = 0.0;
@@ -99,6 +105,8 @@ fn parse_args() -> Result<Args, String> {
             "--trees" => trees = Some(PathBuf::from(value()?)),
             "--trunk-points" => trunk_points = Some(PathBuf::from(value()?)),
             "--ground" => ground = Some(PathBuf::from(value()?)),
+            "--photos" => photos = Some(PathBuf::from(value()?)),
+            "--photo-sigma" => photo_sigma = number(value()?)?,
             "--hold-out" => hold_out = number(value()?)? as usize,
             "--min-dbh" => min_dbh = number(value()?)?,
             "--merge" => merge = number(value()?)?,
@@ -134,6 +142,8 @@ fn parse_args() -> Result<Args, String> {
         trees,
         trunk_points,
         ground,
+        photos,
+        photo_sigma,
         hold_out,
         min_dbh,
         merge,
@@ -314,6 +324,31 @@ fn anchor_pass(
         }
         None => (Vec::new(), Vec::new(), false),
     };
+    // Photo bearings (--photos): more sightings of the trunks' landmarks, across the line of sight.
+    let photos = match &a.photos {
+        Some(p) => {
+            let b = anchor::read_bearings(p).map_err(io)?;
+            let path: Vec<Pose> = kfs.iter().map(|k| k.pose).collect();
+            let f = anchor::bearing_fits(&b, kfs, &path, start, &trees, a.photo_sigma.to_radians());
+            let solve = f.iter().filter(|f| used(f.tree)).count();
+            let mut seen: Vec<usize> = f.iter().map(|f| f.tree).collect();
+            seen.sort();
+            seen.dedup();
+            let mut range: Vec<f64> = f.iter().map(|f| f.range).collect();
+            range.sort_by(f64::total_cmp);
+            eprintln!(
+                "photos: {} bearings, {} on {} trees of the table, {} on trees in the solve; {:.1} m to the trunk (median), held to {:.2} deg",
+                b.len(),
+                f.len(),
+                seen.len(),
+                solve,
+                range.get(range.len() / 2).copied().unwrap_or(f64::NAN),
+                a.photo_sigma
+            );
+            f
+        }
+        None => Vec::new(),
+    };
     let sol = anchor::solve(
         kfs,
         start,
@@ -324,6 +359,7 @@ fn anchor_pass(
         &used,
         &heights,
         height_drift,
+        &photos,
         &cfg,
         &a.cfg.graph,
     );
