@@ -217,6 +217,9 @@ pub struct GraphConfig {
     /// The information (1/σ²) holding each lens's calibration unknowns ([`CAL`]) to zero (the
     /// job's calibration); used only where lenses are solved ([`solve_cal`]).
     pub cal_info: [f64; CAL],
+    /// IMU factors between neighbouring keyframes, with their velocity and bias unknowns
+    /// (`--imu-factors`; [`crate::imu`]). Used by a solve over the chain's own keyframes.
+    pub imu: Option<&'static crate::imu::ImuChain>,
 }
 
 impl Default for GraphConfig {
@@ -231,6 +234,7 @@ impl Default for GraphConfig {
             iterations: 30,
             point_huber: 2.5,
             cal_info: [1.0; CAL],
+            imu: None,
         }
     }
 }
@@ -417,15 +421,18 @@ pub fn up(r: &M3) -> V3 {
 /// `gravity` on, the world's up in each keyframe's frame against the odometry's.
 pub fn tilt_cost(odo: &[Pose], x: &[Pose], cfg: &GraphConfig) -> f64 {
     let mut s = 0.0;
+    // Keyframe 0 is held whole without the IMU; with it, only its place and heading are, and
+    // its tilt is weighed as the others'.
+    let k0 = usize::from(!cfg.imu.is_some_and(|m| m.len() == x.len()));
     if cfg.gravity > 0.0 {
         let w = 1.0 / (cfg.gravity * cfg.gravity);
-        for k in 1..x.len() {
+        for k in k0..x.len() {
             let d = sub(up(&x[k].r), up(&odo[k].r));
             s += w * crate::math::dot(d, d);
         }
     } else {
         let level = 1.0 / (cfg.level * cfg.level);
-        for k in 1..x.len() {
+        for k in k0..x.len() {
             let d: V3 = log(&mul(&x[k].r, &transpose(&odo[k].r)));
             s += level * (d[0] * d[0] + d[1] * d[1]);
         }
@@ -543,6 +550,31 @@ pub fn solve_with(
     solve_cal(odo, start, &[], edges, landmarks, heights, cfg).poses
 }
 
+/// Where the unknowns of [`solve_cal`] sit: each keyframe's `kd` in turn (its pose's 6, then,
+/// with IMU factors, its velocity's 3 and, with `--imu-bias`, its bias's 6), then the IMU's
+/// shared unknowns ([`crate::imu::ImuChain::globals`]), then from `cb` each lens's [`CAL`];
+/// `nv` in all.
+struct Layout {
+    imu: Option<&'static crate::imu::ImuChain>,
+    kd: usize,
+    cb: usize,
+    nv: usize,
+}
+
+impl Layout {
+    fn new(n: usize, nl: usize, cfg: &GraphConfig) -> Layout {
+        let imu = cfg.imu.filter(|m| m.len() == n);
+        let kd = imu.map_or(6, |m| m.dim());
+        let cb = kd * n + imu.map_or(0, |m| m.globals());
+        Layout {
+            imu,
+            kd,
+            cb,
+            nv: cb + CAL * nl,
+        }
+    }
+}
+
 /// What [`solve_cal`] gives.
 pub struct CalSolve {
     pub poses: Vec<Pose>,
@@ -568,10 +600,19 @@ pub fn solve_cal(
 ) -> CalSolve {
     let n = odo.len();
     let nl = theta0.len();
-    let dim = 6 * n + CAL * nl;
+    let lay = Layout::new(n, nl, cfg);
+    let (kd, cb, dim) = (lay.kd, lay.cb, lay.nv);
+    let imu = lay.imu;
+    let mut st = imu.map(|m| m.state());
     let mut x = start.to_vec();
     let mut theta = theta0.to_vec();
     let mut least: Vec<usize> = (0..n).collect();
+    if imu.is_some() {
+        // The IMU factors tie each keyframe to the one before.
+        for k in 1..n {
+            least[k] = least[k].min(k - 1);
+        }
+    }
     for e in edges {
         let (lo, hi) = (e.a.min(e.b), e.a.max(e.b));
         least[hi] = least[hi].min(lo);
@@ -590,16 +631,32 @@ pub fn solve_cal(
             }
         }
     }
-    // The calibration's rows come last and are full.
+    // The IMU's shared unknowns and the calibration's rows come after the keyframes' and are
+    // full.
     let first: Vec<usize> = (0..dim)
-        .map(|v| if v < 6 * n { 6 * least[v / 6] } else { 0 })
+        .map(|v| if v < kd * n { kd * least[v / kd] } else { 0 })
         .collect();
+    let frozen = imu.is_some_and(|m| m.frozen());
+    let imu_cost = |y: &[Pose], s: &Option<crate::imu::ImuState>| match (imu, s) {
+        (Some(m), Some(s)) => m.cost(y, s),
+        _ => 0.0,
+    };
     let mut damping = 0.0f64;
     for _ in 0..cfg.iterations {
-        let (h, g) = assemble(odo, &x, &theta, edges, landmarks, heights, cfg, &first);
+        let (h, g) = assemble(
+            odo,
+            &x,
+            &theta,
+            st.as_ref(),
+            edges,
+            landmarks,
+            heights,
+            cfg,
+            &first,
+        );
         // Levenberg-Marquardt: a step is taken only if it lowers the cost; if it does not,
         // the diagonal is raised and the step tried again, shorter.
-        let before = cost_cal(odo, &x, &theta, edges, landmarks, heights, cfg);
+        let before = cost_cal(odo, &x, &theta, edges, landmarks, heights, cfg) + imu_cost(&x, &st);
         let mut biggest = 0.0f64;
         let mut taken = false;
         while damping < 1e8 {
@@ -614,9 +671,18 @@ pub fn solve_cal(
             }
             let mut d = g.clone();
             hd.solve(&mut d);
+            if frozen {
+                for k in 0..n {
+                    d[kd * k..kd * k + 6].fill(0.0);
+                }
+            }
             let mut y = x.clone();
+            let sy = match (imu, &st) {
+                (Some(m), Some(s)) => Some(m.step(s, &d, n)),
+                _ => None,
+            };
             for k in 0..n {
-                let d = &d[6 * k..6 * k + 6];
+                let d = &d[kd * k..kd * k + 6];
                 let w = [-d[0], -d[1], -d[2]];
                 let v = [-d[3], -d[4], -d[5]];
                 y[k].t = crate::math::add(y[k].t, apply(&y[k].r, v));
@@ -625,13 +691,15 @@ pub fn solve_cal(
             let mut yt = theta.clone();
             for (l, t) in yt.iter_mut().enumerate() {
                 for (p, v) in t.iter_mut().enumerate() {
-                    *v -= d[6 * n + CAL * l + p];
+                    *v -= d[cb + CAL * l + p];
                 }
             }
-            if cost_cal(odo, &y, &yt, edges, landmarks, heights, cfg) <= before {
+            if cost_cal(odo, &y, &yt, edges, landmarks, heights, cfg) + imu_cost(&y, &sy) <= before
+            {
                 biggest = d.iter().fold(0.0f64, |m, v| m.max(v.abs()));
                 x = y;
                 theta = yt;
+                st = sy;
                 damping /= 5.0;
                 taken = true;
                 break;
@@ -645,14 +713,24 @@ pub fn solve_cal(
     // The calibration's covariance: its rows are last, so the bottom-right block L_c of the
     // factor of the whole information gives the marginal information L_c L_cᵀ.
     let cov = if nl > 0 {
-        let (mut h, _) = assemble(odo, &x, &theta, edges, landmarks, heights, cfg, &first);
+        let (mut h, _) = assemble(
+            odo,
+            &x,
+            &theta,
+            st.as_ref(),
+            edges,
+            landmarks,
+            heights,
+            cfg,
+            &first,
+        );
         if h.factor() {
             let m = CAL * nl;
             let lc: Vec<Vec<f64>> = (0..m)
                 .map(|a| {
-                    let row = h.row(6 * n + a);
+                    let row = h.row(cb + a);
                     (0..m)
-                        .map(|b| if b <= a { row[6 * n + b] } else { 0.0 })
+                        .map(|b| if b <= a { row[cb + b] } else { 0.0 })
                         .collect()
                 })
                 .collect();
@@ -670,6 +748,9 @@ pub fn solve_cal(
     } else {
         None
     };
+    if let (Some(m), Some(s)) = (imu, st) {
+        m.set_state(s);
+    }
     CalSolve {
         poses: x,
         theta,
@@ -715,6 +796,7 @@ fn assemble(
     odo: &[Pose],
     x: &[Pose],
     theta: &[[f64; CAL]],
+    st: Option<&crate::imu::ImuState>,
     edges: &[Edge],
     landmarks: &[Landmark],
     heights: &[HeightMark],
@@ -723,14 +805,19 @@ fn assemble(
 ) -> (Skyline, Vec<f64>) {
     let n = x.len();
     let nl = theta.len();
-    let dim = first.len();
+    let lay = Layout::new(n, nl, cfg);
+    let (kd, cb, dim) = (lay.kd, lay.cb, lay.nv);
+    debug_assert_eq!(dim, first.len());
+    let imu = lay.imu;
+    // Keyframe 0's tilt is held by the gauge without the IMU and weighed with it.
+    let k0 = usize::from(imu.is_none());
     let level = 1.0 / (cfg.level * cfg.level);
     let mut h = Skyline::new(first.to_vec());
     let mut g = vec![0.0; dim];
     let add = |h: &mut Skyline, p: usize, q: usize, m: &M6| {
         for a in 0..6 {
             for b in 0..6 {
-                let (i, j) = (6 * p + a, 6 * q + b);
+                let (i, j) = (kd * p + a, kd * q + b);
                 if j <= i {
                     *h.at(i, j) += m[a][b];
                 }
@@ -757,36 +844,36 @@ fn assemble(
             add(&mut h, e.a, e.b, &prod(&wa, &jb));
         }
         for a in 0..6 {
-            g[6 * e.a + a] += (0..6).map(|k| wa[a][k] * r[k]).sum::<f64>();
-            g[6 * e.b + a] += (0..6).map(|k| wb[a][k] * r[k]).sum::<f64>();
+            g[kd * e.a + a] += (0..6).map(|k| wa[a][k] * r[k]).sum::<f64>();
+            g[kd * e.b + a] += (0..6).map(|k| wb[a][k] * r[k]).sum::<f64>();
         }
     }
     if cfg.gravity > 0.0 {
         // Gravity: u = Rᵀ e_z against the odometry's. Turned by δ on the right, u becomes
         // u + hat(u) δ; the shift does not enter.
         let w = 1.0 / (cfg.gravity * cfg.gravity);
-        for k in 1..n {
+        for k in k0..n {
             let u = up(&x[k].r);
             let r = sub(u, up(&odo[k].r));
             let j = hat(u);
             for a in 0..3 {
-                g[6 * k + a] += w * (0..3).map(|i| j[i][a] * r[i]).sum::<f64>();
+                g[kd * k + a] += w * (0..3).map(|i| j[i][a] * r[i]).sum::<f64>();
                 for b in 0..=a {
-                    *h.at(6 * k + a, 6 * k + b) +=
+                    *h.at(kd * k + a, kd * k + b) +=
                         w * (0..3).map(|i| j[i][a] * j[i][b]).sum::<f64>();
                 }
             }
         }
     } else {
         // Roll and pitch against the odometry's: the x and y of log(R R_odoᵀ).
-        for k in 1..n {
+        for k in k0..n {
             let d: V3 = log(&mul(&x[k].r, &transpose(&odo[k].r)));
             let rk: &M3 = &x[k].r;
             for row in 0..2 {
                 for a in 0..3 {
-                    g[6 * k + a] += level * rk[row][a] * d[row];
+                    g[kd * k + a] += level * rk[row][a] * d[row];
                     for b in 0..=a {
-                        *h.at(6 * k + a, 6 * k + b) += level * rk[row][a] * rk[row][b];
+                        *h.at(kd * k + a, kd * k + b) += level * rk[row][a] * rk[row][b];
                     }
                 }
             }
@@ -799,7 +886,7 @@ fn assemble(
                 .iter()
                 .any(|o| matches!(o.cal, Some((l, _)) if l < nl))
         {
-            add_calibrated(&mut h, &mut g, lm, x, theta, cfg);
+            add_calibrated(&mut h, &mut g, lm, x, theta, cfg, kd, cb);
             continue;
         }
         let Some((c, p, wt)) = landmark_centre(lm, x, cfg) else {
@@ -844,7 +931,7 @@ fn assemble(
         let Some(si) = inv2(&s) else { continue };
         for (ki, ai, bi, ri) in &rows {
             for a in 0..6 {
-                g[6 * ki + a] += bi[0][a] * ri[0] + bi[1][a] * ri[1];
+                g[kd * ki + a] += bi[0][a] * ri[0] + bi[1][a] * ri[1];
             }
             let mut own = [[0.0; 6]; 6];
             for a in 0..6 {
@@ -899,7 +986,7 @@ fn assemble(
         }
         for (ki, ai, bi, ri) in &rows {
             for a in 0..6 {
-                g[6 * ki + a] += bi[a] * ri;
+                g[kd * ki + a] += bi[a] * ri;
             }
             let mut own = [[0.0; 6]; 6];
             for a in 0..6 {
@@ -925,13 +1012,37 @@ fn assemble(
     // Each lens's unknowns held to zero (the job's calibration).
     for (l, t) in theta.iter().enumerate() {
         for (p, v) in t.iter().enumerate() {
-            let i = 6 * n + CAL * l + p;
+            let i = cb + CAL * l + p;
             g[i] += cfg.cal_info[p] * v;
             *h.at(i, i) += cfg.cal_info[p];
         }
     }
-    for a in 0..6 {
-        *h.at(a, a) += 1e12;
+    if imu.is_none() {
+        for a in 0..6 {
+            *h.at(a, a) += 1e12;
+        }
+    } else {
+        // With gravity known to the IMU, keyframe 0 is held only in place and heading (a
+        // turn about the world's vertical, R₀ δ along e_z): its tilt is the odometry's
+        // least settled (the filter's first frames), and holding it would bend the start.
+        let r = x[0].r[2];
+        for a in 0..3 {
+            *h.at(3 + a, 3 + a) += 1e12;
+            for b in 0..=a {
+                *h.at(a, b) += 1e12 * r[a] * r[b];
+            }
+        }
+    }
+    if let (Some(m), Some(s)) = (imu, st) {
+        m.refresh(s);
+        m.linearise(x, s, &mut |i, j, v| *h.at(i, j) += v, &mut g);
+        if m.frozen() {
+            for k in 0..n {
+                for a in 0..6 {
+                    *h.at(kd * k + a, kd * k + a) += 1e12;
+                }
+            }
+        }
     }
     for i in 0..dim {
         *h.at(i, i) += 1e-9;
@@ -942,6 +1053,7 @@ fn assemble(
 /// A landmark some of whose sightings hang on a lens's calibration, eliminated into the
 /// normal equations as in [`assemble`], each sighting's Jacobian reaching its keyframe's pose
 /// and, for a calibrated sighting, its lens's unknowns.
+#[allow(clippy::too_many_arguments)]
 fn add_calibrated(
     h: &mut Skyline,
     g: &mut [f64],
@@ -949,6 +1061,8 @@ fn add_calibrated(
     x: &[Pose],
     theta: &[[f64; CAL]],
     cfg: &GraphConfig,
+    kd: usize,
+    cb: usize,
 ) {
     const W: usize = 6 + CAL;
     struct Row {
@@ -961,7 +1075,6 @@ fn add_calibrated(
     let Some((c, p, wt)) = landmark_centre_cal(lm, x, theta, cfg) else {
         return;
     };
-    let n = x.len();
     let mut s = [[0.0; 2]; 2];
     let mut rows: Vec<Row> = Vec::new();
     for (i, o) in lm.obs.iter().enumerate() {
@@ -978,7 +1091,7 @@ fn add_calibrated(
             r: [p[i][0] - c[0], p[i][1] - c[1]],
         };
         for col in 0..6 {
-            row.cols[col] = 6 * o.k + col;
+            row.cols[col] = kd * o.k + col;
         }
         for rr in 0..2 {
             for col in 0..3 {
@@ -989,7 +1102,7 @@ fn add_calibrated(
         if let Some((l, d)) = o.cal.filter(|(l, _)| *l < theta.len()) {
             row.len = W;
             for q in 0..CAL {
-                row.cols[6 + q] = 6 * n + CAL * l + q;
+                row.cols[6 + q] = cb + CAL * l + q;
                 for rr in 0..2 {
                     row.a[rr][6 + q] = (0..3).map(|m| r[rr][m] * d[m][q]).sum();
                 }
