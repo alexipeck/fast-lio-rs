@@ -808,4 +808,108 @@ mod tests {
             assert!((u[0] - v[0]).hypot(u[1] - v[1]) < 0.1, "{u:?} {v:?}");
         }
     }
+
+    fn kf(id: usize, t: f64) -> Keyframe {
+        Keyframe {
+            id: id as u32,
+            t,
+            travel: t,
+            pose: Pose { r: I3, t: [0.0; 3] },
+            points: Vec::new(),
+        }
+    }
+
+    fn sighting(k: usize, tree: usize, c: P2) -> Fit {
+        Fit {
+            k,
+            tree,
+            slice: 2,
+            q: [c[0], c[1], 1.3],
+            w: [[1e4, 0.0], [0.0, 1e4]],
+            view: [1.0, 0.0],
+            range: 5.0,
+            straight: true,
+            inliers: 50,
+            arc: 2.0,
+            rms: 0.01,
+            photo: false,
+        }
+    }
+
+    #[test]
+    fn passes_join_by_place_but_not_two_trees_at_once_nor_held_with_used() {
+        // Keyframes 0-1 at t 0-5, 2-3 at t 100-105. Poses all at the origin, so a sighting's
+        // q is its place.
+        let kfs: Vec<Keyframe> = [0.0, 5.0, 100.0, 105.0]
+            .iter()
+            .enumerate()
+            .map(|(i, t)| kf(i, *t))
+            .collect();
+        let poses: Vec<Pose> = kfs.iter().map(|k| k.pose).collect();
+        let mut fits = Vec::new();
+        for k in 0..2 {
+            fits.push(sighting(k, 0, [0.0, 0.0])); // tree 0, early
+            fits.push(sighting(k, 2, [0.15, 0.0])); // tree 2, early, beside tree 0
+            fits.push(sighting(k, 4, [10.0, 0.0])); // tree 4, early
+        }
+        for k in 2..4 {
+            fits.push(sighting(k, 1, [0.1, 0.0])); // tree 1, late: nearest tree 2, then tree 0
+            fits.push(sighting(k, 3, [0.05, 0.05])); // tree 3, late, held out
+            fits.push(sighting(k, 4, [13.0, 0.0])); // tree 4's late pass is another stem
+        }
+        let radius = vec![[0.1; SLICES]; 5];
+        let used = |t: usize| t != 3;
+        let a = join(
+            &fits,
+            &kfs,
+            &poses,
+            &radius,
+            &used,
+            &AnchorConfig::default(),
+            &ConstConfig::default(),
+        );
+        let g = |tree: usize, k: usize| {
+            a.group[fits
+                .iter()
+                .position(|f| f.tree == tree && f.k == k)
+                .unwrap()]
+        };
+        // Tree 1 joins one early tree, and never both (they were seen at once).
+        assert!(g(1, 2) == g(0, 0) || g(1, 2) == g(2, 0));
+        assert_ne!(g(0, 0), g(2, 0));
+        // The held-out tree joins none of them.
+        for t in [0, 1, 2] {
+            assert_ne!(g(3, 2), g(t, if t == 1 { 2 } else { 0 }));
+        }
+        // Tree 4's two passes, 3 m apart, stay two trunks.
+        assert_ne!(g(4, 0), g(4, 2));
+    }
+
+    #[test]
+    fn an_edge_moves_the_later_window_back_onto_the_pattern() {
+        // Window 0's pattern stands 1 m further along x in window 3's points: window 3's
+        // keyframe belongs 1 m back.
+        let mut kfs = vec![kf(0, 0.0), kf(1, 100.0)];
+        kfs[1].pose.t = [5.0, 0.0, 0.0];
+        let poses: Vec<Pose> = kfs.iter().map(|k| k.pose).collect();
+        let f = Found {
+            a: 0,
+            b: 3,
+            theta: 0.0,
+            shift: [1.0, 0.0],
+            pivot: [2.0, 2.0],
+            score: 8.0,
+            found: 8,
+            second: 1.0,
+            trunks: 8,
+            moved: 1.0,
+        };
+        let e = edges(&[f], &kfs, &poses, &ConstConfig::default());
+        assert_eq!((e[0].a, e[0].b), (0, 1));
+        assert!(
+            (e[0].z.t[0] - 4.0).abs() < 1e-9 && e[0].z.t[1].abs() < 1e-9,
+            "{:?}",
+            e[0].z.t
+        );
+    }
 }
