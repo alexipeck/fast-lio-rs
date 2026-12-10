@@ -14,6 +14,10 @@ path = "src/lib.rs"
 name = "lio-loop"
 path = "src/bin/lio-loop.rs"
 
+[[bin]]
+name = "imu-check"
+path = "src/bin/imu-check.rs"
+
 [lints]
 workspace = true
 

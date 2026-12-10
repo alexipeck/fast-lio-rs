@@ -181,6 +181,9 @@ pub struct GraphConfig {
     pub iterations: usize,
     /// Landmark sightings: full weight up to this many sigmas, falling off beyond.
     pub point_huber: f64,
+    /// IMU factors between neighbouring keyframes, with their velocity and bias unknowns
+    /// (`--imu-factors`; [`crate::imu`]). Used by a solve over the chain's own keyframes.
+    pub imu: Option<&'static crate::imu::ImuChain>,
 }
 
 impl Default for GraphConfig {
@@ -194,6 +197,7 @@ impl Default for GraphConfig {
             gravity: 0.0,
             iterations: 30,
             point_huber: 2.5,
+            imu: None,
         }
     }
 }
@@ -489,7 +493,18 @@ pub fn solve_with(
 ) -> Vec<Pose> {
     let n = odo.len();
     let mut x = start.to_vec();
+    // With IMU factors each keyframe's unknowns are its pose, velocity and (with --imu-bias)
+    // bias, `dim` in all, and the run's shared unknowns come last.
+    let imu = cfg.imu.filter(|m| m.len() == n);
+    let dim = imu.map_or(6, |m| m.dim());
+    let nv = dim * n + imu.map_or(0, |m| m.globals());
+    let mut st = imu.map(|m| m.state());
     let mut least: Vec<usize> = (0..n).collect();
+    if imu.is_some() {
+        for k in 1..n {
+            least[k] = least[k].min(k - 1);
+        }
+    }
     for e in edges {
         let (lo, hi) = (e.a.min(e.b), e.a.max(e.b));
         least[hi] = least[hi].min(lo);
@@ -508,16 +523,17 @@ pub fn solve_with(
             }
         }
     }
-    let first: Vec<usize> = (0..6 * n).map(|v| 6 * least[v / 6]).collect();
+    let mut first: Vec<usize> = (0..dim * n).map(|v| dim * least[v / dim]).collect();
+    first.resize(nv, 0);
     let level = 1.0 / (cfg.level * cfg.level);
     let mut damping = 0.0f64;
     for _ in 0..cfg.iterations {
         let mut h = Skyline::new(first.clone());
-        let mut g = vec![0.0; 6 * n];
+        let mut g = vec![0.0; nv];
         let add = |h: &mut Skyline, p: usize, q: usize, m: &M6| {
             for a in 0..6 {
                 for b in 0..6 {
-                    let (i, j) = (6 * p + a, 6 * q + b);
+                    let (i, j) = (dim * p + a, dim * q + b);
                     if j <= i {
                         *h.at(i, j) += m[a][b];
                     }
@@ -544,8 +560,8 @@ pub fn solve_with(
                 add(&mut h, e.a, e.b, &prod(&wa, &jb));
             }
             for a in 0..6 {
-                g[6 * e.a + a] += (0..6).map(|k| wa[a][k] * r[k]).sum::<f64>();
-                g[6 * e.b + a] += (0..6).map(|k| wb[a][k] * r[k]).sum::<f64>();
+                g[dim * e.a + a] += (0..6).map(|k| wa[a][k] * r[k]).sum::<f64>();
+                g[dim * e.b + a] += (0..6).map(|k| wb[a][k] * r[k]).sum::<f64>();
             }
         }
         if cfg.gravity > 0.0 {
@@ -557,9 +573,9 @@ pub fn solve_with(
                 let r = sub(u, up(&odo[k].r));
                 let j = hat(u);
                 for a in 0..3 {
-                    g[6 * k + a] += w * (0..3).map(|i| j[i][a] * r[i]).sum::<f64>();
+                    g[dim * k + a] += w * (0..3).map(|i| j[i][a] * r[i]).sum::<f64>();
                     for b in 0..=a {
-                        *h.at(6 * k + a, 6 * k + b) +=
+                        *h.at(dim * k + a, dim * k + b) +=
                             w * (0..3).map(|i| j[i][a] * j[i][b]).sum::<f64>();
                     }
                 }
@@ -571,9 +587,9 @@ pub fn solve_with(
                 let rk: &M3 = &x[k].r;
                 for row in 0..2 {
                     for a in 0..3 {
-                        g[6 * k + a] += level * rk[row][a] * d[row];
+                        g[dim * k + a] += level * rk[row][a] * d[row];
                         for b in 0..=a {
-                            *h.at(6 * k + a, 6 * k + b) += level * rk[row][a] * rk[row][b];
+                            *h.at(dim * k + a, dim * k + b) += level * rk[row][a] * rk[row][b];
                         }
                     }
                 }
@@ -622,7 +638,7 @@ pub fn solve_with(
             let Some(si) = inv2(&s) else { continue };
             for (ki, ai, bi, ri) in &rows {
                 for a in 0..6 {
-                    g[6 * ki + a] += bi[0][a] * ri[0] + bi[1][a] * ri[1];
+                    g[dim * ki + a] += bi[0][a] * ri[0] + bi[1][a] * ri[1];
                 }
                 let mut own = [[0.0; 6]; 6];
                 for a in 0..6 {
@@ -678,7 +694,7 @@ pub fn solve_with(
             }
             for (ki, ai, bi, ri) in &rows {
                 for a in 0..6 {
-                    g[6 * ki + a] += bi[a] * ri;
+                    g[dim * ki + a] += bi[a] * ri;
                 }
                 let mut own = [[0.0; 6]; 6];
                 for a in 0..6 {
@@ -704,17 +720,33 @@ pub fn solve_with(
         for a in 0..6 {
             *h.at(a, a) += 1e12;
         }
-        for i in 0..6 * n {
+        let frozen = imu.is_some_and(|m| m.frozen());
+        if let (Some(m), Some(s)) = (imu, &st) {
+            m.refresh(s);
+            m.linearise(&x, s, &mut |i, j, v| *h.at(i, j) += v, &mut g);
+            if frozen {
+                for k in 0..n {
+                    for a in 0..6 {
+                        *h.at(dim * k + a, dim * k + a) += 1e12;
+                    }
+                }
+            }
+        }
+        for i in 0..nv {
             *h.at(i, i) += 1e-9;
         }
+        let imu_cost = |y: &[Pose], s: &Option<crate::imu::ImuState>| match (imu, s) {
+            (Some(m), Some(s)) => m.cost(y, s),
+            _ => 0.0,
+        };
         // Levenberg-Marquardt: a step is taken only if it lowers the cost; if it does not,
         // the diagonal is raised and the step tried again, shorter.
-        let before = cost_with(odo, &x, edges, landmarks, heights, cfg);
+        let before = cost_with(odo, &x, edges, landmarks, heights, cfg) + imu_cost(&x, &st);
         let mut biggest = 0.0f64;
         let mut taken = false;
         while damping < 1e8 {
             let mut hd = h.clone();
-            for i in 0..6 * n {
+            for i in 0..nv {
                 let d = *hd.at(i, i);
                 *hd.at(i, i) = d * (1.0 + damping);
             }
@@ -724,17 +756,27 @@ pub fn solve_with(
             }
             let mut d = g.clone();
             hd.solve(&mut d);
+            if frozen {
+                for k in 0..n {
+                    d[dim * k..dim * k + 6].fill(0.0);
+                }
+            }
             let mut y = x.clone();
+            let sy = match (imu, &st) {
+                (Some(m), Some(s)) => Some(m.step(s, &d, n)),
+                _ => None,
+            };
             for k in 0..n {
-                let d = &d[6 * k..6 * k + 6];
+                let d = &d[dim * k..dim * k + 6];
                 let w = [-d[0], -d[1], -d[2]];
                 let v = [-d[3], -d[4], -d[5]];
                 y[k].t = crate::math::add(y[k].t, apply(&y[k].r, v));
                 y[k].r = mul(&y[k].r, &exp(w));
             }
-            if cost_with(odo, &y, edges, landmarks, heights, cfg) <= before {
+            if cost_with(odo, &y, edges, landmarks, heights, cfg) + imu_cost(&y, &sy) <= before {
                 biggest = d.iter().fold(0.0f64, |m, v| m.max(v.abs()));
                 x = y;
+                st = sy;
                 damping /= 5.0;
                 taken = true;
                 break;
@@ -744,6 +786,9 @@ pub fn solve_with(
         if !taken || biggest < 1e-7 {
             break;
         }
+    }
+    if let (Some(m), Some(s)) = (imu, st) {
+        m.set_state(s);
     }
     x
 }
