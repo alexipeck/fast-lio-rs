@@ -470,7 +470,7 @@ fn fit_free(p: &[P2]) -> Option<(P2, f64, f64)> {
     Some((c, r, (ss / n).sqrt()))
 }
 
-fn solve3(h: &[[f64; 3]; 3], g: &[f64; 3]) -> Option<[f64; 3]> {
+pub(crate) fn solve3(h: &[[f64; 3]; 3], g: &[f64; 3]) -> Option<[f64; 3]> {
     let mut a = [[0.0; 4]; 3];
     for i in 0..3 {
         a[i][..3].copy_from_slice(&h[i]);
@@ -586,7 +586,7 @@ fn slices(g: &Group, tree: &Tree, pose: &Pose) -> [Vec<P2>; SLICES] {
     out
 }
 
-fn median(v: &mut [f64]) -> Option<f64> {
+pub(crate) fn median(v: &mut [f64]) -> Option<f64> {
     if v.is_empty() {
         return None;
     }
@@ -757,7 +757,7 @@ fn straight(found: &[Vec<Sight>], z: &[f64], cfg: &AnchorConfig) -> Vec<Option<u
 }
 
 /// Runs `f` over `items` on every core, keeping the order.
-fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+pub(crate) fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let chunk = items.len().div_ceil(threads).max(1);
     std::thread::scope(|scope| {
@@ -1458,7 +1458,25 @@ pub fn settle(
     cfg: &AnchorConfig,
     graph_cfg: &graph::GraphConfig,
 ) -> (Vec<Pose>, usize, Vec<f64>) {
-    let mut poses = start.to_vec();
+    settle_from(
+        odo, start, start, edges, sightings, used, heights, cfg, graph_cfg,
+    )
+}
+
+/// As [`settle`], from the poses `from` (an earlier solve's) rather than `start`; the trunks are
+/// still held loosely to where `start` puts them.
+pub fn settle_from(
+    odo: &[Pose],
+    start: &[Pose],
+    from: &[Pose],
+    edges: &[Edge],
+    sightings: &[Fit],
+    used: &dyn Fn(usize) -> bool,
+    heights: &[graph::HeightMark],
+    cfg: &AnchorConfig,
+    graph_cfg: &graph::GraphConfig,
+) -> (Vec<Pose>, usize, Vec<f64>) {
+    let mut poses = from.to_vec();
     let (mut rounds, mut count) = (Vec::new(), 0);
     for _ in 0..cfg.rounds {
         let marks = landmarks(sightings, &poses, start, used, cfg);
@@ -1489,6 +1507,8 @@ pub struct GroundFit {
     pub points: usize,
     /// The returns on the ground's lower envelope, their RMS about it (m).
     pub rms: f64,
+    /// The fitted ground's slope (rise over run).
+    pub slope: f64,
 }
 
 /// A ground sighting needs this many returns, spread at least this far (m, the smaller
@@ -1591,6 +1611,7 @@ pub fn ground_fits(
             q: pose.inv().apply([c[0], c[1], plane[0]]),
             points: keep.iter().filter(|k| **k).count(),
             rms,
+            slope: plane[1].hypot(plane[2]),
         })
     };
     in_parallel(ground, one).into_iter().flatten().collect()

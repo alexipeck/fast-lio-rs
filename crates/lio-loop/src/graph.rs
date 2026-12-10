@@ -57,7 +57,11 @@ pub struct HeightMark {
 
 /// Where a height landmark stands by its sightings at the poses `x` (a robust weighted mean),
 /// each sighting's height and the weight each was given.
-pub fn height_centre(lm: &HeightMark, x: &[Pose], cfg: &GraphConfig) -> Option<(f64, Vec<f64>, Vec<f64>)> {
+pub fn height_centre(
+    lm: &HeightMark,
+    x: &[Pose],
+    cfg: &GraphConfig,
+) -> Option<(f64, Vec<f64>, Vec<f64>)> {
     if lm.obs.len() < 2 {
         return None;
     }
@@ -70,7 +74,11 @@ pub fn height_centre(lm: &HeightMark, x: &[Pose], cfg: &GraphConfig) -> Option<(
         let (mut s, mut b) = (0.0, 0.0);
         for (i, o) in lm.obs.iter().enumerate() {
             let m = (z[i] - c).abs() * o.w.sqrt();
-            wt[i] = if m <= cfg.point_huber { 1.0 } else { cfg.point_huber / m };
+            wt[i] = if m <= cfg.point_huber {
+                1.0
+            } else {
+                cfg.point_huber / m
+            };
             s += wt[i] * o.w;
             b += wt[i] * o.w * z[i];
         }
@@ -165,6 +173,11 @@ pub struct GraphConfig {
     pub odo_r1: f64,
     /// Roll and pitch against the odometry's (rad).
     pub level: f64,
+    /// Gravity (rad, 0: off): each keyframe's tilt held to the odometry's, whose attitude is
+    /// levelled on the IMU's gravity and does not drift in tilt. The tilt is where the
+    /// keyframe's rotation sends the world's up (Rᵀ e_z, which a turn about the vertical leaves
+    /// alone), so the heading stays free. In place of `level` when on.
+    pub gravity: f64,
     pub iterations: usize,
     /// Landmark sightings: full weight up to this many sigmas, falling off beyond.
     pub point_huber: f64,
@@ -178,6 +191,7 @@ impl Default for GraphConfig {
             odo_r0: 0.02f64.to_radians(),
             odo_r1: 0.1f64.to_radians(),
             level: 0.2f64.to_radians(),
+            gravity: 0.0,
             iterations: 30,
             point_huber: 2.5,
         }
@@ -357,6 +371,31 @@ fn jt_info(j: &M6, info: &M6) -> M6 {
     m
 }
 
+/// The world's up in a rotation's own frame (Rᵀ e_z): the rotation's tilt, without its heading.
+pub fn up(r: &M3) -> V3 {
+    [r[2][0], r[2][1], r[2][2]]
+}
+
+/// The tilt term of the cost: roll and pitch against the odometry's (`level`), or, with
+/// `gravity` on, the world's up in each keyframe's frame against the odometry's.
+pub fn tilt_cost(odo: &[Pose], x: &[Pose], cfg: &GraphConfig) -> f64 {
+    let mut s = 0.0;
+    if cfg.gravity > 0.0 {
+        let w = 1.0 / (cfg.gravity * cfg.gravity);
+        for k in 1..x.len() {
+            let d = sub(up(&x[k].r), up(&odo[k].r));
+            s += w * crate::math::dot(d, d);
+        }
+    } else {
+        let level = 1.0 / (cfg.level * cfg.level);
+        for k in 1..x.len() {
+            let d: V3 = log(&mul(&x[k].r, &transpose(&odo[k].r)));
+            s += level * (d[0] * d[0] + d[1] * d[1]);
+        }
+    }
+    s
+}
+
 /// What the solve lowers: the edges' χ², roll and pitch against the odometry's, and the
 /// landmarks' sightings about where each landmark then stands (Huber).
 pub fn cost(
@@ -389,14 +428,14 @@ pub fn cost_with(
         let k = cfg.point_huber;
         for (o, z) in lm.obs.iter().zip(&z) {
             let m2 = o.w * (z - c).powi(2);
-            s += if m2 <= k * k { m2 } else { 2.0 * k * m2.sqrt() - k * k };
+            s += if m2 <= k * k {
+                m2
+            } else {
+                2.0 * k * m2.sqrt() - k * k
+            };
         }
     }
-    let level = 1.0 / (cfg.level * cfg.level);
-    for k in 1..x.len() {
-        let d: V3 = log(&mul(&x[k].r, &transpose(&odo[k].r)));
-        s += level * (d[0] * d[0] + d[1] * d[1]);
-    }
+    s += tilt_cost(odo, x, cfg);
     for lm in landmarks {
         let Some((c, p, _)) = landmark_centre(lm, x, cfg) else {
             continue;
@@ -509,15 +548,33 @@ pub fn solve_with(
                 g[6 * e.b + a] += (0..6).map(|k| wb[a][k] * r[k]).sum::<f64>();
             }
         }
-        // Roll and pitch against the odometry's: the x and y of log(R R_odoᵀ).
-        for k in 1..n {
-            let d: V3 = log(&mul(&x[k].r, &transpose(&odo[k].r)));
-            let rk: &M3 = &x[k].r;
-            for row in 0..2 {
+        if cfg.gravity > 0.0 {
+            // Gravity: u = Rᵀ e_z against the odometry's. Turned by δ on the right, u becomes
+            // u + hat(u) δ; the shift does not enter.
+            let w = 1.0 / (cfg.gravity * cfg.gravity);
+            for k in 1..n {
+                let u = up(&x[k].r);
+                let r = sub(u, up(&odo[k].r));
+                let j = hat(u);
                 for a in 0..3 {
-                    g[6 * k + a] += level * rk[row][a] * d[row];
+                    g[6 * k + a] += w * (0..3).map(|i| j[i][a] * r[i]).sum::<f64>();
                     for b in 0..=a {
-                        *h.at(6 * k + a, 6 * k + b) += level * rk[row][a] * rk[row][b];
+                        *h.at(6 * k + a, 6 * k + b) +=
+                            w * (0..3).map(|i| j[i][a] * j[i][b]).sum::<f64>();
+                    }
+                }
+            }
+        } else {
+            // Roll and pitch against the odometry's: the x and y of log(R R_odoᵀ).
+            for k in 1..n {
+                let d: V3 = log(&mul(&x[k].r, &transpose(&odo[k].r)));
+                let rk: &M3 = &x[k].r;
+                for row in 0..2 {
+                    for a in 0..3 {
+                        g[6 * k + a] += level * rk[row][a] * d[row];
+                        for b in 0..=a {
+                            *h.at(6 * k + a, 6 * k + b) += level * rk[row][a] * rk[row][b];
+                        }
                     }
                 }
             }
@@ -749,9 +806,18 @@ mod tests {
     /// brings the way back down to the way out's height, and leaves the way across alone.
     #[test]
     fn height_landmarks_pull_the_height() {
-        let step = Pose { r: I3, t: [1.0, 0.0, 0.0] };
-        let turn = Pose { r: exp([0.0, 0.0, std::f64::consts::PI]), t: [0.0, 0.5, 0.0] };
-        let climb = Pose { r: I3, t: [0.0, 0.0, 0.01] };
+        let step = Pose {
+            r: I3,
+            t: [1.0, 0.0, 0.0],
+        };
+        let turn = Pose {
+            r: exp([0.0, 0.0, std::f64::consts::PI]),
+            t: [0.0, 0.5, 0.0],
+        };
+        let climb = Pose {
+            r: I3,
+            t: [0.0, 0.0, 0.01],
+        };
         let (mut truth, mut odo) = (vec![Pose::IDENTITY], vec![Pose::IDENTITY]);
         for k in 0..40 {
             let s = if k == 19 { turn } else { step };
@@ -766,7 +832,11 @@ mod tests {
             let at = [g as f64, 0.2, -1.5];
             let obs: Vec<HeightObs> = (0..truth.len())
                 .filter(|&k| (truth[k].t[0] - at[0]).abs() <= 3.0)
-                .map(|k| HeightObs { k, q: truth[k].inv().apply(at), w: 1.0 / 0.01f64.powi(2) })
+                .map(|k| HeightObs {
+                    k,
+                    q: truth[k].inv().apply(at),
+                    w: 1.0 / 0.01f64.powi(2),
+                })
                 .collect();
             heights.push(HeightMark { obs, prior: None });
         }
@@ -776,6 +846,97 @@ mod tests {
         assert!(dz(&x, 38) < 0.03, "{}", dz(&x, 38));
         let side = |p: &[Pose], k: usize| (p[k].t[1] - truth[k].t[1]).abs();
         assert!(side(&x, 38) < 0.01, "{}", side(&x, 38));
+    }
+
+    /// Out and back with an odometry that climbs, each keyframe seeing the ground only ahead of
+    /// it: tilting a keyframe forward would take up its height error. Held loosely, the tilts
+    /// move; with gravity on they stay at the odometry's, the height is still pulled back, and a
+    /// turn of every keyframe about the vertical costs nothing.
+    #[test]
+    fn gravity_holds_the_tilt() {
+        let step = Pose {
+            r: I3,
+            t: [1.0, 0.0, 0.0],
+        };
+        let turn = Pose {
+            r: exp([0.0, 0.0, std::f64::consts::PI]),
+            t: [0.0, 0.5, 0.0],
+        };
+        let climb = Pose {
+            r: I3,
+            t: [0.0, 0.0, 0.01],
+        };
+        // A sensor tilted 10° on its mount, as on the drone.
+        let mount = Pose {
+            r: exp([0.17, 0.05, 0.0]),
+            t: [0.0; 3],
+        };
+        let (mut truth, mut odo) = (vec![mount], vec![mount]);
+        for k in 0..40 {
+            let s = mount
+                .inv()
+                .mul(&if k == 19 { turn } else { step })
+                .mul(&mount);
+            truth.push(truth[k].mul(&s));
+            odo.push(odo[k].mul(&s).mul(&mount.inv().mul(&climb).mul(&mount)));
+        }
+        let mut heights = Vec::new();
+        for g in -8..28 {
+            let at = [g as f64, 0.25, -1.5];
+            let obs: Vec<HeightObs> = (0..truth.len())
+                .filter(|&k| {
+                    let ahead = truth[k].inv().apply(at);
+                    let fwd = apply(&truth[k].r, ahead);
+                    let dir = apply(&truth[k].r, [1.0, 0.0, 0.0]);
+                    let along = crate::math::dot(sub(fwd, [0.0; 3]), dir);
+                    (4.0..=10.0).contains(&along)
+                })
+                .map(|k| HeightObs {
+                    k,
+                    q: truth[k].inv().apply(at),
+                    w: 1.0 / 0.01f64.powi(2),
+                })
+                .collect();
+            if obs.len() >= 2 {
+                heights.push(HeightMark { obs, prior: None });
+            }
+        }
+        let edges = odometry_edges(&odo, &GraphConfig::default());
+        let tilt = |x: &[Pose]| {
+            x.iter()
+                .zip(&odo)
+                .map(|(p, o)| crate::math::norm(sub(up(&p.r), up(&o.r))).to_degrees())
+                .fold(0.0f64, f64::max)
+        };
+        let loose = GraphConfig {
+            level: 5f64.to_radians(),
+            ..GraphConfig::default()
+        };
+        let x = solve_with(&odo, &odo, &edges, &[], &heights, &loose);
+        assert!(tilt(&x) > 0.1, "loose: {}", tilt(&x));
+        let held = GraphConfig {
+            gravity: 0.05f64.to_radians(),
+            ..loose
+        };
+        let x = solve_with(&odo, &odo, &edges, &[], &heights, &held);
+        assert!(tilt(&x) < 0.05, "gravity: {}", tilt(&x));
+        let dz = |p: &[Pose], k: usize| (p[k].t[2] - truth[k].t[2]).abs();
+        assert!(dz(&odo, 38) > 0.3, "{}", dz(&odo, 38));
+        assert!(dz(&x, 38) < 0.05, "{}", dz(&x, 38));
+        // Heading is free: every keyframe turned about the vertical by its own angle.
+        let turned: Vec<Pose> = odo
+            .iter()
+            .enumerate()
+            .map(|(k, p)| Pose {
+                r: mul(&exp([0.0, 0.0, 0.01 * k as f64]), &p.r),
+                t: p.t,
+            })
+            .collect();
+        assert!(
+            tilt_cost(&odo, &turned, &held) < 1e-12,
+            "{}",
+            tilt_cost(&odo, &turned, &held)
+        );
     }
 
     /// Out along a line and back with a drifting odometry and no redetection: trees seen on
