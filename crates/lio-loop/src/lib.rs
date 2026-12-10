@@ -22,6 +22,7 @@
 
 pub mod anchor;
 pub mod graph;
+pub mod imu;
 pub mod keyframe;
 pub mod math;
 pub mod register;
