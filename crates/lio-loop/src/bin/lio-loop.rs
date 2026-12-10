@@ -28,6 +28,7 @@ const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--withhold T0:T1]... 
       [--terrain [--terrain-cell 6] [--terrain-range 20] [--terrain-rounds 2]] [--gravity DEG]
       [--imu-factors [--imu-bias | --imu-bias-fixed GX,GY,GZ,AX,AY,AZ] [--imu FILE] [--imu-gyro-noise 0.003]
        [--imu-acc-noise 0.03] [--imu-gyro-walk 1e-5] [--imu-acc-walk 1e-4] [--imu-g 9.81] [--imu-sigma-scale 1]]
+      [--imu-level] [--graph-iterations 30]
 DUMP holds keyframes.bin and frames.tum (lio-sch16t --keyframes). --withhold leaves out every
 redetection with either keyframe between T0 and T1 (s from the first frame), to score a place
 without its own loops. --no-loops solves with the odometry alone. --start replaces the dump's
@@ -63,7 +64,11 @@ starts from; the odometry's edges stay. --imu-bias gives every keyframe its own 
 --imu-gyro-walk rad/s/sqrt(s) and --imu-acc-walk m/s^2/sqrt(s); --imu-bias-fixed holds it at given values
 (rad/s, m/s^2) instead. --imu-gyro-noise and --imu-acc-noise are one sample's white noise (rad/s, m/s^2);
 --imu-sigma-scale multiplies every IMU sigma. OUT then also holds imu.tsv (each keyframe's velocity and bias)
-and the report gives the bias, gravity's tilt and each step's misfit before and after.";
+and the report gives the bias, gravity's tilt and each step's misfit before and after.
+--imu-level (with or without --imu-factors) turns the output (keyframes.tum, trajectory.tum; not base.tum) so
+that gravity, as fitted to the IMU (the tilt of the last solve, or of the fit to the start path), is the
+vertical: FAST-LIO's levelled world can lean (0.64 deg on the sim, from the accelerometer's bias at the start).
+--graph-iterations caps the Levenberg-Marquardt iterations of every graph solve.";
 
 struct Args {
     dump: PathBuf,
@@ -85,6 +90,8 @@ struct Args {
     terrain: Option<TerrainConfig>,
     terrain_rounds: usize,
     imu: Option<(ImuConfig, Option<PathBuf>)>,
+    imu_factors: bool,
+    imu_level: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -100,6 +107,7 @@ fn parse_args() -> Result<Args, String> {
     let (mut terrain_on, mut tcfg, mut terrain_rounds, mut gravity) =
         (false, TerrainConfig::default(), 2usize, None);
     let (mut imu_on, mut imu_walk, mut imu_fixed, mut imu_file) = (false, false, None, None);
+    let mut imu_level = false;
     let mut icfg = ImuConfig::default();
     let mut positional = Vec::new();
     let mut it = std::env::args().skip(1);
@@ -162,6 +170,7 @@ fn parse_args() -> Result<Args, String> {
             "--terrain-rounds" => terrain_rounds = (number(value()?)? as usize).max(1),
             "--gravity" => gravity = Some(number(value()?)?),
             "--imu-factors" => imu_on = true,
+            "--imu-level" => imu_level = true,
             "--imu-bias" => imu_walk = true,
             "--imu-bias-fixed" => {
                 let v: Vec<f64> = value()?
@@ -180,6 +189,7 @@ fn parse_args() -> Result<Args, String> {
             "--imu-acc-walk" => icfg.acc_walk = number(value()?)?,
             "--imu-g" => icfg.g = number(value()?)?,
             "--imu-sigma-scale" => icfg.sigma_scale = number(value()?)?,
+            "--graph-iterations" => cfg.graph.iterations = number(value()?)? as usize,
             "-h" | "--help" => return Err(String::new()),
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             _ => positional.push(arg),
@@ -190,8 +200,11 @@ fn parse_args() -> Result<Args, String> {
     if trees.is_some() != trunk_points.is_some() {
         return Err("--trees and --trunk-points go together".into());
     }
-    if (imu_walk || imu_fixed.is_some() || imu_file.is_some()) && !imu_on {
-        return Err("--imu-bias, --imu-bias-fixed and --imu need --imu-factors".into());
+    if (imu_walk || imu_fixed.is_some()) && !imu_on {
+        return Err("--imu-bias and --imu-bias-fixed need --imu-factors".into());
+    }
+    if imu_file.is_some() && !imu_on && !imu_level {
+        return Err("--imu needs --imu-factors or --imu-level".into());
     }
     if imu_walk && imu_fixed.is_some() {
         return Err("--imu-bias and --imu-bias-fixed exclude each other".into());
@@ -218,7 +231,9 @@ fn parse_args() -> Result<Args, String> {
         inject,
         terrain: terrain_on.then_some(tcfg),
         terrain_rounds,
-        imu: imu_on.then_some((icfg, imu_file)),
+        imu: (imu_on || imu_level).then_some((icfg, imu_file)),
+        imu_factors: imu_on,
+        imu_level,
         dump: dump.into(),
         out: out.into(),
         withhold,
@@ -981,7 +996,7 @@ fn run(mut a: Args) -> Result<(), String> {
         Some((icfg, file)) => Some(imu_chain(&a, icfg, file.as_ref(), &kfs, &frames)?),
         None => None,
     };
-    a.cfg.graph.imu = chain;
+    a.cfg.graph.imu = chain.filter(|_| a.imu_factors);
     let a = &a;
     let kfs = Arc::new(kfs);
     if kfs.len() < 2 || frames.is_empty() {
@@ -1078,12 +1093,27 @@ fn run(mut a: Args) -> Result<(), String> {
         }
         _ => sol.poses.clone(),
     };
-    if let Some(c) = chain {
+    if let Some(c) = chain.filter(|_| a.imu_factors) {
         imu_report(c, &kfs, &poses, &a.out)?;
     }
-    let new_kfs: Vec<(f64, Pose)> = kfs.iter().zip(&poses).map(|(k, p)| (k.t, *p)).collect();
+    let mut new_kfs: Vec<(f64, Pose)> = kfs.iter().zip(&poses).map(|(k, p)| (k.t, *p)).collect();
+    let mut out = carry_frames(&kfs, &frames, &poses);
+    if let (Some(c), true) = (chain, a.imu_level) {
+        // The world turned so that gravity, as the IMU puts it, points straight down.
+        let tilt = c.state().tilt;
+        let turn = Pose {
+            r: transpose(&lio_loop::math::exp([tilt[0], tilt[1], 0.0])),
+            t: [0.0; 3],
+        };
+        for (_, p) in new_kfs.iter_mut().chain(out.iter_mut()) {
+            *p = turn.mul(p);
+        }
+        eprintln!(
+            "imu level: the output turned {:.3} deg so that the IMU's gravity is the vertical",
+            tilt[0].hypot(tilt[1]).to_degrees()
+        );
+    }
     write_tum(&a.out.join("keyframes.tum"), &new_kfs).map_err(io)?;
-    let out = carry_frames(&kfs, &frames, &poses);
     write_tum(&a.out.join("trajectory.tum"), &out).map_err(io)?;
 
     eprintln!(

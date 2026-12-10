@@ -384,15 +384,18 @@ pub fn up(r: &M3) -> V3 {
 /// `gravity` on, the world's up in each keyframe's frame against the odometry's.
 pub fn tilt_cost(odo: &[Pose], x: &[Pose], cfg: &GraphConfig) -> f64 {
     let mut s = 0.0;
+    // Keyframe 0 is held whole without the IMU; with it, only its place and heading are, and
+    // its tilt is weighed as the others'.
+    let k0 = usize::from(!cfg.imu.is_some_and(|m| m.len() == x.len()));
     if cfg.gravity > 0.0 {
         let w = 1.0 / (cfg.gravity * cfg.gravity);
-        for k in 1..x.len() {
+        for k in k0..x.len() {
             let d = sub(up(&x[k].r), up(&odo[k].r));
             s += w * crate::math::dot(d, d);
         }
     } else {
         let level = 1.0 / (cfg.level * cfg.level);
-        for k in 1..x.len() {
+        for k in k0..x.len() {
             let d: V3 = log(&mul(&x[k].r, &transpose(&odo[k].r)));
             s += level * (d[0] * d[0] + d[1] * d[1]);
         }
@@ -499,6 +502,7 @@ pub fn solve_with(
     let dim = imu.map_or(6, |m| m.dim());
     let nv = dim * n + imu.map_or(0, |m| m.globals());
     let mut st = imu.map(|m| m.state());
+    let k0 = usize::from(imu.is_none());
     let mut least: Vec<usize> = (0..n).collect();
     if imu.is_some() {
         for k in 1..n {
@@ -568,7 +572,7 @@ pub fn solve_with(
             // Gravity: u = Rᵀ e_z against the odometry's. Turned by δ on the right, u becomes
             // u + hat(u) δ; the shift does not enter.
             let w = 1.0 / (cfg.gravity * cfg.gravity);
-            for k in 1..n {
+            for k in k0..n {
                 let u = up(&x[k].r);
                 let r = sub(u, up(&odo[k].r));
                 let j = hat(u);
@@ -582,7 +586,7 @@ pub fn solve_with(
             }
         } else {
             // Roll and pitch against the odometry's: the x and y of log(R R_odoᵀ).
-            for k in 1..n {
+            for k in k0..n {
                 let d: V3 = log(&mul(&x[k].r, &transpose(&odo[k].r)));
                 let rk: &M3 = &x[k].r;
                 for row in 0..2 {
@@ -717,8 +721,21 @@ pub fn solve_with(
                 }
             }
         }
-        for a in 0..6 {
-            *h.at(a, a) += 1e12;
+        if imu.is_none() {
+            for a in 0..6 {
+                *h.at(a, a) += 1e12;
+            }
+        } else {
+            // With gravity known to the IMU, keyframe 0 is held only in place and heading (a
+            // turn about the world's vertical, R₀ δ along e_z): its tilt is the odometry's
+            // least settled (the filter's first frames), and holding it would bend the start.
+            let r = x[0].r[2];
+            for a in 0..3 {
+                *h.at(3 + a, 3 + a) += 1e12;
+                for b in 0..=a {
+                    *h.at(a, b) += 1e12 * r[a] * r[b];
+                }
+            }
         }
         let frozen = imu.is_some_and(|m| m.frozen());
         if let (Some(m), Some(s)) = (imu, &st) {
