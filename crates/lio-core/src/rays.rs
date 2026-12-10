@@ -281,6 +281,7 @@ mod tests {
             end_state,
             start_offset: 0.0,
             end_offset: 0.1,
+            integration: Default::default(),
         };
         let points: Vec<RawPoint> = (0..5000)
             .map(|j| {
