@@ -21,7 +21,8 @@ use lio_loop::{LoopConfig, Verdict, candidates, graph, kept_edges, run_jobs, sol
 const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--withhold T0:T1]... [--no-loops] [--threads N]
       [--min-inliers 800] [--min-agree 0.8] [--min-hold 0.03] [--max-rms 0.05] [--passes 2] [--min-travel 15]
       [--reach 3] [--drift-max 8] [--target-stride 3] [--min-share 0.25] [--few-inliers 300]
-      [--trees QSM-STATS.csv --trunk-points FILE [--ground FILE] [--photos BEARINGS.tsv [--photo-sigma 0.4]] [--hold-out 4] [--min-dbh 0.07] [--merge 0.7]
+      [--trees QSM-STATS.csv --trunk-points FILE [--ground FILE] [--photos BEARINGS.tsv [--photo-sigma 0.4]
+        [--photo-calib [--calib-prior 1,0,0.1,0]]] [--hold-out 4] [--min-dbh 0.07] [--merge 0.7]
        [--min-arc 90] [--trunk-inliers 40] [--sigma-ray 0.12] [--hold 0.3] [--pull 0.5]
        [--straight 0.03] [--straight-slices 3] [--anchor check|always|never] [--drift-factor 3]
        [--inject-drift DEG-PER-M]]
@@ -37,6 +38,11 @@ without them) add the tree-anchor pass: the path is solved again with each trunk
 --photos (rescan bearings, on the camera job placed on DUMP's path) adds each photo's bearing to
 a trunk's axis to that trunk's landmark at breast height, holding it across the camera's line of
 sight to --photo-sigma degrees; photos of held-out trees stay out, and the checks stay LiDAR's.
+--photo-calib solves each lens's calibration with the path (BEARINGS.tsv from rescan bearings
+--traj): the turn of its mount in the body's frame, its clock and the shift of its centre, each
+the job's error, held to zero (the job's) by --calib-prior YAW,TILT,CLOCK,SHIFT: sigmas of the
+turn about the body's z (deg), about its x and y (deg), the clock (s) and the shift (m); 0 holds
+that part at the job's. OUT/calib.tsv then has each lens's solution and its sigma.
 Every --hold-out-th tree is fitted and scored but kept out of the solve (0: none). OUT then
 also holds base.tum (the path before the pass), fits.tsv, pairs.tsv and sections.tsv.
 The solve runs only where the path shows drift: where two passes put a trunk further apart,
@@ -79,6 +85,7 @@ struct Args {
     ground: Option<PathBuf>,
     photos: Option<PathBuf>,
     photo_sigma: f64,
+    photo_calib: bool,
     hold_out: usize,
     min_dbh: f64,
     merge: f64,
@@ -97,7 +104,8 @@ fn parse_args() -> Result<Args, String> {
     let mut no_loops = false;
     let mut start = None;
     let (mut trees, mut trunk_points, mut ground) = (None, None, None);
-    let (mut photos, mut photo_sigma) = (None, 0.4);
+    let (mut photos, mut photo_sigma, mut photo_calib) = (None, 0.4, false);
+    let mut calib_prior = [1.0, 0.0, 0.1, 0.0];
     let (mut hold_out, mut min_dbh, mut merge) = (4usize, 0.07, 0.7);
     let mut anchor = AnchorConfig::default();
     let mut inject = 0.0;
@@ -140,6 +148,17 @@ fn parse_args() -> Result<Args, String> {
             "--ground" => ground = Some(PathBuf::from(value()?)),
             "--photos" => photos = Some(PathBuf::from(value()?)),
             "--photo-sigma" => photo_sigma = number(value()?)?,
+            "--photo-calib" => photo_calib = true,
+            "--calib-prior" => {
+                let v = value()?;
+                let parts: Vec<&str> = v.split(',').collect();
+                if parts.len() != 4 {
+                    return Err("--calib-prior takes YAW,TILT,CLOCK,SHIFT".into());
+                }
+                for (i, p) in parts.iter().enumerate() {
+                    calib_prior[i] = number((*p).into())?;
+                }
+            }
             "--hold-out" => hold_out = number(value()?)? as usize,
             "--min-dbh" => min_dbh = number(value()?)?,
             "--merge" => merge = number(value()?)?,
@@ -199,6 +218,21 @@ fn parse_args() -> Result<Args, String> {
     cfg.graph.gravity = gravity
         .unwrap_or(if terrain_on { 0.05 } else { 0.0 })
         .to_radians();
+    if photo_calib && photos.is_none() {
+        return Err("--photo-calib needs --photos".into());
+    }
+    // A sigma of 0 holds that part at the job's.
+    let info = |sigma: f64| {
+        if sigma > 0.0 {
+            1.0 / (sigma * sigma)
+        } else {
+            1e12
+        }
+    };
+    let [yaw, tilt, clock, shift] = calib_prior;
+    let (yaw, tilt) = (info(yaw.to_radians()), info(tilt.to_radians()));
+    let (clock, shift) = (info(clock), info(shift));
+    cfg.graph.cal_info = [tilt, tilt, yaw, clock, shift, shift, shift];
     Ok(Args {
         start,
         trees,
@@ -206,6 +240,7 @@ fn parse_args() -> Result<Args, String> {
         ground,
         photos,
         photo_sigma,
+        photo_calib,
         hold_out,
         min_dbh,
         merge,
@@ -425,6 +460,85 @@ fn terrain_pass(a: &Args, kfs: &[Keyframe], start: &[Pose], edges: &[graph::Edge
     poses
 }
 
+/// Each lens's calibration as solved, with its sigma from the solve's information (the prior
+/// included) and the correlation of the yaw with the clock; to stderr and OUT/calib.tsv.
+fn calib_report(
+    a: &Args,
+    lenses: &[String],
+    photos: &[Fit],
+    sol: &anchor::Solution,
+) -> Result<(), String> {
+    let io = |e: std::io::Error| e.to_string();
+    const NAMES: [&str; graph::CAL] = [
+        "turn_x_deg",
+        "turn_y_deg",
+        "turn_z_deg",
+        "clock_s",
+        "shift_x_m",
+        "shift_y_m",
+        "shift_z_m",
+    ];
+    let unit = |p: usize, v: f64| if p < 3 { v.to_degrees() } else { v };
+    let mut w =
+        std::io::BufWriter::new(std::fs::File::create(a.out.join("calib.tsv")).map_err(io)?);
+    writeln!(
+        w,
+        "lens\tphotos\t{}\t{}\tyaw_clock_corr",
+        NAMES.join("\t"),
+        NAMES.map(|n| format!("sd_{n}")).join("\t")
+    )
+    .map_err(io)?;
+    for (l, name) in lenses.iter().enumerate() {
+        let Some(t) = sol.calib.get(l) else { continue };
+        let count = photos
+            .iter()
+            .filter(|f| f.cal.is_some_and(|(k, _)| k == l))
+            .count();
+        let sd: Vec<f64> = (0..graph::CAL)
+            .map(|p| {
+                sol.calib_cov.as_ref().map_or(f64::NAN, |c| {
+                    let i = graph::CAL * l + p;
+                    unit(p, c[i][i].max(0.0).sqrt())
+                })
+            })
+            .collect();
+        let corr = sol.calib_cov.as_ref().map_or(f64::NAN, |c| {
+            let (y, k) = (graph::CAL * l + 2, graph::CAL * l + 3);
+            c[y][k] / (c[y][y] * c[k][k]).sqrt()
+        });
+        eprintln!(
+            "photo calibration {name} ({count} bearings): turn {:+.3} {:+.3} {:+.3} deg (body x y z; sd {:.3} {:.3} {:.3}), clock {:+.4} s (sd {:.4}), shift {:+.3} {:+.3} {:+.3} m (sd {:.3} {:.3} {:.3}); yaw-clock correlation {:+.2}",
+            t[0].to_degrees(),
+            t[1].to_degrees(),
+            t[2].to_degrees(),
+            sd[0],
+            sd[1],
+            sd[2],
+            t[3],
+            sd[3],
+            t[4],
+            t[5],
+            t[6],
+            sd[4],
+            sd[5],
+            sd[6],
+            corr
+        );
+        let vals: Vec<String> = (0..graph::CAL)
+            .map(|p| format!("{:.6}", unit(p, t[p])))
+            .collect();
+        let sds: Vec<String> = sd.iter().map(|v| format!("{v:.6}")).collect();
+        writeln!(
+            w,
+            "{name}\t{count}\t{}\t{}\t{corr:.4}",
+            vals.join("\t"),
+            sds.join("\t")
+        )
+        .map_err(io)?;
+    }
+    w.flush().map_err(io)
+}
+
 /// The tree-anchor pass over the redetection step's result. Returns the keyframes' poses.
 fn anchor_pass(
     a: &Args,
@@ -494,11 +608,25 @@ fn anchor_pass(
         None => (Vec::new(), Vec::new(), false),
     };
     // Photo bearings (--photos): more sightings of the trunks' landmarks, across the line of sight.
-    let photos = match &a.photos {
+    let (photos, lenses, theta0) = match &a.photos {
         Some(p) => {
-            let b = anchor::read_bearings(p).map_err(io)?;
+            let (b, lenses) = anchor::read_bearings_lenses(p).map_err(io)?;
+            if a.photo_calib && b.iter().any(|b| b.cam.is_none()) {
+                return Err(format!(
+                    "--photo-calib: {} has photos without their camera and body (rescan bearings --traj)",
+                    p.display()
+                ));
+            }
             let path: Vec<Pose> = kfs.iter().map(|k| k.pose).collect();
-            let f = anchor::bearing_fits(&b, kfs, &path, start, &trees, a.photo_sigma.to_radians());
+            let f = anchor::bearing_fits(
+                &b,
+                kfs,
+                &path,
+                start,
+                &trees,
+                a.photo_sigma.to_radians(),
+                a.photo_calib,
+            );
             let solve = f.iter().filter(|f| used(f.tree)).count();
             let mut seen: Vec<usize> = f.iter().map(|f| f.tree).collect();
             seen.sort();
@@ -514,9 +642,24 @@ fn anchor_pass(
                 range.get(range.len() / 2).copied().unwrap_or(f64::NAN),
                 a.photo_sigma
             );
-            f
+            let theta0 = if a.photo_calib {
+                let p = &a.cfg.graph.cal_info;
+                let sd = |i: usize| 1.0 / p[i].sqrt();
+                eprintln!(
+                    "photo calibration: lenses {} solved with the path; prior sigma yaw {:.3} deg, tilt {:.3} deg, clock {:.4} s, shift {:.4} m",
+                    lenses.join(", "),
+                    sd(2).to_degrees(),
+                    sd(0).to_degrees(),
+                    sd(3),
+                    sd(4)
+                );
+                vec![[0.0; graph::CAL]; lenses.len()]
+            } else {
+                Vec::new()
+            };
+            (f, lenses, theta0)
         }
-        None => Vec::new(),
+        None => (Vec::new(), Vec::new(), Vec::new()),
     };
     // The ground in large patches, shared between passes (--terrain): no trees needed.
     let ground_marks = heights.clone();
@@ -541,6 +684,7 @@ fn anchor_pass(
         &heights,
         height_drift,
         &photos,
+        &theta0,
         &cfg,
         &a.cfg.graph,
     );
@@ -562,10 +706,11 @@ fn anchor_pass(
                     .cloned()
                     .chain(t.marks.iter().cloned())
                     .collect();
-                let (poses, _, rounds) = anchor::settle_from(
+                let s = anchor::settle_cal(
                     &odo,
                     start,
                     &sol.poses,
+                    &sol.calib,
                     edges,
                     &[sol.before.as_slice(), photos.as_slice()].concat(),
                     &used,
@@ -573,6 +718,9 @@ fn anchor_pass(
                     &weighed,
                     &a.cfg.graph,
                 );
+                let (poses, rounds) = (s.poses, s.rounds);
+                sol.calib = s.theta;
+                sol.calib_cov = s.cov;
                 let rounds: Vec<String> = rounds.iter().map(|m| format!("{m:.4}")).collect();
                 eprintln!(
                     "terrain round {}: patches fitted again, {} height landmarks; rounds moved a keyframe at most {} m",
@@ -596,6 +744,9 @@ fn anchor_pass(
                 &anchor::height_check(&gfits, kfs, &sol.poses, &held, &cfg),
             );
         }
+    }
+    if a.photo_calib {
+        calib_report(a, &lenses, &photos, &sol)?;
     }
     // The score is read from the sightings on a straight trunk where there are any: the others
     // are in the solve, but too rough to measure with.
