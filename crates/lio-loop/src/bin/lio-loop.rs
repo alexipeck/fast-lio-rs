@@ -27,7 +27,7 @@ const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--withhold T0:T1]... 
        [--straight 0.03] [--straight-slices 3] [--anchor check|always|never] [--drift-factor 3]
        [--inject-drift DEG-PER-M]]
       [--terrain [--terrain-cell 6] [--terrain-range 20] [--terrain-rounds 2]] [--gravity DEG]
-      [--wide [--wide-map FILE] [--wide-window 30] [--wide-min-move 0.4] [--wide-coarse-rounds 10] [--wide-coarse-huber 1000] [--wide-global-pull] [--wide-no-fine]
+      [--wide [--wide-map FILE] [--wide-window 30] [--wide-min-move 0.4] [--wide-min-found 6] [--wide-coarse-rounds 10] [--wide-coarse-huber 1000] [--wide-global-pull] [--wide-no-fine]
        | --wide-score [--wide-map FILE]]
 DUMP holds keyframes.bin and frames.tum (lio-sch16t --keyframes). --withhold leaves out every
 redetection with either keyframe between T0 and T1 (s from the first frame), to score a place
@@ -67,7 +67,8 @@ use a Huber of --wide-coarse-huber sigmas (quadratic: passes metres apart pull i
 --wide-global-pull keeps the fine rounds' sightings within --pull of the whole trunk's median
 (as without --wide) rather than each pass's; --wide-no-fine stops after the coarse rounds.
 The patterns are of --wide-window s windows; a match is used only where it moves its pattern
-by --wide-min-move m or more (median). Nothing found: the pass is as without --wide.";
+by --wide-min-move m or more (median), with --wide-min-found trunks found in it and the next best
+place scoring at most 0.7 of it. Nothing found: the pass is as without --wide.";
 
 struct Args {
     dump: PathBuf,
@@ -92,6 +93,7 @@ struct Args {
     wide_map: Option<PathBuf>,
     wide_window: f64,
     wide_min_move: f64,
+    wide_min_found: usize,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -107,9 +109,10 @@ fn parse_args() -> Result<Args, String> {
     let (mut terrain_on, mut tcfg, mut terrain_rounds, mut gravity) =
         (false, TerrainConfig::default(), 2usize, None);
     let (mut wide, mut wide_map): (Option<WideConfig>, Option<PathBuf>) = (None, None);
-    let (mut wide_window, mut wide_min_move) = (
+    let (mut wide_window, mut wide_min_move, mut wide_min_found) = (
         ConstConfig::default().window,
         ConstConfig::default().min_move,
+        ConstConfig::default().min_found,
     );
     let mut positional = Vec::new();
     let mut it = std::env::args().skip(1);
@@ -181,6 +184,7 @@ fn parse_args() -> Result<Args, String> {
             "--wide-map" => wide_map = Some(PathBuf::from(value()?)),
             "--wide-window" => wide_window = number(value()?)?,
             "--wide-min-move" => wide_min_move = number(value()?)?,
+            "--wide-min-found" => wide_min_found = number(value()?)? as usize,
             "--wide-coarse-rounds" => {
                 let n = number(value()?)? as usize;
                 if let Some(w) = wide.as_mut() {
@@ -234,6 +238,7 @@ fn parse_args() -> Result<Args, String> {
         wide_map,
         wide_window,
         wide_min_move,
+        wide_min_found,
         dump: dump.into(),
         out: out.into(),
         withhold,
@@ -555,6 +560,7 @@ fn anchor_pass(
     let ccfg = ConstConfig {
         window: a.wide_window,
         min_move: a.wide_min_move,
+        min_found: a.wide_min_found,
         ..ConstConfig::default()
     };
     let make = |fits: &[Fit], c: &AnchorConfig| -> wide::Plan {
