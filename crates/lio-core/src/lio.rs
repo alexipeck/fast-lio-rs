@@ -115,8 +115,10 @@ struct Rerun {
     /// Levelled from the filter's world, and the filter's up, once the IMU is initialised.
     lv: Quat,
     up: Vec3,
-    /// In the filter's world, by time.
-    priors: Vec<PosePrior>,
+    /// The corrected path in the filter's world, by time; keyframe times, and the next one due.
+    path: Vec<PosePrior>,
+    keys: Vec<f64>,
+    next_key: usize,
     map: Option<IkdTree>,
 }
 
@@ -186,7 +188,9 @@ impl Lio {
             input: Some(input),
             lv: Quat::IDENTITY,
             up: Vec3::new(0.0, 0.0, 1.0),
-            priors: Vec::new(),
+            path: Vec::new(),
+            keys: Vec::new(),
+            next_key: 0,
             map: None,
         });
     }
@@ -218,8 +222,10 @@ impl Lio {
         let inv = lv.conjugate();
         r.lv = lv;
         r.up = (grav * -1.0).normalized();
-        r.priors = input
-            .priors
+        r.keys = input.keyframe_times.clone();
+        r.keys.sort_by(f64::total_cmp);
+        r.path = input
+            .path
             .iter()
             .map(|p| PosePrior {
                 t: p.t,
@@ -227,7 +233,7 @@ impl Lio {
                 rot: inv * p.rot,
             })
             .collect();
-        r.priors.sort_by(|a, b| a.t.total_cmp(&b.t));
+        r.path.sort_by(|a, b| a.t.total_cmp(&b.t));
         if !input.map.is_empty() {
             let pts: Vec<Point> = prior::thin(&input.map, r.cfg.map_voxel)
                 .into_iter()
@@ -247,21 +253,22 @@ impl Lio {
         }
     }
 
-    /// The prior for a frame ending at `t`, in the filter's world.
-    fn prior_at(&self, t: f64) -> Option<PosePrior> {
-        let r = self.rerun.as_ref()?;
-        let i = r.priors.partition_point(|p| p.t < t);
-        [i.checked_sub(1), Some(i)]
-            .into_iter()
-            .flatten()
-            .filter_map(|k| r.priors.get(k))
-            .filter(|p| (p.t - t).abs() <= r.cfg.time_tol)
-            .min_by(|a, b| (a.t - t).abs().total_cmp(&(b.t - t).abs()))
-            .copied()
-    }
-
-    pub fn config(&self) -> &LioConfig {
-        &self.cfg
+    /// The prior for a frame ending at `t`, in the filter's world: due if a keyframe's time has
+    /// passed (by at most `time_tol`) since the last prior; the path interpolated to `t`.
+    fn prior_at(&mut self, t: f64) -> Option<PosePrior> {
+        let r = self.rerun.as_mut()?;
+        let mut due = None;
+        while let Some(&k) = r.keys.get(r.next_key) {
+            if k > t + 1e-6 {
+                break;
+            }
+            if t - k <= r.cfg.time_tol {
+                due = Some(k);
+            }
+            r.next_key += 1;
+        }
+        due?;
+        prior::interpolate(&r.path, t)
     }
 
     /// `imu_cbk`.
