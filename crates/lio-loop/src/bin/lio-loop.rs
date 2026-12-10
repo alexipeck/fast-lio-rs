@@ -27,7 +27,8 @@ const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--withhold T0:T1]... 
        [--straight 0.03] [--straight-slices 3] [--anchor check|always|never] [--drift-factor 3]
        [--inject-drift DEG-PER-M]]
       [--terrain [--terrain-cell 6] [--terrain-range 20] [--terrain-rounds 2]] [--gravity DEG]
-      [--wide [--wide-map FILE] | --wide-score [--wide-map FILE]]
+      [--wide [--wide-map FILE] [--wide-coarse-rounds 10] [--wide-coarse-huber 1000] [--wide-global-pull] [--wide-no-fine]
+       | --wide-score [--wide-map FILE]]
 DUMP holds keyframes.bin and frames.tum (lio-sch16t --keyframes). --withhold leaves out every
 redetection with either keyframe between T0 and T1 (s from the first frame), to score a place
 without its own loops. --no-loops solves with the odometry alone. --start replaces the dump's
@@ -61,7 +62,11 @@ path puts metres apart (two trees in Arbor's table, or one whose far sightings a
 stem) are found to be one trunk, and the solve first holds each pass's sightings together only
 among themselves (coarse rounds), then within --pull of the whole trunk as without --wide.
 --wide-map FILE gives that association (lines treeID t0 t1 group) instead of finding it.
---wide-score finds (or reads) it and only scores the held-out trunks by it.";
+--wide-score finds (or reads) it and only scores the held-out trunks by it. The coarse rounds
+use a Huber of --wide-coarse-huber sigmas (quadratic: passes metres apart pull in proportion);
+--wide-global-pull keeps the fine rounds' sightings within --pull of the whole trunk's median
+(as without --wide) rather than each pass's; --wide-no-fine stops after the coarse rounds.
+Nothing found (no pattern moved by 0.4 m or more): the pass is as without --wide.";
 
 struct Args {
     dump: PathBuf,
