@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use crate::esekf::{DynShare, Esekf};
 use crate::ikd_tree::{BoxPoint, IkdTree};
 use crate::imu_init::ImuMeasurement;
-use crate::imu_process::{ImuProcess, MeasureGroup, Timeline};
+use crate::imu_process::{ImuProcess, MeasureGroup, Timeline, backward_timeline, compensate};
 use crate::mat::{Mat3, Vec3};
 use crate::plane::{NUM_MATCH_POINTS, esti_plane};
 use crate::point::Point;
@@ -44,6 +44,11 @@ pub struct LioConfig {
     pub extrinsic_r: [f64; 9],
     /// Subtracted from every IMU timestamp (`time_offset_lidar_to_imu`).
     pub time_offset_lidar_to_imu: f64,
+    /// Not FAST-LIO: after the iterated update, de-skew the frame again this many times, each
+    /// time with the IMU integrated backward from the corrected end state (its velocity,
+    /// attitude, biases and gravity), and redo the update from the propagated state with the
+    /// re-de-skewed, re-downsampled points. 0 (the default) is FAST-LIO.
+    pub redeskew: usize,
 }
 
 impl Default for LioConfig {
@@ -66,6 +71,7 @@ impl Default for LioConfig {
             extrinsic_t: [0.0; 3],
             extrinsic_r: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
             time_offset_lidar_to_imu: 0.0,
+            redeskew: 0,
         }
     }
 }
@@ -105,6 +111,18 @@ pub struct FrameOutput {
     pub prior_map_features: usize,
     /// Rerun only: the pose prior applied in this frame, if any.
     pub prior: Option<PriorUse>,
+    /// With [`Lio::probe`] set, for updated frames: the frame's points before and after de-skew.
+    pub probe: Option<FrameProbe>,
+}
+
+/// A frame's points for measuring the de-skew: index for index, the raw points (sorted by time
+/// as the compensation sorts them), as the IMU front end compensated them, and as finally used
+/// for the update and the map (different from `first` with a track or `redeskew`).
+#[derive(Clone, Debug)]
+pub struct FrameProbe {
+    pub raw: Vec<Point>,
+    pub first: Vec<Point>,
+    pub used: Vec<Point>,
 }
 
 /// The rerun's working state (see [`crate::prior`]).
@@ -120,6 +138,8 @@ struct Rerun {
     keys: Vec<f64>,
     next_key: usize,
     map: Option<IkdTree>,
+    /// The dense in-sweep track (see [`RerunInput::track`]); empty: the IMU de-skews.
+    track: Vec<PosePrior>,
 }
 
 pub struct Lio {
@@ -146,6 +166,8 @@ pub struct Lio {
     /// Per-frame stats of the last update: (sum of |residual|, features from the corrected map).
     last_stats: (f64, usize),
     last_prior: Option<PriorUse>,
+    /// Hand each updated frame's points out in [`FrameOutput::probe`] (costs a copy of the frame).
+    pub probe: bool,
 }
 
 impl Lio {
@@ -176,6 +198,7 @@ impl Lio {
             rerun: None,
             last_stats: (0.0, 0),
             last_prior: None,
+            probe: false,
         }
     }
 
@@ -192,6 +215,7 @@ impl Lio {
             keys: Vec::new(),
             next_key: 0,
             map: None,
+            track: Vec::new(),
         });
     }
 
@@ -223,6 +247,8 @@ impl Lio {
         r.lv = lv;
         r.up = (grav * -1.0).normalized();
         r.keys = input.keyframe_times.clone();
+        r.track = input.track.clone();
+        r.track.sort_by(|a, b| a.t.total_cmp(&b.t));
         r.keys.sort_by(f64::total_cmp);
         r.path = input
             .path
@@ -257,6 +283,9 @@ impl Lio {
     /// passed (by at most `time_tol`) since the last prior; the path interpolated to `t`.
     fn prior_at(&mut self, t: f64) -> Option<PosePrior> {
         let r = self.rerun.as_mut()?;
+        if r.cfg.every_frame {
+            return prior::interpolate(&r.path, t);
+        }
         let mut due = None;
         while let Some(&k) = r.keys.get(r.next_key) {
             if k > t + 1e-6 {
@@ -405,7 +434,44 @@ impl Lio {
             },
             prior_map_features: self.last_stats.1,
             prior: self.last_prior,
+            probe: None,
         }
+    }
+
+    /// The frame's raw points, sorted by time (the order the compensation gives them), de-skewed
+    /// by the rerun's track instead of the IMU: each point moved by the track's motion from its
+    /// time to the frame's end. None without a track or where it does not cover the frame.
+    fn track_deskew(&self, raw: &[Point], state: &State) -> Option<Vec<Point>> {
+        let r = self.rerun.as_ref()?;
+        let first = raw.first()?;
+        if r.track.is_empty() {
+            return None;
+        }
+        let beg = self.meas.lidar_beg_time;
+        let e = prior::interpolate(&r.track, self.meas.lidar_end_time)?;
+        prior::interpolate(&r.track, beg + f64::from(first.curvature) / 1000.0)?;
+        let (er, rli, tli) = (e.rot.conjugate(), state.offset_r_l_i, state.offset_t_l_i);
+        let track = &r.track;
+        Some(
+            raw.par_iter()
+                .map(|p| {
+                    let t = beg + f64::from(p.curvature) / 1000.0;
+                    let Some(q) = prior::interpolate(track, t) else {
+                        return *p;
+                    };
+                    let v = Vec3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z));
+                    let imu = rli.rotate(&v) + tli;
+                    let c = er.rotate(&(q.rot.rotate(&imu) + q.pos - e.pos));
+                    let l = rli.conjugate().rotate(&(c - tli));
+                    Point {
+                        x: l[0] as f32,
+                        y: l[1] as f32,
+                        z: l[2] as f32,
+                        ..*p
+                    }
+                })
+                .collect(),
+        )
     }
 
     /// One pass of `main`'s loop body after a successful `sync_packages`.
@@ -430,6 +496,19 @@ impl Lio {
         if undistorted.is_empty() {
             return self.output(FrameKind::Skipped, Some(timeline), 0, 0);
         }
+        let tracked = self.rerun.as_ref().is_some_and(|r| !r.track.is_empty());
+        let raw = if self.probe || self.cfg.redeskew > 0 || tracked {
+            let mut v = self.meas.lidar.clone();
+            v.sort_by(|a, b| a.curvature.total_cmp(&b.curvature));
+            v
+        } else {
+            Vec::new()
+        };
+        let mut undistorted = undistorted;
+        let first = self.probe.then(|| undistorted.clone());
+        if tracked && let Some(t) = self.track_deskew(&raw, &state) {
+            undistorted = t;
+        }
         let flg_ekf_inited = self.meas.lidar_beg_time - self.first_lidar_time >= INIT_TIME;
 
         let pos_lid = state.pos + state.rot.rotate(&state.offset_t_l_i);
@@ -453,21 +532,14 @@ impl Lio {
             return self.output(FrameKind::Skipped, Some(timeline), down_body.len(), 0);
         }
 
-        let n = down_body.len();
         let prior_now = self.prior_at(self.meas.lidar_end_time);
-        if self.point_selected_surf.len() < n {
-            self.point_selected_surf.resize(n, true);
-        }
-        self.nearest_points.resize(n, Vec::new());
-        self.point_from_prior.resize(n, false);
-        let mut effective = 0;
-        let mut stats = (0.0, 0);
         let rerun_frame = self.rerun.as_ref().map(|r| (r.lv, r.up, r.cfg));
         let before = match (prior_now, rerun_frame) {
             (Some(p), Some((lv, up, cfg))) => Some(
                 prior::prior_rows(
                     &p,
                     &cfg,
+                    None,
                     &lv,
                     &up,
                     &self.kf.x.pos,
@@ -478,6 +550,70 @@ impl Lio {
             ),
             _ => None,
         };
+        let (x_prop, p_prop) = (self.kf.x, self.kf.p);
+        let mut down_body = down_body;
+        let mut effective = self.iterated_update(&down_body, prior_now);
+        for _ in 0..self.cfg.redeskew {
+            let end = self.kf.x;
+            let poses = backward_timeline(&timeline, &end);
+            let mut pts = raw.clone();
+            compensate(&mut pts, &poses, &end);
+            let down = voxel::downsample(&pts, self.cfg.filter_size_surf as f32);
+            if down.len() < 5 {
+                break;
+            }
+            undistorted = pts;
+            down_body = down;
+            self.kf.x = x_prop;
+            self.kf.p = p_prop;
+            effective = self.iterated_update(&down_body, prior_now);
+        }
+        if let (Some(p), Some((lv, up, cfg)), Some(before)) = (prior_now, rerun_frame, before) {
+            let (_, _, after, weight) = prior::prior_rows(
+                &p,
+                &cfg,
+                None,
+                &lv,
+                &up,
+                &self.kf.x.pos,
+                &self.kf.x.rot,
+                LASER_POINT_COV,
+            );
+            self.last_prior = Some(PriorUse {
+                t: p.t,
+                before,
+                after,
+                weight,
+            });
+        }
+        let corrected = self.kf.x;
+        self.map_incremental(&down_body, &corrected, flg_ekf_inited);
+        let mut out = self.output(
+            FrameKind::Updated,
+            Some(timeline),
+            down_body.len(),
+            effective,
+        );
+        out.probe = first.map(|first| FrameProbe {
+            raw,
+            first,
+            used: undistorted,
+        });
+        out
+    }
+
+    /// The iterated update of one frame's downsampled points (and the rerun's prior, if one is
+    /// due), from the filter's current state. Returns the effective features.
+    fn iterated_update(&mut self, down_body: &[Point], prior_now: Option<PosePrior>) -> usize {
+        let n = down_body.len();
+        if self.point_selected_surf.len() < n {
+            self.point_selected_surf.resize(n, true);
+        }
+        self.nearest_points.resize(n, Vec::new());
+        self.point_from_prior.resize(n, false);
+        let mut effective = 0;
+        let mut stats = (0.0, 0);
+        let rerun_frame = self.rerun.as_ref().map(|r| (r.lv, r.up, r.cfg));
         {
             let tree = &self.tree;
             let prior_map = self.rerun.as_ref().and_then(|r| r.map.as_ref());
@@ -485,7 +621,7 @@ impl Lio {
             let nearest = &mut self.nearest_points[..];
             let from_prior = &mut self.point_from_prior[..n];
             let extrinsic_est = self.cfg.extrinsic_est_en;
-            let body = &down_body;
+            let body = down_body;
             self.kf.update_iterated_dyn_share_modified(
                 LASER_POINT_COV,
                 self.cfg.max_iteration,
@@ -505,8 +641,26 @@ impl Lio {
                     effective = eff;
                     stats = st;
                     if let (Some(p), Some((lv, up, cfg))) = (prior_now, rerun_frame) {
-                        let (rows, h, _, _) =
-                            prior::prior_rows(&p, &cfg, &lv, &up, &s.pos, &s.rot, LASER_POINT_COV);
+                        let sig = (cfg.share > 0.0).then(|| {
+                            prior::share_sigmas(
+                                &d.h_x,
+                                &lv,
+                                &up,
+                                &s.rot,
+                                cfg.share,
+                                LASER_POINT_COV,
+                            )
+                        });
+                        let (rows, h, _, _) = prior::prior_rows(
+                            &p,
+                            &cfg,
+                            sig,
+                            &lv,
+                            &up,
+                            &s.pos,
+                            &s.rot,
+                            LASER_POINT_COV,
+                        );
                         d.h_x.extend_from_slice(&rows);
                         d.h.extend_from_slice(&h);
                         d.valid = true;
@@ -515,26 +669,7 @@ impl Lio {
             );
         }
         self.last_stats = stats;
-        if let (Some(p), Some((lv, up, cfg)), Some(before)) = (prior_now, rerun_frame, before) {
-            let (_, _, after, weight) = prior::prior_rows(
-                &p,
-                &cfg,
-                &lv,
-                &up,
-                &self.kf.x.pos,
-                &self.kf.x.rot,
-                LASER_POINT_COV,
-            );
-            self.last_prior = Some(PriorUse {
-                t: p.t,
-                before,
-                after,
-                weight,
-            });
-        }
-        let corrected = self.kf.x;
-        self.map_incremental(&down_body, &corrected, flg_ekf_inited);
-        self.output(FrameKind::Updated, Some(timeline), n, effective)
+        effective
     }
 
     /// `lasermap_fov_segment`: slides the local map cube with the sensor and

@@ -279,6 +279,8 @@ mod tests {
             lidar_beg_time: 100.0,
             poses,
             end_state,
+            start_offset: 0.0,
+            end_offset: 0.1,
         };
         let points: Vec<RawPoint> = (0..5000)
             .map(|j| {

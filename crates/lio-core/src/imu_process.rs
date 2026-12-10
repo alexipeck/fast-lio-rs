@@ -10,6 +10,7 @@ use crate::imu_init::{G_M_S2, ImuInit, ImuMeasurement};
 use crate::mat::{Mat3, Vec3};
 use crate::point::Point;
 use crate::process::{Input, ProcessNoise, process_noise_cov};
+use crate::so3;
 use crate::state::State;
 
 /// One LiDAR frame and the IMU samples that cover it (`MeasureGroup`).
@@ -43,6 +44,11 @@ pub struct Timeline {
     pub lidar_beg_time: f64,
     pub poses: Vec<TimelinePose>,
     pub end_state: State,
+    /// Where the first pose really is: the previous frame's end, in seconds since
+    /// `lidar_beg_time` (FAST-LIO labels it 0; it is a few µs earlier).
+    pub start_offset: f64,
+    /// The frame's end (`end_state`'s time), in seconds since `lidar_beg_time`.
+    pub end_offset: f64,
 }
 
 /// `Exp(ang_vel, dt)` from `include/so3_math.h`: Rodrigues' formula, identity
@@ -156,6 +162,7 @@ impl ImuProcess {
         let mut pcl_out = meas.lidar.clone();
         pcl_out.sort_by(|a, b| a.curvature.total_cmp(&b.curvature));
 
+        let start_offset = self.last_lidar_end_time - pcl_beg_time;
         let mut imu_state = kf.x;
         let mut poses = vec![TimelinePose {
             offset_time: 0.0,
@@ -223,9 +230,90 @@ impl ImuProcess {
                 lidar_beg_time: pcl_beg_time,
                 poses,
                 end_state: imu_state,
+                start_offset,
+                end_offset: pcl_end_time - pcl_beg_time,
             },
         )
     }
+}
+
+/// The frame's timeline integrated backward from another end-of-frame state `end` (the
+/// corrected one, say) through the same IMU readings: the exact inverse of the forward
+/// propagation's steps, with `end`'s biases and gravity. With `end` = the timeline's own
+/// `end_state` it gives the timeline back (to rounding). The readings are recovered from the
+/// timeline (the bias-corrected rate plus the propagated bias; the world acceleration turned
+/// back by the pose's attitude, less gravity, plus the bias). Compensating with these poses and
+/// `end` re-de-skews a frame with the corrected velocity, attitude, biases and gravity.
+pub fn backward_timeline(tl: &Timeline, end: &State) -> Vec<TimelinePose> {
+    let n = tl.poses.len();
+    let mut out = tl.poses.clone();
+    if n < 2 {
+        return out;
+    }
+    let pred = &tl.end_state;
+    let g_old = pred.grav.vec;
+    let g = end.grav.vec;
+    // Segment k (1..n) ends at pose k; reading k-1 of `raw`.
+    let raw: Vec<(Vec3, Vec3)> = tl.poses[1..]
+        .iter()
+        .map(|p| {
+            (
+                p.gyr + pred.bg,
+                p.rot.transpose() * (p.acc - g_old) + pred.ba,
+            )
+        })
+        .collect();
+    let (mut rot, mut vel, mut pos) = (end.rot, end.vel, end.pos);
+    // One backward step over `dt` with reading (w, a): the inverse of `oplus` with `get_f`.
+    let step =
+        |rot: &mut so3::Quat, vel: &mut Vec3, pos: &mut Vec3, w: &Vec3, a: &Vec3, dt: f64| {
+            *rot = *rot * so3::exp(&(*w - end.bg), -dt);
+            *vel -= (rot.rotate(&(*a - end.ba)) + g) * dt;
+            *pos -= *vel * dt;
+        };
+    let (w, a) = raw[n - 2];
+    let dt = (tl.end_offset - tl.poses[n - 1].offset_time).abs();
+    step(&mut rot, &mut vel, &mut pos, &w, &a, dt);
+    for k in (1..n).rev() {
+        let p = &mut out[k];
+        let (w, a) = raw[k - 1];
+        p.rot = rot.to_matrix();
+        p.vel = vel;
+        p.pos = pos;
+        p.gyr = w - end.bg;
+        p.acc = rot.rotate(&(a - end.ba)) + g;
+        let head = if k == 1 {
+            tl.start_offset
+        } else {
+            tl.poses[k - 1].offset_time
+        };
+        step(
+            &mut rot,
+            &mut vel,
+            &mut pos,
+            &w,
+            &a,
+            tl.poses[k].offset_time - head,
+        );
+    }
+    out[0].rot = rot.to_matrix();
+    out[0].vel = vel;
+    out[0].pos = pos;
+    out
+}
+
+/// One point compensated into the end-of-frame LiDAR frame as [`compensate`] moves it: by the
+/// segment whose head is the last pose before the point's time; a point not later than the
+/// first pose stays as it is. (`compensate` moves only the frame's first point differently,
+/// once per segment it is later than.)
+pub fn deskew_one(p: &mut Point, poses: &[TimelinePose], end: &State) {
+    let t = f64::from(p.curvature) / 1000.0;
+    let k = poses.partition_point(|q| q.offset_time < t);
+    if k == 0 || poses.len() < 2 {
+        return;
+    }
+    let k = k.min(poses.len() - 1);
+    compensate_point(p, &poses[k - 1], &poses[k], end);
 }
 
 /// The backward compensation loop of `UndistortPcl`. The C++ walks the points
@@ -237,7 +325,7 @@ impl ImuProcess {
 /// The walk is replayed here on times alone, to find the segment, or for the
 /// first point the segments, each point gets. Every point is then compensated
 /// on its own, in parallel, with the same arithmetic in the same order.
-fn compensate(pcl: &mut [Point], poses: &[TimelinePose], end: &State) {
+pub fn compensate(pcl: &mut [Point], poses: &[TimelinePose], end: &State) {
     if pcl.is_empty() {
         return;
     }
@@ -328,6 +416,85 @@ mod tests {
 
         fn vec(&mut self, scale: f64) -> Vec3 {
             Vec3::new(self.next(), self.next(), self.next()) * scale
+        }
+    }
+
+    /// Integrating back from the propagated end state gives the forward timeline back, and
+    /// compensating with it the same points; a different end velocity bends the frame by the
+    /// velocity difference times each point's time to the end.
+    #[test]
+    fn backward_timeline_inverts_the_propagation() {
+        let mut rng = Rng(0x1234_5678_9abc_def1);
+        let mut imu = ImuProcess::new(Vec3::zeros(), Mat3::identity(), 0.1, 0.1, 1e-4, 1e-4);
+        imu.imu_need_init = false;
+        imu.last_lidar_end_time = 9.999_997;
+        imu.last_imu = ImuMeasurement {
+            t: 9.998,
+            acc: Vec3::new(0.0, 0.0, -1.0) + rng.vec(0.1),
+            gyro: rng.vec(0.5),
+        };
+        let mut kf = Esekf::default();
+        kf.x.vel = rng.vec(1.0);
+        kf.x.pos = rng.vec(5.0);
+        kf.x.rot = so3::exp(&rng.vec(1.0), 1.0);
+        kf.x.bg = rng.vec(0.01);
+        kf.x.ba = rng.vec(0.05);
+        let meas = MeasureGroup {
+            lidar_beg_time: 10.0,
+            lidar_end_time: 10.0998,
+            lidar: (0..3000)
+                .map(|j| {
+                    let v = rng.vec(20.0);
+                    Point {
+                        curvature: (0.01 + f64::from(j) * 0.0333) as f32,
+                        ..Point::new(v[0] as f32, v[1] as f32, v[2] as f32)
+                    }
+                })
+                .collect(),
+            imu: (1..=20)
+                .map(|k| ImuMeasurement {
+                    t: 9.998 + f64::from(k) * 0.005,
+                    acc: Vec3::new(0.0, 0.0, -1.0) + rng.vec(0.1),
+                    gyro: rng.vec(0.5),
+                })
+                .collect(),
+        };
+        let (pts, tl) = imu.undistort(&meas, &mut kf);
+        let back = backward_timeline(&tl, &tl.end_state);
+        for (a, b) in back.iter().zip(&tl.poses) {
+            assert!((a.pos - b.pos).norm() < 1e-9 && (a.vel - b.vel).norm() < 1e-9);
+            assert!((a.rot - b.rot).trace().abs() < 1e-9 && (a.acc - b.acc).norm() < 1e-9);
+        }
+        let mut again = meas.lidar.clone();
+        again.sort_by(|a, b| a.curvature.total_cmp(&b.curvature));
+        let raw = again.clone();
+        compensate(&mut again, &back, &tl.end_state);
+        for (a, b) in again.iter().zip(&pts) {
+            assert!(
+                (a.x - b.x).abs() < 2e-5 && (a.y - b.y).abs() < 2e-5 && (a.z - b.z).abs() < 2e-5
+            );
+        }
+        for (r, a) in raw.iter().zip(&pts).skip(1) {
+            let mut one = *r;
+            deskew_one(&mut one, &tl.poses, &tl.end_state);
+            assert_eq!((one.x, one.y, one.z), (a.x, a.y, a.z));
+        }
+        // End velocity off by dv: a point tau before the end moves by -Rᵀ·dv·tau.
+        let dv = Vec3::new(0.1, -0.05, 0.02);
+        let mut end = tl.end_state;
+        end.vel += dv;
+        let bent = backward_timeline(&tl, &end);
+        let mut moved = raw.clone();
+        compensate(&mut moved, &bent, &end);
+        for (m, (a, r)) in moved.iter().zip(pts.iter().zip(&raw)).skip(1) {
+            let tau = tl.end_offset - f64::from(r.curvature) / 1000.0;
+            let want = end.rot.conjugate().rotate(&(dv * -tau));
+            let got = Vec3::new(
+                f64::from(m.x - a.x),
+                f64::from(m.y - a.y),
+                f64::from(m.z - a.z),
+            );
+            assert!((got - want).norm() < 1e-4, "{got:?} vs {want:?}");
         }
     }
 
