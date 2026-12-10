@@ -45,7 +45,8 @@ pub struct ConstConfig {
     pub dz: f64,
     /// A window's trunks: trees with this many sightings in it.
     pub min_sightings: usize,
-    /// A match needs this many trunks found (score ≥ 0.6 each), and the next best place
+    /// A match needs this many trunks found (score ≥ 0.6 each; with 4, flight-1's drift-small
+    /// arm after loop closure took a match 6.5 m wrong), and the next best place
     /// (further than 0.6 m or 2° from it) to score at most `ratio` of it.
     pub min_found: usize,
     pub ratio: f64,
@@ -78,7 +79,7 @@ impl Default for ConstConfig {
             band: [-0.5, 1.5],
             dz: 1.0,
             min_sightings: 3,
-            min_found: 4,
+            min_found: 6,
             ratio: 0.7,
             min_move: 0.4,
             sigma_xy: 0.2,
