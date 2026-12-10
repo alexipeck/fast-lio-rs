@@ -25,6 +25,7 @@ pub mod graph;
 pub mod keyframe;
 pub mod math;
 pub mod register;
+pub mod session;
 pub mod terrain;
 
 use std::sync::{Arc, OnceLock};

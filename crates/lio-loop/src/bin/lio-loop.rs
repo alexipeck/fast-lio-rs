@@ -14,6 +14,7 @@ use std::time::Instant;
 use lio_loop::anchor::{self, AnchorConfig, Fit, Tree};
 use lio_loop::keyframe::{Keyframe, read_keyframes, read_tum, write_tum};
 use lio_loop::math::{Pose, mul, sub, transpose};
+use lio_loop::session::{self, Merged, Offset, SessionArgs};
 use lio_loop::terrain::{self, TerrainConfig};
 use lio_loop::{LoopConfig, Verdict, candidates, graph, kept_edges, run_jobs, solve};
 
@@ -25,6 +26,7 @@ const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--withhold T0:T1]... 
        [--straight 0.03] [--straight-slices 3] [--anchor check|always|never] [--drift-factor 3]
        [--inject-drift DEG-PER-M]]
       [--terrain [--terrain-cell 6] [--terrain-range 20] [--terrain-rounds 2]] [--gravity DEG]
+      [--session DUMP [--session-trees CSV] [--session-offset X,Y,Z,DEG]]... [--session-window 2] [--session-turn 3]
 DUMP holds keyframes.bin and frames.tum (lio-sch16t --keyframes). --withhold leaves out every
 redetection with either keyframe between T0 and T1 (s from the first frame), to score a place
 without its own loops. --no-loops solves with the odometry alone. --start replaces the dump's
@@ -52,8 +54,19 @@ the solved poses and solved again, --terrain-rounds fits in all. With trees it j
 tree-anchor pass (and --ground, if given); without, it is solved with the odometry (and the
 redetections) alone. --gravity holds every keyframe's tilt (where its rotation sends the
 world's up, not its heading) to the odometry's, which the IMU's gravity levels, to DEG
-(0.05 with --terrain, else off: roll and pitch then held to 0.2 deg as before; 0: off).";
+(0.05 with --terrain, else off: roll and pitch then held to 0.2 deg as before; 0: off).
+--session adds another recording of the site (a dump as DUMP's, with trunks.bin and ground.bin
+when --trees and --ground are given), solved with the first; repeatable. Its world is placed on
+the first's by a turn about the vertical and a shift, found from the trunks both tree tables
+hold (--trees and the session's --session-trees, by default trees.csv in its dump);
+--session-offset gives a start instead (refined by the trees where there are tables). Each
+session keeps its own odometry, with no link to the others'; the sessions are tied by the trunks
+they share (and the ground, terrain) and by redetections between them, searched within
+--session-window m and --session-turn deg of the placing. OUT then also holds sessions.tsv,
+merged-trees.csv (and merged-trunks.bin, merged-ground.bin), and each session's path in the
+first's world as trajectory-sN.tum and keyframes-sN.tum (N from 1; trajectory.tum is the first's).";
 
+#[derive(Clone)]
 struct Args {
     dump: PathBuf,
     start: Option<PathBuf>,
@@ -73,6 +86,9 @@ struct Args {
     inject: f64,
     terrain: Option<TerrainConfig>,
     terrain_rounds: usize,
+    sessions: Vec<SessionArgs>,
+    session_window: f64,
+    session_turn: f64,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -87,6 +103,8 @@ fn parse_args() -> Result<Args, String> {
     let mut inject = 0.0;
     let (mut terrain_on, mut tcfg, mut terrain_rounds, mut gravity) =
         (false, TerrainConfig::default(), 2usize, None);
+    let mut sessions: Vec<SessionArgs> = Vec::new();
+    let (mut session_window, mut session_turn) = (2.0, 3.0);
     let mut positional = Vec::new();
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -147,6 +165,27 @@ fn parse_args() -> Result<Args, String> {
             "--terrain-range" => tcfg.range = number(value()?)?,
             "--terrain-rounds" => terrain_rounds = (number(value()?)? as usize).max(1),
             "--gravity" => gravity = Some(number(value()?)?),
+            "--session" => sessions.push(SessionArgs {
+                dump: PathBuf::from(value()?),
+                trees: None,
+                offset: None,
+            }),
+            "--session-trees" => {
+                let v = value()?;
+                sessions
+                    .last_mut()
+                    .ok_or("--session-trees follows a --session")?
+                    .trees = Some(PathBuf::from(v));
+            }
+            "--session-offset" => {
+                let v = Offset::parse(&value()?)?;
+                sessions
+                    .last_mut()
+                    .ok_or("--session-offset follows a --session")?
+                    .offset = Some(v);
+            }
+            "--session-window" => session_window = number(value()?)?,
+            "--session-turn" => session_turn = number(value()?)?,
             "-h" | "--help" => return Err(String::new()),
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             _ => positional.push(arg),
@@ -174,6 +213,9 @@ fn parse_args() -> Result<Args, String> {
         inject,
         terrain: terrain_on.then_some(tcfg),
         terrain_rounds,
+        sessions,
+        session_window,
+        session_turn,
         dump: dump.into(),
         out: out.into(),
         withhold,
@@ -808,6 +850,90 @@ fn restart(
     Ok(start)
 }
 
+/// Session `s`'s keyframes and frames after the solve, at their own times.
+fn session_frames(
+    m: &Merged,
+    kfs: &[Keyframe],
+    frames: &[(f64, Pose)],
+    poses: &[Pose],
+    s: usize,
+) -> (Vec<(f64, Pose)>, Vec<(f64, Pose)>) {
+    let (k0, k1) = (m.kf_start[s], m.kf_start[s + 1]);
+    let (f0, f1) = (m.frame_start[s], m.frame_start[s + 1]);
+    let shift = frames[f0].0 - m.times[f0];
+    let keys = kfs[k0..k1]
+        .iter()
+        .zip(&poses[k0..k1])
+        .map(|(k, p)| (k.t - shift, *p))
+        .collect();
+    let out = carry_frames(&kfs[k0..k1], &frames[f0..f1], &poses[k0..k1])
+        .into_iter()
+        .zip(&m.times[f0..f1])
+        .map(|((_, p), t)| (*t, p))
+        .collect();
+    (keys, out)
+}
+
+/// Each later session's path (`trajectory-sN.tum`, `keyframes-sN.tum`) and `sessions.tsv`: how
+/// each was placed and where the solve put it.
+fn write_sessions(
+    a: &Args,
+    m: &Merged,
+    kfs: &[Keyframe],
+    frames: &[(f64, Pose)],
+    poses: &[Pose],
+) -> Result<(), String> {
+    let io = |e: std::io::Error| e.to_string();
+    let mut w =
+        std::io::BufWriter::new(std::fs::File::create(a.out.join("sessions.tsv")).map_err(io)?);
+    writeln!(
+        w,
+        "session\tkeyframes\tframes\tcoarse_x\tcoarse_y\tcoarse_z\tcoarse_deg\tstart_x\tstart_y\tstart_z\tstart_deg\tfit_x\tfit_y\tfit_z\tfit_deg\tcoarse_to_fit_m\thow"
+    )
+    .map_err(io)?;
+    for s in 0..m.sessions() {
+        if s > 0 {
+            let (keys, out) = session_frames(m, kfs, frames, poses, s);
+            write_tum(&a.out.join(format!("keyframes-s{s}.tum")), &keys).map_err(io)?;
+            write_tum(&a.out.join(format!("trajectory-s{s}.tum")), &out).map_err(io)?;
+        }
+        let c = m.offsets[s];
+        let (start, fit) = session::found_offset(m, s, poses);
+        let own: Vec<[f64; 3]> = m.own[m.kf_start[s]..m.kf_start[s + 1]]
+            .iter()
+            .map(|p| p.t)
+            .collect();
+        let (gap, turn) = session::offset_gap(&c, &fit, &own);
+        if s > 0 {
+            eprintln!(
+                "session {s}: placed at {c}; the solve puts its start at {start}, its keyframes at {fit} (level fit); the placing was off by {gap:.3} m at most, {:.3} deg",
+                turn.to_degrees()
+            );
+        }
+        writeln!(
+            w,
+            "{s}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{gap:.4}\t{}",
+            m.kf_start[s + 1] - m.kf_start[s],
+            m.frame_start[s + 1] - m.frame_start[s],
+            c.t[0],
+            c.t[1],
+            c.t[2],
+            c.yaw.to_degrees(),
+            start.t[0],
+            start.t[1],
+            start.t[2],
+            start.yaw.to_degrees(),
+            fit.t[0],
+            fit.t[1],
+            fit.t[2],
+            fit.yaw.to_degrees(),
+            m.how[s]
+        )
+        .map_err(io)?;
+    }
+    w.flush().map_err(io)
+}
+
 fn run(a: &Args) -> Result<(), String> {
     let io = |e: std::io::Error| e.to_string();
     let started = Instant::now();
@@ -816,6 +942,57 @@ fn run(a: &Args) -> Result<(), String> {
     if let Some(p) = &a.start {
         frames = restart(&mut kfs, &frames, read_tum(p).map_err(io)?)?;
     }
+    // Other recordings of the site (--session): appended in the first's world, their trees and
+    // returns merged with its own; the tree-anchor pass then reads the merged files.
+    let merged_args;
+    let (a, merged) = if a.sessions.is_empty() {
+        (a, None)
+    } else {
+        if a.inject != 0.0 {
+            return Err("--inject-drift does not go with --session".into());
+        }
+        std::fs::create_dir_all(&a.out).map_err(io)?;
+        let own_trees = a.dump.join("trees.csv");
+        let first_trees = a
+            .trees
+            .clone()
+            .or_else(|| own_trees.exists().then_some(own_trees));
+        let (m, lines) = session::merge(
+            &mut kfs,
+            &mut frames,
+            &session::First {
+                trees: first_trees.as_deref(),
+                trunk: a.trunk_points.as_deref(),
+                ground: a.ground.as_deref(),
+                min_dbh: a.min_dbh,
+                merge: a.merge,
+            },
+            &a.sessions,
+            &session::MatchConfig::default(),
+            &a.out,
+        )?;
+        for l in &lines {
+            eprintln!("{l}");
+        }
+        eprintln!(
+            "merged: {} sessions, {} keyframes, {} frames; {} trees, {} of the first's seen by another session",
+            m.sessions(),
+            kfs.len(),
+            frames.len(),
+            m.tree_count,
+            m.shared
+        );
+        merged_args = Args {
+            trees: a.trees.as_ref().and(m.trees.clone()),
+            trunk_points: m.trunk.clone(),
+            ground: m.ground.clone(),
+            ..a.clone()
+        };
+        (&merged_args, Some(m))
+    };
+    let chain = merged
+        .as_ref()
+        .map(|m| session::chain(&kfs, &m.kf_start, &a.cfg.graph));
     let kfs = Arc::new(kfs);
     if kfs.len() < 2 || frames.is_empty() {
         return Err("too few keyframes or frames".into());
@@ -831,10 +1008,19 @@ fn run(a: &Args) -> Result<(), String> {
         frames.len()
     );
 
-    let jobs = if a.no_loops {
-        Vec::new()
-    } else {
-        candidates(&kfs, &a.cfg)
+    let jobs = match &merged {
+        _ if a.no_loops => Vec::new(),
+        None => candidates(&kfs, &a.cfg),
+        Some(m) => session::candidates(
+            &kfs,
+            &m.kf_start,
+            &a.cfg,
+            lio_loop::register::Window {
+                xy: a.session_window,
+                z: a.cfg.height0.min(1.2),
+                yaw: a.session_turn.to_radians(),
+            },
+        ),
     };
     let searched = Instant::now();
     let matches = run_jobs(Arc::clone(&kfs), &jobs, &a.cfg)?;
@@ -845,12 +1031,15 @@ fn run(a: &Args) -> Result<(), String> {
             .any(|&(lo, hi)| t - t0 >= lo && t - t0 <= hi)
     };
     let solved = Instant::now();
-    let sol = solve(
-        &kfs,
-        &matches,
-        &|m| inside(kfs[m.i].t) || inside(kfs[m.j].t),
-        &a.cfg,
-    );
+    let withheld = |m: &lio_loop::register::Match| inside(kfs[m.i].t) || inside(kfs[m.j].t);
+    let sol = match &chain {
+        None => solve(&kfs, &matches, &withheld, &a.cfg),
+        Some(c) => session::solve(&kfs, &matches, &withheld, &a.cfg, c),
+    };
+    let edges_kept = || match &chain {
+        None => kept_edges(&kfs, &matches, &sol.verdicts, &a.cfg),
+        Some(c) => session::kept_edges(&kfs, &matches, &sol.verdicts, &a.cfg, c),
+    };
     let solve_s = solved.elapsed().as_secs_f64();
 
     std::fs::create_dir_all(&a.out).map_err(io)?;
@@ -897,24 +1086,40 @@ fn run(a: &Args) -> Result<(), String> {
         .zip(&sol.poses)
         .map(|(k, p)| graph::apart(&k.pose, p))
         .fold(0.0f64, f64::max);
-    let base = carry_frames(&kfs, &frames, &sol.poses);
+    let base = match &merged {
+        None => carry_frames(&kfs, &frames, &sol.poses),
+        Some(m) => session_frames(m, &kfs, &frames, &sol.poses, 0).1,
+    };
     let poses = match (&a.trees, &a.trunk_points) {
         (Some(trees), Some(points)) => {
             write_tum(&a.out.join("base.tum"), &base).map_err(io)?;
-            let edges = kept_edges(&kfs, &matches, &sol.verdicts, &a.cfg);
+            let edges = edges_kept();
             anchor_pass(a, &kfs, &frames, &sol.poses, &edges, trees, points)?
         }
         _ if a.terrain.is_some() => {
             write_tum(&a.out.join("base.tum"), &base).map_err(io)?;
-            let edges = kept_edges(&kfs, &matches, &sol.verdicts, &a.cfg);
+            let edges = edges_kept();
             terrain_pass(a, &kfs, &sol.poses, &edges)
         }
         _ => sol.poses.clone(),
     };
-    let new_kfs: Vec<(f64, Pose)> = kfs.iter().zip(&poses).map(|(k, p)| (k.t, *p)).collect();
-    write_tum(&a.out.join("keyframes.tum"), &new_kfs).map_err(io)?;
-    let out = carry_frames(&kfs, &frames, &poses);
-    write_tum(&a.out.join("trajectory.tum"), &out).map_err(io)?;
+    let (frames, out) = match &merged {
+        None => {
+            let new_kfs: Vec<(f64, Pose)> =
+                kfs.iter().zip(&poses).map(|(k, p)| (k.t, *p)).collect();
+            write_tum(&a.out.join("keyframes.tum"), &new_kfs).map_err(io)?;
+            let out = carry_frames(&kfs, &frames, &poses);
+            write_tum(&a.out.join("trajectory.tum"), &out).map_err(io)?;
+            (frames, out)
+        }
+        Some(m) => {
+            write_sessions(a, m, &kfs, &frames, &poses)?;
+            let (first_kfs, out) = session_frames(m, &kfs, &frames, &poses, 0);
+            write_tum(&a.out.join("keyframes.tum"), &first_kfs).map_err(io)?;
+            write_tum(&a.out.join("trajectory.tum"), &out).map_err(io)?;
+            (frames[..m.frame_start[1]].to_vec(), out)
+        }
+    };
 
     eprintln!(
         "{} searches in {:.1} s: {} kept, {} poor fits, {} unconfirmed, {} withheld, {} dropped after the first solve; solve {:.1} s",
