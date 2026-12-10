@@ -9,7 +9,10 @@
 //! into its own world there; [`crate::lio::Lio::levelling`] hands it to the driver, which must
 //! level its output with it so the rerun's path comes out in the frame its priors came in.
 //!
-//! **Pose priors.** At a frame whose end time is within `time_tol` of a prior's time, the prior
+//! **Pose priors.** The corrected path is given densely (`path`, every frame of the earlier pass)
+//! with the times of its keyframes (`keyframe_times`). A keyframe's prior goes to the first frame
+//! ending at or after the keyframe's time (within `time_tol`; the earlier pass may have grouped
+//! sweeps into frames differently), with the corrected pose interpolated to that frame's end. It
 //! adds four rows to the same iterated update as the scan's point-to-plane rows: the position
 //! (levelled x, y, z with `sigma_h`, `sigma_h`, `sigma_v`) and the heading about the filter's
 //! gravity (`sigma_yaw`). Roll and pitch are left to gravity. Each row is whitened to the scan
@@ -43,7 +46,7 @@ pub struct PriorConfig {
     pub sigma_yaw: f64,
     /// Down-weight a prior beyond this many sigmas (Huber); 0 = never.
     pub huber: f64,
-    /// A prior applies to the frame whose end time is within this of its time (s).
+    /// A keyframe's prior goes to the first frame ending at or after its time, if within this (s).
     pub time_tol: f64,
     /// Voxel (m) for thinning the corrected map: one point per cell; 0 keeps every point.
     pub map_voxel: f64,
@@ -56,18 +59,40 @@ impl Default for PriorConfig {
             sigma_v: 0.05,
             sigma_yaw: 0.2f64.to_radians(),
             huber: 3.0,
-            time_tol: 0.02,
+            time_tol: 0.15,
             map_voxel: 0.1,
         }
     }
 }
 
-/// What a rerun is given: pose priors and the corrected map, both in the levelled world.
+/// What a rerun is given, in the levelled world: the corrected path (every frame, by time), the
+/// times of the keyframes at which it is a prior (empty: no priors) and the corrected map.
 #[derive(Clone, Debug, Default)]
 pub struct RerunInput {
-    pub priors: Vec<PosePrior>,
+    pub path: Vec<PosePrior>,
+    pub keyframe_times: Vec<f64>,
     pub map: Vec<[f32; 3]>,
     pub cfg: PriorConfig,
+}
+
+/// `path` (sorted by time) at `t`: position linear, rotation slerped; None outside it.
+pub fn interpolate(path: &[PosePrior], t: f64) -> Option<PosePrior> {
+    let i = path.partition_point(|p| p.t < t);
+    if i == 0 {
+        return path.first().filter(|p| (p.t - t).abs() < 1e-9).copied();
+    }
+    let (a, b) = (path.get(i - 1)?, path.get(i)?);
+    let u = if b.t > a.t {
+        (t - a.t) / (b.t - a.t)
+    } else {
+        0.0
+    };
+    let d = crate::so3::log(&(a.rot.conjugate() * b.rot));
+    Some(PosePrior {
+        t,
+        pos: a.pos + (b.pos - a.pos) * u,
+        rot: a.rot * crate::so3::exp(&d, u),
+    })
 }
 
 /// How one prior fared in its frame's update: the normalised innovation (residual over sigma;
@@ -185,6 +210,24 @@ mod tests {
         let q = levelling_from_gravity(&g);
         let v = q.rotate(&g.normalized());
         assert!((v[2] + 1.0).abs() < 1e-12 && v[0].abs() < 1e-12 && v[1].abs() < 1e-12);
+    }
+
+    #[test]
+    fn interpolates_between_poses() {
+        let a = PosePrior {
+            t: 1.0,
+            pos: Vec3::new(0.0, 0.0, 0.0),
+            rot: Quat::IDENTITY,
+        };
+        let b = PosePrior {
+            t: 2.0,
+            pos: Vec3::new(1.0, 2.0, 0.0),
+            rot: crate::so3::exp(&Vec3::new(0.0, 0.0, 0.4), 1.0),
+        };
+        let m = interpolate(&[a, b], 1.25).unwrap();
+        assert!((m.pos - Vec3::new(0.25, 0.5, 0.0)).norm() < 1e-12);
+        assert!((crate::so3::log(&m.rot) - Vec3::new(0.0, 0.0, 0.1)).norm() < 1e-12);
+        assert!(interpolate(&[a, b], 2.5).is_none() && interpolate(&[a, b], 0.5).is_none());
     }
 
     #[test]
