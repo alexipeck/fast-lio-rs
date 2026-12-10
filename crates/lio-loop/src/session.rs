@@ -1141,6 +1141,7 @@ mod tests {
                     k,
                     q: p.inv().apply(tree),
                     w: [[1e4, 0.0], [0.0, 1e4]],
+                    cal: None,
                 })
                 .collect();
             landmarks.push(graph::Landmark { obs, prior: None });
