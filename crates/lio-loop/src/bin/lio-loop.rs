@@ -37,6 +37,7 @@ const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--withhold T0:T1]... 
        [--imu-acc-noise 0.03] [--imu-gyro-walk 1e-5] [--imu-acc-walk 1e-4] [--imu-g 9.81] [--imu-sigma-scale 1]
        [--imu-tilt-prior 5] [--imu-bias-prior 0.1,1]]
       [--imu-level] [--graph-iterations 30]
+      [--scale [--scale-sigma 2] [--scale-segment 0] [--scale-walk 0.1]] [--ray-slope B]
 DUMP holds keyframes.bin and frames.tum (lio-sch16t --keyframes). --withhold leaves out every
 redetection with either keyframe between T0 and T1 (s from the first frame), to score a place
 without its own loops. --no-loops solves with the odometry alone. --start replaces the dump's
@@ -106,7 +107,16 @@ and the report gives the bias, gravity's tilt and each step's misfit before and 
 --imu-level (with or without --imu-factors) turns the output (keyframes.tum, trajectory.tum; not base.tum) so
 that gravity, as fitted to the IMU (the tilt of the last solve, or of the fit to the start path), is the
 vertical: FAST-LIO's levelled world can lean (0.64 deg on the sim, from the accelerometer's bias at the start).
---graph-iterations caps the Levenberg-Marquardt iterations of every graph solve.";
+--graph-iterations caps the Levenberg-Marquardt iterations of every graph solve.
+--scale solves a scale on the odometry's steps with the poses: every step's shift is the odometry's times
+(1 + s), s held to 0 by --scale-sigma (%); one s for the whole path, or with --scale-segment M one for every
+M m of odometry travelled, each held to the one before by --scale-walk (% per segment). The odometry then no
+longer holds the path's length; what is metric across keyframes does (loops, trunks, the ground, the IMU).
+The report gives the scale each solve found and its sigma; OUT/scale.tsv the segments of the last.
+With --start the odometry is the start path, so a later pass finds what is left of the scale on it.
+--ray-slope holds the slope of the trunk sightings' offset along the line of sight (per metre of range) at B
+instead of measuring it; the constant is still measured. A slope scales every sighting's range, which to the
+trunks is one unknown with the path's scale: with --scale and the slope measured, the trunks carry no scale.";
 
 #[derive(Clone)]
 struct Args {
@@ -142,6 +152,44 @@ struct Args {
     imu_level: bool,
 }
 
+/// One line on the scale a solve found (`--scale`), percent.
+fn scale_line(label: &str, s: &Option<graph::ScaleSolve>) {
+    let Some(s) = s else {
+        eprintln!("scale, {label}: not solved");
+        return;
+    };
+    if s.s.len() == 1 {
+        eprintln!(
+            "scale, {label}: {:+.3} % +- {:.3} % (one for the path: the odometry's steps times {:.5})",
+            100.0 * s.s[0],
+            100.0 * s.sd[0],
+            1.0 + s.s[0]
+        );
+    } else {
+        let lo = s.s.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = s.s.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let mean = s.s.iter().sum::<f64>() / s.s.len() as f64;
+        let mut sd = s.sd.clone();
+        eprintln!(
+            "scale, {label}: {} segments, {:+.3} % to {:+.3} %, {:+.3} % on average; a segment's sigma {:.3} % (median)",
+            s.s.len(),
+            100.0 * lo,
+            100.0 * hi,
+            100.0 * mean,
+            100.0 * quantile(&mut sd, 0.5)
+        );
+    }
+}
+
+fn write_scale(path: &std::path::Path, s: &graph::ScaleSolve) -> std::io::Result<()> {
+    let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
+    writeln!(w, "segment\tfrom_m\tscale\tsigma")?;
+    for (j, ((v, sd), f)) in s.s.iter().zip(&s.sd).zip(&s.from).enumerate() {
+        writeln!(w, "{j}\t{f:.1}\t{v:+.6}\t{sd:.6}")?;
+    }
+    w.flush()
+}
+
 fn parse_args() -> Result<Args, String> {
     let mut cfg = LoopConfig::default();
     let mut withhold = Vec::new();
@@ -166,6 +214,7 @@ fn parse_args() -> Result<Args, String> {
     let (mut imu_on, mut imu_walk, mut imu_fixed, mut imu_file) = (false, false, None, None);
     let mut imu_level = false;
     let mut icfg = ImuConfig::default();
+    let (mut scale_on, mut scfg) = (false, graph::ScaleConfig::default());
     let mut positional = Vec::new();
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -321,6 +370,11 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|_| "--imu-bias-prior takes two numbers".to_string())?;
             }
             "--graph-iterations" => cfg.graph.iterations = number(value()?)? as usize,
+            "--scale" => scale_on = true,
+            "--scale-sigma" => scfg.sigma = number(value()?)? / 100.0,
+            "--scale-segment" => scfg.segment = number(value()?)?,
+            "--scale-walk" => scfg.walk = number(value()?)? / 100.0,
+            "--ray-slope" => anchor.ray_slope = Some(number(value()?)?),
             "-h" | "--help" => return Err(String::new()),
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             _ => positional.push(arg),
@@ -351,6 +405,12 @@ fn parse_args() -> Result<Args, String> {
     cfg.graph.gravity = gravity
         .unwrap_or(if terrain_on { 0.05 } else { 0.0 })
         .to_radians();
+    if !(scfg.sigma > 0.0 && scfg.walk > 0.0 && scfg.segment >= 0.0) {
+        return Err(
+            "--scale-sigma and --scale-walk must be above 0, --scale-segment not below".into(),
+        );
+    }
+    cfg.graph.scale = scale_on.then_some(scfg);
     if photo_calib && photos.is_none() {
         return Err("--photo-calib needs --photos".into());
     }
@@ -892,6 +952,8 @@ fn anchor_pass(
             from,
         }
     };
+    // The scale of the pass's own solve only, not the loop solve's before it.
+    let _ = graph::take_last_scale();
     let mut sol = anchor::solve_wide(
         kfs,
         start,
@@ -980,6 +1042,24 @@ fn anchor_pass(
             }
         }
         terrain_line("after", &terrain_at(a, kfs, &sol.poses, Some(sigma)).check);
+    }
+    if a.cfg.graph.scale.is_some() {
+        match graph::take_last_scale() {
+            None => {
+                eprintln!("scale, the tree-anchor pass: not solved (the trunk solve did not run)")
+            }
+            s => {
+                scale_line("the tree-anchor pass", &s);
+                if let Some(s) = &s {
+                    write_scale(&a.out.join("scale.tsv"), s).map_err(io)?;
+                }
+            }
+        }
+        if a.anchor.ray_slope.is_none() {
+            eprintln!(
+                "scale: the trunk sightings' range slope was measured (no --ray-slope), and to the trunks a slope is a scale on the path: they carry no scale"
+            );
+        }
     }
     if !gfits.is_empty() {
         height_line(
@@ -1601,6 +1681,7 @@ fn run(a: &Args) -> Result<(), String> {
         Some(c) => session::kept_edges(&kfs, &matches, &sol.verdicts, &a.cfg, c),
     };
     let solve_s = solved.elapsed().as_secs_f64();
+    let loop_scale = graph::take_last_scale();
 
     std::fs::create_dir_all(&a.out).map_err(io)?;
     let mut w =
@@ -1646,6 +1727,19 @@ fn run(a: &Args) -> Result<(), String> {
         .zip(&sol.poses)
         .map(|(k, p)| graph::apart(&k.pose, p))
         .fold(0.0f64, f64::max);
+    if a.cfg.graph.scale.is_some() {
+        scale_line(
+            if a.no_loops {
+                "the odometry alone (--no-loops)"
+            } else {
+                "the loop solve"
+            },
+            &loop_scale,
+        );
+        if let Some(s) = &loop_scale {
+            write_scale(&a.out.join("scale.tsv"), s).map_err(io)?;
+        }
+    }
     let base = match &merged {
         None => carry_frames(&kfs, &frames, &sol.poses),
         Some(m) => session_frames(m, &kfs, &frames, &sol.poses, 0).1,
@@ -1659,7 +1753,16 @@ fn run(a: &Args) -> Result<(), String> {
         _ if a.terrain.is_some() => {
             write_tum(&a.out.join("base.tum"), &base).map_err(io)?;
             let edges = edges_kept();
-            terrain_pass(a, &kfs, &sol.poses, &edges)
+            let _ = graph::take_last_scale();
+            let p = terrain_pass(a, &kfs, &sol.poses, &edges);
+            if a.cfg.graph.scale.is_some() {
+                let s = graph::take_last_scale();
+                scale_line("the terrain pass", &s);
+                if let Some(s) = &s {
+                    write_scale(&a.out.join("scale.tsv"), s).map_err(io)?;
+                }
+            }
+            p
         }
         _ => sol.poses.clone(),
     };

@@ -318,6 +318,7 @@ pub fn loop_edge(kfs: &[Keyframe], m: &Match, cfg: &LoopConfig) -> graph::Edge {
         b: m.i,
         z,
         info,
+        odo: false,
     }
 }
 
