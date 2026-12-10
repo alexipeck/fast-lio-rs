@@ -23,6 +23,29 @@ pub struct PointObs {
     pub k: usize,
     pub q: V3,
     pub w: M2,
+    /// A sighting that hangs on a camera's calibration (a photo bearing): the lens and how `q`
+    /// moves with that lens's [`CAL`] unknowns (∂q/∂θ, in the keyframe's frame). The solve then
+    /// finds the lens's unknowns with the poses ([`solve_cal`]).
+    pub cal: Option<(usize, [[f64; CAL]; 3])>,
+}
+
+/// The unknowns of one lens's calibration ([`solve_cal`]): the turn of its mount in the body's
+/// frame (rad, x y z), its clock (s, the job's stamp less the true shutter time) and the shift
+/// of its centre in the body's frame (m, x y z).
+pub const CAL: usize = 7;
+
+/// A sighting's point in its keyframe's frame, with the lenses' calibration `theta`.
+pub fn obs_q(o: &PointObs, theta: &[[f64; CAL]]) -> V3 {
+    match o.cal {
+        Some((l, d)) if l < theta.len() => {
+            let mut q = o.q;
+            for (m, row) in d.iter().enumerate() {
+                q[m] += (0..CAL).map(|p| row[p] * theta[l][p]).sum::<f64>();
+            }
+            q
+        }
+        _ => o.q,
+    }
 }
 
 /// A point that stands still in the world's horizontal plane (a trunk's centre at one height),
@@ -107,11 +130,21 @@ pub fn landmark_centre(
     x: &[Pose],
     cfg: &GraphConfig,
 ) -> Option<([f64; 2], Vec<[f64; 2]>, Vec<f64>)> {
+    landmark_centre_cal(lm, x, &[], cfg)
+}
+
+/// As [`landmark_centre`], with the lenses' calibration `theta` ([`obs_q`]).
+pub fn landmark_centre_cal(
+    lm: &Landmark,
+    x: &[Pose],
+    theta: &[[f64; CAL]],
+    cfg: &GraphConfig,
+) -> Option<([f64; 2], Vec<[f64; 2]>, Vec<f64>)> {
     let p: Vec<[f64; 2]> = lm
         .obs
         .iter()
         .map(|o| {
-            let v = x[o.k].apply(o.q);
+            let v = x[o.k].apply(obs_q(o, theta));
             [v[0], v[1]]
         })
         .collect();
@@ -181,6 +214,9 @@ pub struct GraphConfig {
     pub iterations: usize,
     /// Landmark sightings: full weight up to this many sigmas, falling off beyond.
     pub point_huber: f64,
+    /// The information (1/σ²) holding each lens's calibration unknowns ([`CAL`]) to zero (the
+    /// job's calibration); used only where lenses are solved ([`solve_cal`]).
+    pub cal_info: [f64; CAL],
 }
 
 impl Default for GraphConfig {
@@ -194,6 +230,7 @@ impl Default for GraphConfig {
             gravity: 0.0,
             iterations: 30,
             point_huber: 2.5,
+            cal_info: [1.0; CAL],
         }
     }
 }
@@ -417,7 +454,23 @@ pub fn cost_with(
     heights: &[HeightMark],
     cfg: &GraphConfig,
 ) -> f64 {
+    cost_cal(odo, x, &[], edges, landmarks, heights, cfg)
+}
+
+/// As [`cost_with`], with the lenses' calibration `theta` and its prior ([`solve_cal`]).
+pub fn cost_cal(
+    odo: &[Pose],
+    x: &[Pose],
+    theta: &[[f64; CAL]],
+    edges: &[Edge],
+    landmarks: &[Landmark],
+    heights: &[HeightMark],
+    cfg: &GraphConfig,
+) -> f64 {
     let mut s: f64 = edges.iter().map(|e| chi2(e, x)).sum();
+    for t in theta {
+        s += (0..CAL).map(|p| cfg.cal_info[p] * t[p] * t[p]).sum::<f64>();
+    }
     for lm in heights {
         let Some((c, z, _)) = height_centre(lm, x, cfg) else {
             continue;
@@ -437,7 +490,7 @@ pub fn cost_with(
     }
     s += tilt_cost(odo, x, cfg);
     for lm in landmarks {
-        let Some((c, p, _)) = landmark_centre(lm, x, cfg) else {
+        let Some((c, p, _)) = landmark_centre_cal(lm, x, theta, cfg) else {
             continue;
         };
         if let Some((at, info)) = lm.prior {
@@ -487,8 +540,37 @@ pub fn solve_with(
     heights: &[HeightMark],
     cfg: &GraphConfig,
 ) -> Vec<Pose> {
+    solve_cal(odo, start, &[], edges, landmarks, heights, cfg).poses
+}
+
+/// What [`solve_cal`] gives.
+pub struct CalSolve {
+    pub poses: Vec<Pose>,
+    /// Each lens's calibration unknowns ([`CAL`]).
+    pub theta: Vec<[f64; CAL]>,
+    /// Their covariance at the solution, the poses and landmarks marginalised: [`CAL`] × lenses
+    /// square, in `theta`'s order. None without lenses, or if the information was not positive.
+    pub cov: Option<Vec<Vec<f64>>>,
+}
+
+/// As [`solve_with`], with the calibration of the lenses whose sightings carry
+/// [`PointObs::cal`] solved with the poses: `theta0` holds each lens's unknowns to start from
+/// (empty: no lens is solved). They are not eliminated with the landmarks: they sit after the
+/// poses in the equations, each held to zero by `cfg.cal_info`.
+pub fn solve_cal(
+    odo: &[Pose],
+    start: &[Pose],
+    theta0: &[[f64; CAL]],
+    edges: &[Edge],
+    landmarks: &[Landmark],
+    heights: &[HeightMark],
+    cfg: &GraphConfig,
+) -> CalSolve {
     let n = odo.len();
+    let nl = theta0.len();
+    let dim = 6 * n + CAL * nl;
     let mut x = start.to_vec();
+    let mut theta = theta0.to_vec();
     let mut least: Vec<usize> = (0..n).collect();
     for e in edges {
         let (lo, hi) = (e.a.min(e.b), e.a.max(e.b));
@@ -508,213 +590,21 @@ pub fn solve_with(
             }
         }
     }
-    let first: Vec<usize> = (0..6 * n).map(|v| 6 * least[v / 6]).collect();
-    let level = 1.0 / (cfg.level * cfg.level);
+    // The calibration's rows come last and are full.
+    let first: Vec<usize> = (0..dim)
+        .map(|v| if v < 6 * n { 6 * least[v / 6] } else { 0 })
+        .collect();
     let mut damping = 0.0f64;
     for _ in 0..cfg.iterations {
-        let mut h = Skyline::new(first.clone());
-        let mut g = vec![0.0; 6 * n];
-        let add = |h: &mut Skyline, p: usize, q: usize, m: &M6| {
-            for a in 0..6 {
-                for b in 0..6 {
-                    let (i, j) = (6 * p + a, 6 * q + b);
-                    if j <= i {
-                        *h.at(i, j) += m[a][b];
-                    }
-                }
-            }
-        };
-        for e in edges {
-            let (r, ja, jb) = linearise(e, &x);
-            let (wa, wb) = (jt_info(&ja, &e.info), jt_info(&jb, &e.info));
-            let prod = |w: &M6, j: &M6| {
-                let mut m = [[0.0; 6]; 6];
-                for a in 0..6 {
-                    for b in 0..6 {
-                        m[a][b] = (0..6).map(|k| w[a][k] * j[k][b]).sum();
-                    }
-                }
-                m
-            };
-            add(&mut h, e.a, e.a, &prod(&wa, &ja));
-            add(&mut h, e.b, e.b, &prod(&wb, &jb));
-            if e.b > e.a {
-                add(&mut h, e.b, e.a, &prod(&wb, &ja));
-            } else {
-                add(&mut h, e.a, e.b, &prod(&wa, &jb));
-            }
-            for a in 0..6 {
-                g[6 * e.a + a] += (0..6).map(|k| wa[a][k] * r[k]).sum::<f64>();
-                g[6 * e.b + a] += (0..6).map(|k| wb[a][k] * r[k]).sum::<f64>();
-            }
-        }
-        if cfg.gravity > 0.0 {
-            // Gravity: u = Rᵀ e_z against the odometry's. Turned by δ on the right, u becomes
-            // u + hat(u) δ; the shift does not enter.
-            let w = 1.0 / (cfg.gravity * cfg.gravity);
-            for k in 1..n {
-                let u = up(&x[k].r);
-                let r = sub(u, up(&odo[k].r));
-                let j = hat(u);
-                for a in 0..3 {
-                    g[6 * k + a] += w * (0..3).map(|i| j[i][a] * r[i]).sum::<f64>();
-                    for b in 0..=a {
-                        *h.at(6 * k + a, 6 * k + b) +=
-                            w * (0..3).map(|i| j[i][a] * j[i][b]).sum::<f64>();
-                    }
-                }
-            }
-        } else {
-            // Roll and pitch against the odometry's: the x and y of log(R R_odoᵀ).
-            for k in 1..n {
-                let d: V3 = log(&mul(&x[k].r, &transpose(&odo[k].r)));
-                let rk: &M3 = &x[k].r;
-                for row in 0..2 {
-                    for a in 0..3 {
-                        g[6 * k + a] += level * rk[row][a] * d[row];
-                        for b in 0..=a {
-                            *h.at(6 * k + a, 6 * k + b) += level * rk[row][a] * rk[row][b];
-                        }
-                    }
-                }
-            }
-        }
-        for lm in landmarks {
-            let Some((c, p, wt)) = landmark_centre(lm, &x, cfg) else {
-                continue;
-            };
-            // Each sighting's Jacobian (2×6) times its weighted information, and the sum of
-            // the weighted informations.
-            let mut s = [[0.0; 2]; 2];
-            let mut rows: Vec<(usize, [[f64; 6]; 2], [[f64; 6]; 2], [f64; 2])> = Vec::new();
-            for (i, o) in lm.obs.iter().enumerate() {
-                if wt[i] <= 0.0 {
-                    continue;
-                }
-                let r = &x[o.k].r;
-                let rq = mul(r, &hat(o.q));
-                let mut a = [[0.0; 6]; 2];
-                for row in 0..2 {
-                    for col in 0..3 {
-                        a[row][col] = -rq[row][col];
-                        a[row][col + 3] = r[row][col];
-                    }
-                }
-                let w = [
-                    [wt[i] * o.w[0][0], wt[i] * o.w[0][1]],
-                    [wt[i] * o.w[1][0], wt[i] * o.w[1][1]],
-                ];
-                let mut b = [[0.0; 6]; 2];
-                for row in 0..2 {
-                    for col in 0..6 {
-                        b[row][col] = w[row][0] * a[0][col] + w[row][1] * a[1][col];
-                    }
-                    for col in 0..2 {
-                        s[row][col] += w[row][col];
-                    }
-                }
-                rows.push((o.k, a, b, [p[i][0] - c[0], p[i][1] - c[1]]));
-            }
-            if let Some((_, info)) = lm.prior {
-                s[0][0] += info;
-                s[1][1] += info;
-            }
-            let Some(si) = inv2(&s) else { continue };
-            for (ki, ai, bi, ri) in &rows {
-                for a in 0..6 {
-                    g[6 * ki + a] += bi[0][a] * ri[0] + bi[1][a] * ri[1];
-                }
-                let mut own = [[0.0; 6]; 6];
-                for a in 0..6 {
-                    for b in 0..6 {
-                        own[a][b] = ai[0][a] * bi[0][b] + ai[1][a] * bi[1][b];
-                    }
-                }
-                add(&mut h, *ki, *ki, &own);
-                for (kj, _, bj, _) in &rows {
-                    if kj > ki {
-                        continue;
-                    }
-                    // −B_iᵀ S⁻¹ B_j, in the block of the later keyframe's rows.
-                    let mut m = [[0.0; 6]; 6];
-                    for a in 0..6 {
-                        for b in 0..6 {
-                            m[a][b] =
-                                -(bi[0][a] * sbj(&si, bj, 0, b) + bi[1][a] * sbj(&si, bj, 1, b));
-                        }
-                    }
-                    add(&mut h, *ki, *kj, &m);
-                }
-            }
-        }
-        for lm in heights {
-            let Some((c, z, wt)) = height_centre(lm, &x, cfg) else {
-                continue;
-            };
-            // Each sighting's Jacobian row (1×6), the same row times its weighted information,
-            // and the residual; the height is eliminated as a landmark's place is.
-            let mut s = 0.0;
-            let mut rows: Vec<(usize, [f64; 6], [f64; 6], f64)> = Vec::new();
-            for (i, o) in lm.obs.iter().enumerate() {
-                if wt[i] <= 0.0 {
-                    continue;
-                }
-                let r = &x[o.k].r;
-                let rq = mul(r, &hat(o.q));
-                let mut a = [0.0; 6];
-                for col in 0..3 {
-                    a[col] = -rq[2][col];
-                    a[col + 3] = r[2][col];
-                }
-                let w = wt[i] * o.w;
-                s += w;
-                rows.push((o.k, a, a.map(|v| w * v), z[i] - c));
-            }
-            if let Some((_, info)) = lm.prior {
-                s += info;
-            }
-            if s <= 0.0 {
-                continue;
-            }
-            for (ki, ai, bi, ri) in &rows {
-                for a in 0..6 {
-                    g[6 * ki + a] += bi[a] * ri;
-                }
-                let mut own = [[0.0; 6]; 6];
-                for a in 0..6 {
-                    for b in 0..6 {
-                        own[a][b] = ai[a] * bi[b];
-                    }
-                }
-                add(&mut h, *ki, *ki, &own);
-                for (kj, _, bj, _) in &rows {
-                    if kj > ki {
-                        continue;
-                    }
-                    let mut m = [[0.0; 6]; 6];
-                    for a in 0..6 {
-                        for b in 0..6 {
-                            m[a][b] = -bi[a] * bj[b] / s;
-                        }
-                    }
-                    add(&mut h, *ki, *kj, &m);
-                }
-            }
-        }
-        for a in 0..6 {
-            *h.at(a, a) += 1e12;
-        }
-        for i in 0..6 * n {
-            *h.at(i, i) += 1e-9;
-        }
+        let (h, g) = assemble(odo, &x, &theta, edges, landmarks, heights, cfg, &first);
         // Levenberg-Marquardt: a step is taken only if it lowers the cost; if it does not,
         // the diagonal is raised and the step tried again, shorter.
-        let before = cost_with(odo, &x, edges, landmarks, heights, cfg);
+        let before = cost_cal(odo, &x, &theta, edges, landmarks, heights, cfg);
         let mut biggest = 0.0f64;
         let mut taken = false;
         while damping < 1e8 {
             let mut hd = h.clone();
-            for i in 0..6 * n {
+            for i in 0..dim {
                 let d = *hd.at(i, i);
                 *hd.at(i, i) = d * (1.0 + damping);
             }
@@ -732,9 +622,16 @@ pub fn solve_with(
                 y[k].t = crate::math::add(y[k].t, apply(&y[k].r, v));
                 y[k].r = mul(&y[k].r, &exp(w));
             }
-            if cost_with(odo, &y, edges, landmarks, heights, cfg) <= before {
+            let mut yt = theta.clone();
+            for (l, t) in yt.iter_mut().enumerate() {
+                for (p, v) in t.iter_mut().enumerate() {
+                    *v -= d[6 * n + CAL * l + p];
+                }
+            }
+            if cost_cal(odo, &y, &yt, edges, landmarks, heights, cfg) <= before {
                 biggest = d.iter().fold(0.0f64, |m, v| m.max(v.abs()));
                 x = y;
+                theta = yt;
                 damping /= 5.0;
                 taken = true;
                 break;
@@ -745,7 +642,420 @@ pub fn solve_with(
             break;
         }
     }
-    x
+    // The calibration's covariance: its rows are last, so the bottom-right block L_c of the
+    // factor of the whole information gives the marginal information L_c L_cᵀ.
+    let cov = if nl > 0 {
+        let (mut h, _) = assemble(odo, &x, &theta, edges, landmarks, heights, cfg, &first);
+        if h.factor() {
+            let m = CAL * nl;
+            let lc: Vec<Vec<f64>> = (0..m)
+                .map(|a| {
+                    let row = h.row(6 * n + a);
+                    (0..m)
+                        .map(|b| if b <= a { row[6 * n + b] } else { 0.0 })
+                        .collect()
+                })
+                .collect();
+            let info: Vec<Vec<f64>> = (0..m)
+                .map(|a| {
+                    (0..m)
+                        .map(|b| (0..m).map(|k| lc[a][k] * lc[b][k]).sum())
+                        .collect()
+                })
+                .collect();
+            invert(info)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    CalSolve {
+        poses: x,
+        theta,
+        cov,
+    }
+}
+
+/// The inverse of a small square matrix (Gauss-Jordan, partial pivoting).
+fn invert(mut a: Vec<Vec<f64>>) -> Option<Vec<Vec<f64>>> {
+    let m = a.len();
+    let mut inv: Vec<Vec<f64>> = (0..m)
+        .map(|i| (0..m).map(|j| f64::from(u8::from(i == j))).collect())
+        .collect();
+    for c in 0..m {
+        let p = (c..m).max_by(|&i, &j| a[i][c].abs().total_cmp(&a[j][c].abs()))?;
+        if !(a[p][c].abs() > 0.0) {
+            return None;
+        }
+        a.swap(c, p);
+        inv.swap(c, p);
+        let d = a[c][c];
+        for j in 0..m {
+            a[c][j] /= d;
+            inv[c][j] /= d;
+        }
+        for i in 0..m {
+            if i != c && a[i][c] != 0.0 {
+                let f = a[i][c];
+                for j in 0..m {
+                    a[i][j] -= f * a[c][j];
+                    inv[i][j] -= f * inv[c][j];
+                }
+            }
+        }
+    }
+    Some(inv)
+}
+
+/// The normal equations of [`solve_cal`] at `x` and `theta`: the information (with each
+/// landmark eliminated) and the gradient.
+#[allow(clippy::too_many_arguments)]
+fn assemble(
+    odo: &[Pose],
+    x: &[Pose],
+    theta: &[[f64; CAL]],
+    edges: &[Edge],
+    landmarks: &[Landmark],
+    heights: &[HeightMark],
+    cfg: &GraphConfig,
+    first: &[usize],
+) -> (Skyline, Vec<f64>) {
+    let n = x.len();
+    let nl = theta.len();
+    let dim = first.len();
+    let level = 1.0 / (cfg.level * cfg.level);
+    let mut h = Skyline::new(first.to_vec());
+    let mut g = vec![0.0; dim];
+    let add = |h: &mut Skyline, p: usize, q: usize, m: &M6| {
+        for a in 0..6 {
+            for b in 0..6 {
+                let (i, j) = (6 * p + a, 6 * q + b);
+                if j <= i {
+                    *h.at(i, j) += m[a][b];
+                }
+            }
+        }
+    };
+    for e in edges {
+        let (r, ja, jb) = linearise(e, x);
+        let (wa, wb) = (jt_info(&ja, &e.info), jt_info(&jb, &e.info));
+        let prod = |w: &M6, j: &M6| {
+            let mut m = [[0.0; 6]; 6];
+            for a in 0..6 {
+                for b in 0..6 {
+                    m[a][b] = (0..6).map(|k| w[a][k] * j[k][b]).sum();
+                }
+            }
+            m
+        };
+        add(&mut h, e.a, e.a, &prod(&wa, &ja));
+        add(&mut h, e.b, e.b, &prod(&wb, &jb));
+        if e.b > e.a {
+            add(&mut h, e.b, e.a, &prod(&wb, &ja));
+        } else {
+            add(&mut h, e.a, e.b, &prod(&wa, &jb));
+        }
+        for a in 0..6 {
+            g[6 * e.a + a] += (0..6).map(|k| wa[a][k] * r[k]).sum::<f64>();
+            g[6 * e.b + a] += (0..6).map(|k| wb[a][k] * r[k]).sum::<f64>();
+        }
+    }
+    if cfg.gravity > 0.0 {
+        // Gravity: u = Rᵀ e_z against the odometry's. Turned by δ on the right, u becomes
+        // u + hat(u) δ; the shift does not enter.
+        let w = 1.0 / (cfg.gravity * cfg.gravity);
+        for k in 1..n {
+            let u = up(&x[k].r);
+            let r = sub(u, up(&odo[k].r));
+            let j = hat(u);
+            for a in 0..3 {
+                g[6 * k + a] += w * (0..3).map(|i| j[i][a] * r[i]).sum::<f64>();
+                for b in 0..=a {
+                    *h.at(6 * k + a, 6 * k + b) +=
+                        w * (0..3).map(|i| j[i][a] * j[i][b]).sum::<f64>();
+                }
+            }
+        }
+    } else {
+        // Roll and pitch against the odometry's: the x and y of log(R R_odoᵀ).
+        for k in 1..n {
+            let d: V3 = log(&mul(&x[k].r, &transpose(&odo[k].r)));
+            let rk: &M3 = &x[k].r;
+            for row in 0..2 {
+                for a in 0..3 {
+                    g[6 * k + a] += level * rk[row][a] * d[row];
+                    for b in 0..=a {
+                        *h.at(6 * k + a, 6 * k + b) += level * rk[row][a] * rk[row][b];
+                    }
+                }
+            }
+        }
+    }
+    for lm in landmarks {
+        if nl > 0
+            && lm
+                .obs
+                .iter()
+                .any(|o| matches!(o.cal, Some((l, _)) if l < nl))
+        {
+            add_calibrated(&mut h, &mut g, lm, x, theta, cfg);
+            continue;
+        }
+        let Some((c, p, wt)) = landmark_centre(lm, x, cfg) else {
+            continue;
+        };
+        // Each sighting's Jacobian (2×6) times its weighted information, and the sum of
+        // the weighted informations.
+        let mut s = [[0.0; 2]; 2];
+        let mut rows: Vec<(usize, [[f64; 6]; 2], [[f64; 6]; 2], [f64; 2])> = Vec::new();
+        for (i, o) in lm.obs.iter().enumerate() {
+            if wt[i] <= 0.0 {
+                continue;
+            }
+            let r = &x[o.k].r;
+            let rq = mul(r, &hat(o.q));
+            let mut a = [[0.0; 6]; 2];
+            for row in 0..2 {
+                for col in 0..3 {
+                    a[row][col] = -rq[row][col];
+                    a[row][col + 3] = r[row][col];
+                }
+            }
+            let w = [
+                [wt[i] * o.w[0][0], wt[i] * o.w[0][1]],
+                [wt[i] * o.w[1][0], wt[i] * o.w[1][1]],
+            ];
+            let mut b = [[0.0; 6]; 2];
+            for row in 0..2 {
+                for col in 0..6 {
+                    b[row][col] = w[row][0] * a[0][col] + w[row][1] * a[1][col];
+                }
+                for col in 0..2 {
+                    s[row][col] += w[row][col];
+                }
+            }
+            rows.push((o.k, a, b, [p[i][0] - c[0], p[i][1] - c[1]]));
+        }
+        if let Some((_, info)) = lm.prior {
+            s[0][0] += info;
+            s[1][1] += info;
+        }
+        let Some(si) = inv2(&s) else { continue };
+        for (ki, ai, bi, ri) in &rows {
+            for a in 0..6 {
+                g[6 * ki + a] += bi[0][a] * ri[0] + bi[1][a] * ri[1];
+            }
+            let mut own = [[0.0; 6]; 6];
+            for a in 0..6 {
+                for b in 0..6 {
+                    own[a][b] = ai[0][a] * bi[0][b] + ai[1][a] * bi[1][b];
+                }
+            }
+            add(&mut h, *ki, *ki, &own);
+            for (kj, _, bj, _) in &rows {
+                if kj > ki {
+                    continue;
+                }
+                // −B_iᵀ S⁻¹ B_j, in the block of the later keyframe's rows.
+                let mut m = [[0.0; 6]; 6];
+                for a in 0..6 {
+                    for b in 0..6 {
+                        m[a][b] = -(bi[0][a] * sbj(&si, bj, 0, b) + bi[1][a] * sbj(&si, bj, 1, b));
+                    }
+                }
+                add(&mut h, *ki, *kj, &m);
+            }
+        }
+    }
+    for lm in heights {
+        let Some((c, z, wt)) = height_centre(lm, x, cfg) else {
+            continue;
+        };
+        // Each sighting's Jacobian row (1×6), the same row times its weighted information,
+        // and the residual; the height is eliminated as a landmark's place is.
+        let mut s = 0.0;
+        let mut rows: Vec<(usize, [f64; 6], [f64; 6], f64)> = Vec::new();
+        for (i, o) in lm.obs.iter().enumerate() {
+            if wt[i] <= 0.0 {
+                continue;
+            }
+            let r = &x[o.k].r;
+            let rq = mul(r, &hat(o.q));
+            let mut a = [0.0; 6];
+            for col in 0..3 {
+                a[col] = -rq[2][col];
+                a[col + 3] = r[2][col];
+            }
+            let w = wt[i] * o.w;
+            s += w;
+            rows.push((o.k, a, a.map(|v| w * v), z[i] - c));
+        }
+        if let Some((_, info)) = lm.prior {
+            s += info;
+        }
+        if s <= 0.0 {
+            continue;
+        }
+        for (ki, ai, bi, ri) in &rows {
+            for a in 0..6 {
+                g[6 * ki + a] += bi[a] * ri;
+            }
+            let mut own = [[0.0; 6]; 6];
+            for a in 0..6 {
+                for b in 0..6 {
+                    own[a][b] = ai[a] * bi[b];
+                }
+            }
+            add(&mut h, *ki, *ki, &own);
+            for (kj, _, bj, _) in &rows {
+                if kj > ki {
+                    continue;
+                }
+                let mut m = [[0.0; 6]; 6];
+                for a in 0..6 {
+                    for b in 0..6 {
+                        m[a][b] = -bi[a] * bj[b] / s;
+                    }
+                }
+                add(&mut h, *ki, *kj, &m);
+            }
+        }
+    }
+    // Each lens's unknowns held to zero (the job's calibration).
+    for (l, t) in theta.iter().enumerate() {
+        for (p, v) in t.iter().enumerate() {
+            let i = 6 * n + CAL * l + p;
+            g[i] += cfg.cal_info[p] * v;
+            *h.at(i, i) += cfg.cal_info[p];
+        }
+    }
+    for a in 0..6 {
+        *h.at(a, a) += 1e12;
+    }
+    for i in 0..dim {
+        *h.at(i, i) += 1e-9;
+    }
+    (h, g)
+}
+
+/// A landmark some of whose sightings hang on a lens's calibration, eliminated into the
+/// normal equations as in [`assemble`], each sighting's Jacobian reaching its keyframe's pose
+/// and, for a calibrated sighting, its lens's unknowns.
+fn add_calibrated(
+    h: &mut Skyline,
+    g: &mut [f64],
+    lm: &Landmark,
+    x: &[Pose],
+    theta: &[[f64; CAL]],
+    cfg: &GraphConfig,
+) {
+    const W: usize = 6 + CAL;
+    struct Row {
+        cols: [usize; W],
+        len: usize,
+        a: [[f64; W]; 2],
+        b: [[f64; W]; 2],
+        r: [f64; 2],
+    }
+    let Some((c, p, wt)) = landmark_centre_cal(lm, x, theta, cfg) else {
+        return;
+    };
+    let n = x.len();
+    let mut s = [[0.0; 2]; 2];
+    let mut rows: Vec<Row> = Vec::new();
+    for (i, o) in lm.obs.iter().enumerate() {
+        if wt[i] <= 0.0 {
+            continue;
+        }
+        let r = &x[o.k].r;
+        let rq = mul(r, &hat(obs_q(o, theta)));
+        let mut row = Row {
+            cols: [0; W],
+            len: 6,
+            a: [[0.0; W]; 2],
+            b: [[0.0; W]; 2],
+            r: [p[i][0] - c[0], p[i][1] - c[1]],
+        };
+        for col in 0..6 {
+            row.cols[col] = 6 * o.k + col;
+        }
+        for rr in 0..2 {
+            for col in 0..3 {
+                row.a[rr][col] = -rq[rr][col];
+                row.a[rr][col + 3] = r[rr][col];
+            }
+        }
+        if let Some((l, d)) = o.cal.filter(|(l, _)| *l < theta.len()) {
+            row.len = W;
+            for q in 0..CAL {
+                row.cols[6 + q] = 6 * n + CAL * l + q;
+                for rr in 0..2 {
+                    row.a[rr][6 + q] = (0..3).map(|m| r[rr][m] * d[m][q]).sum();
+                }
+            }
+        }
+        let w = [
+            [wt[i] * o.w[0][0], wt[i] * o.w[0][1]],
+            [wt[i] * o.w[1][0], wt[i] * o.w[1][1]],
+        ];
+        for rr in 0..2 {
+            for col in 0..row.len {
+                row.b[rr][col] = w[rr][0] * row.a[0][col] + w[rr][1] * row.a[1][col];
+            }
+            for cc in 0..2 {
+                s[rr][cc] += w[rr][cc];
+            }
+        }
+        rows.push(row);
+    }
+    if let Some((_, info)) = lm.prior {
+        s[0][0] += info;
+        s[1][1] += info;
+    }
+    let Some(si) = inv2(&s) else { return };
+    // S⁻¹ B of every sighting.
+    let sb: Vec<[[f64; W]; 2]> = rows
+        .iter()
+        .map(|row| {
+            let mut m = [[0.0; W]; 2];
+            for rr in 0..2 {
+                for col in 0..row.len {
+                    m[rr][col] = si[rr][0] * row.b[0][col] + si[rr][1] * row.b[1][col];
+                }
+            }
+            m
+        })
+        .collect();
+    // Only the lower triangle is kept: every ordered pair is visited, each adding its part.
+    let mut put = |i: usize, j: usize, v: f64| {
+        if j <= i {
+            *h.at(i, j) += v;
+        }
+    };
+    for row in &rows {
+        for u in 0..row.len {
+            g[row.cols[u]] += row.b[0][u] * row.r[0] + row.b[1][u] * row.r[1];
+            for v in 0..row.len {
+                put(
+                    row.cols[u],
+                    row.cols[v],
+                    row.a[0][u] * row.b[0][v] + row.a[1][u] * row.b[1][v],
+                );
+            }
+        }
+        for (other, sbo) in rows.iter().zip(&sb) {
+            for u in 0..row.len {
+                for v in 0..other.len {
+                    put(
+                        row.cols[u],
+                        other.cols[v],
+                        -(row.b[0][u] * sbo[0][v] + row.b[1][u] * sbo[1][v]),
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Where a pose `f` that the odometry put between keyframes `a` and `b` belongs after the
@@ -973,6 +1283,7 @@ mod tests {
                     k,
                     q: p.inv().apply(tree),
                     w: [[1e4, 0.0], [0.0, 1e4]],
+                    cal: None,
                 })
                 .collect();
             landmarks.push(Landmark { obs, prior: None });

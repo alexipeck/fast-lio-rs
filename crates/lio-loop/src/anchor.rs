@@ -23,9 +23,9 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
-use crate::graph::{self, Edge, Landmark, M2, PointObs, inv2};
+use crate::graph::{self, CAL, Edge, Landmark, M2, PointObs, inv2};
 use crate::keyframe::Keyframe;
-use crate::math::{Pose, V3};
+use crate::math::{M3, Pose, V3};
 
 /// A trunk's slices start this far below the tree's breast-height point (m),
 pub const BELOW: f64 = 0.8;
@@ -875,6 +875,9 @@ pub struct Fit {
     /// A photo's bearing to the trunk's axis ([`bearing_fits`]), not a LiDAR sighting: it
     /// holds the centre across the camera's line of sight only (`w` of rank one).
     pub photo: bool,
+    /// For a photo whose lens's calibration is solved: the lens and how `q` moves with its
+    /// unknowns ([`graph::PointObs::cal`]).
+    pub cal: Option<(usize, [[f64; CAL]; 3])>,
 }
 
 /// Every sighting at the poses given: the trunk found in each keyframe's returns in each
@@ -956,6 +959,7 @@ pub fn fits(
                 arc: found.arc,
                 rms: found.rms,
                 photo: false,
+                cal: None,
             });
         }
         out
@@ -1026,6 +1030,7 @@ pub fn landmarks(
                     PointObs {
                         k: f.k,
                         q: f.q,
+                        cal: f.cal,
                         w: [
                             [s * f.w[0][0], s * f.w[0][1]],
                             [s * f.w[1][0], s * f.w[1][1]],
@@ -1254,6 +1259,9 @@ pub struct Solution {
     pub sigma_loose: f64,
     /// How far the keyframe that moved most moved in each round (m).
     pub rounds: Vec<f64>,
+    /// Each lens's calibration as solved (empty unless asked for), and its covariance.
+    pub calib: Vec<[f64; CAL]>,
+    pub calib_cov: Option<Vec<Vec<f64>>>,
 }
 
 /// The tree-anchor pass: finds every sighting at the poses `start`, then (where [`drift`] says
@@ -1271,6 +1279,7 @@ pub fn solve(
     heights: &[graph::HeightMark],
     height_drift: bool,
     photos: &[Fit],
+    theta0: &[[f64; CAL]],
     cfg: &AnchorConfig,
     graph_cfg: &graph::GraphConfig,
 ) -> Solution {
@@ -1306,14 +1315,18 @@ pub fn solve(
     // the poses under one fixed set of sightings.
     let before = fits(groups, trees, radius, start, cfg);
     let drift = drift(&before, kfs, start, used, cfg);
-    let (poses, count, rounds) = if drift.run || (height_drift && cfg.gate != Gate::Never) {
-        // Photo bearings join the trunks' landmarks in the solve only: the drift check and
-        // the scores stay the LiDAR's.
-        let all = [before.as_slice(), photos].concat();
-        settle(&odo, start, edges, &all, used, heights, cfg, graph_cfg)
-    } else {
-        (start.to_vec(), 0, Vec::new())
-    };
+    let (poses, count, rounds, calib, calib_cov) =
+        if drift.run || (height_drift && cfg.gate != Gate::Never) {
+            // Photo bearings join the trunks' landmarks in the solve only: the drift check and
+            // the scores stay the LiDAR's.
+            let all = [before.as_slice(), photos].concat();
+            let s = settle_cal(
+                &odo, start, start, theta0, edges, &all, used, heights, cfg, graph_cfg,
+            );
+            (s.poses, s.landmarks, s.rounds, s.theta, s.cov)
+        } else {
+            (start.to_vec(), 0, Vec::new(), theta0.to_vec(), None)
+        };
     Solution {
         poses,
         drift,
@@ -1325,6 +1338,8 @@ pub fn solve(
         sigma: cfg.sigma_floor,
         sigma_loose: cfg.sigma_loose,
         rounds,
+        calib,
+        calib_cov,
     }
 }
 
@@ -1339,32 +1354,138 @@ pub struct Bearing {
     pub c: V3,
     pub az: f64,
     pub dist: f64,
+    /// The lens, an index into the names [`read_bearings_lenses`] gives.
+    pub lens: usize,
+    /// The camera and the body at the shutter time, where the file has them.
+    pub cam: Option<CamAt>,
+}
+
+/// A photo's camera as its job placed it, and the body's motion at its shutter time (`rescan
+/// bearings --traj`), all in the world of the job's path.
+#[derive(Clone, Copy, Debug)]
+pub struct CamAt {
+    /// The camera's rotation (camera to world).
+    pub r_wc: M3,
+    /// The measured ray to the trunk's axis, in the camera's frame.
+    pub m: V3,
+    /// The body's rotation (body to world).
+    pub r_wb: M3,
+    /// The body's angular rate in the world (rad/s) and the camera centre's velocity (m/s).
+    pub w: V3,
+    pub v: V3,
 }
 
 /// `bearings.tsv` of `rescan bearings` (columns t, frame, lens, tree, cx, cy, cz, az_rad,
 /// dist_m, ...).
 pub fn read_bearings(path: &Path) -> io::Result<Vec<Bearing>> {
-    let mut out = Vec::new();
-    for line in BufReader::new(File::open(path)?).lines().skip(1) {
+    Ok(read_bearings_lenses(path)?.0)
+}
+
+/// As [`read_bearings`], with the lenses' names (sorted; [`Bearing::lens`] indexes them) and,
+/// where the file has the columns (qx..qw, mx..mz, bqx..bqw, wx..wz, vx..vz), each photo's
+/// camera and body ([`CamAt`]).
+pub fn read_bearings_lenses(path: &Path) -> io::Result<(Vec<Bearing>, Vec<String>)> {
+    let mut lines = BufReader::new(File::open(path)?).lines();
+    let head: Vec<String> = match lines.next() {
+        Some(h) => h?.split('\t').map(str::to_owned).collect(),
+        None => return Ok((Vec::new(), Vec::new())),
+    };
+    let at = |n: &str| head.iter().position(|h| h == n);
+    let names = |ns: &[&str]| -> Option<Vec<usize>> { ns.iter().map(|n| at(n)).collect() };
+    let q_wc = names(&["qx", "qy", "qz", "qw"]);
+    let ray = names(&["mx", "my", "mz"]);
+    let q_wb = names(&["bqx", "bqy", "bqz", "bqw"]);
+    let rate = names(&["wx", "wy", "wz"]);
+    let vel = names(&["vx", "vy", "vz"]);
+    let mut rows = Vec::new();
+    for line in lines {
         let line = line?;
         let f: Vec<&str> = line.split('\t').collect();
         if f.len() < 9 {
             continue;
         }
-        let n = |i: usize| f[i].parse::<f64>().ok();
+        let n = |i: usize| f.get(i).and_then(|v| v.parse::<f64>().ok());
+        let vals = |c: &Option<Vec<usize>>| -> Option<Vec<f64>> {
+            c.as_ref()?
+                .iter()
+                .map(|&i| n(i).filter(|v| v.is_finite()))
+                .collect()
+        };
+        let cam = (|| {
+            let (q, m, b, w, v) = (
+                vals(&q_wc)?,
+                vals(&ray)?,
+                vals(&q_wb)?,
+                vals(&rate)?,
+                vals(&vel)?,
+            );
+            Some(CamAt {
+                r_wc: Pose::from_quat([0.0; 3], [q[0], q[1], q[2], q[3]]).r,
+                m: [m[0], m[1], m[2]],
+                r_wb: Pose::from_quat([0.0; 3], [b[0], b[1], b[2], b[3]]).r,
+                w: [w[0], w[1], w[2]],
+                v: [v[0], v[1], v[2]],
+            })
+        })();
         if let (Some(t), Ok(tree), Some(x), Some(y), Some(z), Some(az), Some(dist)) =
             (n(0), f[3].parse::<u32>(), n(4), n(5), n(6), n(7), n(8))
         {
-            out.push(Bearing {
-                t,
-                tree,
-                c: [x, y, z],
-                az,
-                dist,
-            });
+            rows.push((
+                f[2].to_owned(),
+                Bearing {
+                    t,
+                    tree,
+                    c: [x, y, z],
+                    az,
+                    dist,
+                    lens: 0,
+                    cam,
+                },
+            ));
         }
     }
-    Ok(out)
+    let mut lenses: Vec<String> = rows.iter().map(|(l, _)| l.clone()).collect();
+    lenses.sort();
+    lenses.dedup();
+    let out = rows
+        .into_iter()
+        .map(|(l, mut b)| {
+            b.lens = lenses.binary_search(&l).unwrap_or(0);
+            b
+        })
+        .collect();
+    Ok((out, lenses))
+}
+
+/// How a photo's bearing point moves with its lens's calibration θ ([`graph::CAL`], each the
+/// job's error: the mount's turn ε in the body's frame, the clock τ = the job's stamp less the
+/// true shutter time, the centre's shift δ in the body's frame): the true camera is
+/// R_true = Exp(Ω) R_job with Ω = −R_wb ε − ω τ, its bearing az + a · Ω for
+/// a = (−tan e · cos az, −tan e · sin az, 1) and e the measured ray's elevation, and its centre
+/// c − v τ − R_wb δ. The point on the true bearing at the tree's distance then lies n (g · θ)
+/// from the measured one, n the bearing's normal (anticlockwise); this gives g.
+pub fn bearing_row(az: f64, dist: f64, cam: &CamAt) -> [f64; CAL] {
+    let (ca, sa) = (az.cos(), az.sin());
+    let m = crate::math::apply(&cam.r_wc, cam.m);
+    let h = m[0].hypot(m[1]);
+    let tan_e = if h > 1e-9 { m[2] / h } else { 0.0 };
+    let a = [-tan_e * ca, -tan_e * sa, 1.0];
+    let n = [-sa, ca, 0.0];
+    let mut g = [0.0; CAL];
+    for j in 0..3 {
+        // ∂az/∂ε_j = −(a · R_wb e_j); ∂(n · c)/∂δ_j = −(n · R_wb e_j)
+        let (mut ar, mut nr) = (0.0, 0.0);
+        for i in 0..3 {
+            ar += a[i] * cam.r_wb[i][j];
+            nr += n[i] * cam.r_wb[i][j];
+        }
+        g[j] = -dist * ar;
+        g[4 + j] = -nr;
+    }
+    let aw: f64 = (0..3).map(|i| a[i] * cam.w[i]).sum();
+    let nv: f64 = (0..3).map(|i| n[i] * cam.v[i]).sum();
+    g[3] = -dist * aw - nv;
+    g
 }
 
 /// The photo bearings as sightings of their trunk's breast-height slice: the point on the
@@ -1379,6 +1500,7 @@ pub fn bearing_fits(
     start: &[Pose],
     trees: &[Tree],
     sigma: f64,
+    calib: bool,
 ) -> Vec<Fit> {
     let by_id: HashMap<u32, usize> = trees.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
     let slice = ((BELOW / SLICE) as usize).min(SLICES - 1);
@@ -1422,6 +1544,23 @@ pub fn bearing_fits(
         }
         let (nx, ny) = (n[0] / nn, n[1] / nn);
         let info = 1.0 / (b.dist * sigma).powi(2);
+        // With the calibration solved: the point moves across the bearing by g · θ, in the
+        // job's world, carried into the keyframe's frame as the point is.
+        let cal = match (calib, &b.cam) {
+            (true, Some(cam)) => {
+                let g = bearing_row(b.az, b.dist, cam);
+                let world = [g.map(|v| -sa * v), g.map(|v| ca * v), [0.0; CAL]];
+                let r = &path[k].r;
+                let mut d = [[0.0; CAL]; 3];
+                for (m, row) in d.iter_mut().enumerate() {
+                    for (p, v) in row.iter_mut().enumerate() {
+                        *v = (0..3).map(|i| r[i][m] * world[i][p]).sum();
+                    }
+                }
+                Some((b.lens, d))
+            }
+            _ => None,
+        };
         out.push(Fit {
             k,
             tree,
@@ -1438,6 +1577,7 @@ pub fn bearing_fits(
             arc: 0.0,
             rms: 0.0,
             photo: true,
+            cal,
         });
     }
     out
@@ -1461,6 +1601,59 @@ pub fn settle(
     settle_from(
         odo, start, start, edges, sightings, used, heights, cfg, graph_cfg,
     )
+}
+
+/// What [`settle_cal`] gives.
+pub struct Settled {
+    pub poses: Vec<Pose>,
+    pub landmarks: usize,
+    pub rounds: Vec<f64>,
+    pub theta: Vec<[f64; CAL]>,
+    pub cov: Option<Vec<Vec<f64>>>,
+}
+
+/// As [`settle_from`], with the lenses' calibration solved with the poses from `theta0` (empty:
+/// none), carried from round to round ([`graph::solve_cal`]).
+#[allow(clippy::too_many_arguments)]
+pub fn settle_cal(
+    odo: &[Pose],
+    start: &[Pose],
+    from: &[Pose],
+    theta0: &[[f64; CAL]],
+    edges: &[Edge],
+    sightings: &[Fit],
+    used: &dyn Fn(usize) -> bool,
+    heights: &[graph::HeightMark],
+    cfg: &AnchorConfig,
+    graph_cfg: &graph::GraphConfig,
+) -> Settled {
+    let mut poses = from.to_vec();
+    let mut theta = theta0.to_vec();
+    let (mut rounds, mut count, mut cov) = (Vec::new(), 0, None);
+    for _ in 0..cfg.rounds {
+        let marks = landmarks(sightings, &poses, start, used, cfg);
+        count = marks.len();
+        let next = graph::solve_cal(odo, &poses, &theta, edges, &marks, heights, graph_cfg);
+        let moved = poses
+            .iter()
+            .zip(&next.poses)
+            .map(|(a, b)| graph::apart(a, b))
+            .fold(0.0f64, f64::max);
+        poses = next.poses;
+        theta = next.theta;
+        cov = next.cov;
+        rounds.push(moved);
+        if moved < cfg.settle {
+            break;
+        }
+    }
+    Settled {
+        poses,
+        landmarks: count,
+        rounds,
+        theta,
+        cov,
+    }
 }
 
 /// As [`settle`], from the poses `from` (an earlier solve's) rather than `start`; the trunks are
@@ -1825,5 +2018,200 @@ mod tests {
         assert_eq!(index.ground([1.9, 1.0, 0.1]), Some(1));
         assert_eq!(index.ground([0.2, 0.0, 0.0]), None);
         assert_eq!(index.ground([0.0, -0.8, 1.0]), None);
+    }
+
+    use crate::math::{add, apply, cross, exp, mul, norm, scale, sub, transpose};
+
+    /// A camera on a moving body as a job with calibration errors `theta` ([`graph::CAL`])
+    /// places it: the body at `rb0`, `p0` at the true shutter time, turning at `w` (world) and
+    /// moving at `vb`; the lens's mount `mount`, `mt` (body). Returns the job's [`CamAt`] (the
+    /// true ray to `tree` in the camera's frame), its bearing to the tree and its centre.
+    #[allow(clippy::too_many_arguments)]
+    fn job_view(
+        rb0: M3,
+        p0: V3,
+        mount: M3,
+        mt: V3,
+        w: V3,
+        vb: V3,
+        theta: [f64; CAL],
+        tree: V3,
+    ) -> (CamAt, f64, V3) {
+        let (eps, tau, delta) = (
+            [theta[0], theta[1], theta[2]],
+            theta[3],
+            [theta[4], theta[5], theta[6]],
+        );
+        let (r_true, c_true) = (mul(&rb0, &mount), add(p0, apply(&rb0, mt)));
+        let to = sub(tree, c_true);
+        let m = apply(&transpose(&r_true), scale(to, 1.0 / norm(to)));
+        let rb = mul(&exp(scale(w, tau)), &rb0);
+        let pb = add(p0, scale(vb, tau));
+        let r_job = mul(&mul(&rb, &exp(eps)), &mount);
+        let c_job = add(pb, apply(&rb, add(mt, delta)));
+        let mw = apply(&r_job, m);
+        let v = add(vb, cross(w, sub(c_job, pb)));
+        let cam = CamAt {
+            r_wc: r_job,
+            m,
+            r_wb: rb,
+            w,
+            v,
+        };
+        (cam, mw[1].atan2(mw[0]), c_job)
+    }
+
+    /// The true trunk lies across the job's bearing by g · θ ([`bearing_row`]), to first order in
+    /// θ, for each part of the calibration and for all together.
+    #[test]
+    fn a_bearing_moves_with_the_calibration() {
+        let rb0 = mul(&exp([0.0, 0.0, 0.7]), &exp([0.17, -0.06, 0.0]));
+        let (p0, mt) = ([2.0, -1.0, 0.3], [0.03, 0.08, 0.18]);
+        let mount = exp([-1.4, 0.1, 0.2]);
+        let (w, vb) = ([0.05, -0.08, 0.35], [0.5, 0.2, 0.05]);
+        let tree = [2.0 + 4.5 * 0.7f64.cos() - 1.0, -1.0 + 4.5, -0.4];
+        let parts: [[f64; CAL]; 4] = [
+            [0.0, 0.0, 0.006, 0.0, 0.0, 0.0, 0.0],
+            [0.003, -0.004, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.03, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.02, -0.03, 0.04],
+        ];
+        let all: [f64; CAL] = std::array::from_fn(|p| parts.iter().map(|t| t[p]).sum());
+        for theta in parts.iter().chain([&all]) {
+            let err = |k: f64| {
+                let t = theta.map(|v| v * k);
+                let (cam, az, c) = job_view(rb0, p0, mount, mt, w, vb, t, tree);
+                let n = [-az.sin(), az.cos()];
+                let across = n[0] * (tree[0] - c[0]) + n[1] * (tree[1] - c[1]);
+                let dist = (tree[0] - c[0]).hypot(tree[1] - c[1]);
+                let g = bearing_row(az, dist, &cam);
+                let lin: f64 = (0..CAL).map(|p| g[p] * t[p]).sum();
+                (across, lin)
+            };
+            let (a1, l1) = err(1.0);
+            let (a2, l2) = err(0.5);
+            assert!(a1.abs() > 1e-3, "{theta:?}: {a1}");
+            assert!((a1 - l1).abs() < 0.03 * a1.abs(), "{theta:?}: {a1} {l1}");
+            // The error left is second order: halving θ quarters it.
+            let (e1, e2) = ((a1 - l1).abs(), (a2 - l2).abs());
+            assert!(e2 < 0.35 * e1 + 1e-9, "{theta:?}: {e1} {e2}");
+        }
+    }
+
+    /// A walk with two side-looking lenses whose job has each mount turned and the clock late:
+    /// trunks seen by the LiDAR and in the photos give back each lens's yaw and clock.
+    #[test]
+    fn the_solve_finds_each_lens_s_yaw_and_clock() {
+        let n = 40;
+        let truth: Vec<Pose> = (0..n)
+            .map(|k| {
+                let k = k as f64;
+                Pose {
+                    r: exp([0.0, 0.0, 0.25 * (0.7 * k).sin()]),
+                    t: [k, 0.3 * (0.5 * k).sin(), 0.0],
+                }
+            })
+            .collect();
+        let rate = |k: usize| [0.0, 0.0, 0.25 * 0.7 * (0.7 * k as f64).cos() * 0.8];
+        let mounts = [
+            exp([-std::f64::consts::FRAC_PI_2, 0.0, 0.0]),
+            exp([std::f64::consts::FRAC_PI_2, 0.0, 0.0]),
+        ];
+        let mt = [0.0, 0.0, 0.5];
+        let injected: [[f64; CAL]; 2] = [
+            [0.0, 0.0, 0.5f64.to_radians(), 0.03, 0.0, 0.0, 0.0],
+            [0.0, 0.0, -0.3f64.to_radians(), 0.03, 0.0, 0.0, 0.0],
+        ];
+        let sigma = 0.05f64.to_radians();
+        let mut landmarks = Vec::new();
+        for i in 0..14 {
+            let tree = [3.0 * i as f64, if i % 2 == 0 { 4.0 } else { -4.0 }, 1.3];
+            let mut obs = Vec::new();
+            for (k, p) in truth.iter().enumerate() {
+                let to = sub(tree, p.t);
+                if to[0].hypot(to[1]) > 9.0 {
+                    continue;
+                }
+                obs.push(PointObs {
+                    k,
+                    q: p.inv().apply(tree),
+                    w: [[1e3, 0.0], [0.0, 1e3]],
+                    cal: None,
+                });
+                for (l, mount) in mounts.iter().enumerate() {
+                    let axis = apply(&mul(&p.r, mount), [0.0, 0.0, 1.0]);
+                    if crate::math::dot(axis, scale(to, 1.0 / norm(to))) < 0.3 {
+                        continue;
+                    }
+                    let vb = apply(&p.r, [0.5, 0.0, 0.0]);
+                    let (cam, az, c) =
+                        job_view(p.r, p.t, *mount, mt, rate(k), vb, injected[l], tree);
+                    let dist = (tree[0] - c[0]).hypot(tree[1] - c[1]);
+                    let (ca, sa) = (az.cos(), az.sin());
+                    let at = [c[0] + dist * ca, c[1] + dist * sa, tree[2]];
+                    let g = bearing_row(az, dist, &cam);
+                    let world = [g.map(|v| -sa * v), g.map(|v| ca * v), [0.0; CAL]];
+                    let mut d = [[0.0; CAL]; 3];
+                    for (m, row) in d.iter_mut().enumerate() {
+                        for (q, v) in row.iter_mut().enumerate() {
+                            *v = (0..3).map(|j| p.r[j][m] * world[j][q]).sum();
+                        }
+                    }
+                    let info = 1.0 / (dist * sigma).powi(2);
+                    obs.push(PointObs {
+                        k,
+                        q: p.inv().apply(at),
+                        w: [
+                            [info * sa * sa, -info * sa * ca],
+                            [-info * sa * ca, info * ca * ca],
+                        ],
+                        cal: Some((l, d)),
+                    });
+                }
+            }
+            landmarks.push(Landmark {
+                obs,
+                prior: Some(([tree[0], tree[1]], 1.0 / 0.09)),
+            });
+        }
+        let mut cfg = graph::GraphConfig::default();
+        let deg = 1f64.to_radians();
+        cfg.cal_info = [1e12, 1e12, 1.0 / (deg * deg), 100.0, 1e12, 1e12, 1e12];
+        let edges = graph::odometry_edges(&truth, &cfg);
+        let s = graph::solve_cal(
+            &truth,
+            &truth,
+            &[[0.0; CAL]; 2],
+            &edges,
+            &landmarks,
+            &[],
+            &cfg,
+        );
+        for l in 0..2 {
+            let (yaw, clock) = (s.theta[l][2].to_degrees(), s.theta[l][3]);
+            let want = injected[l][2].to_degrees();
+            assert!(
+                (yaw - want).abs() < 0.02,
+                "lens {l}: yaw {yaw} against {want}"
+            );
+            assert!((clock - 0.03).abs() < 0.003, "lens {l}: clock {clock}");
+            let cov = s.cov.as_ref().unwrap();
+            let sd = cov[CAL * l + 2][CAL * l + 2].sqrt().to_degrees();
+            assert!(sd > 0.0 && sd < 0.05, "lens {l}: sd {sd}");
+        }
+        // Without the calibration solved the same sightings bend the path.
+        let x = graph::solve_with(&truth, &truth, &edges, &landmarks, &[], &cfg);
+        let bent = x
+            .iter()
+            .zip(&truth)
+            .map(|(a, b)| graph::apart(a, b))
+            .fold(0.0f64, f64::max);
+        let kept = s
+            .poses
+            .iter()
+            .zip(&truth)
+            .map(|(a, b)| graph::apart(a, b))
+            .fold(0.0f64, f64::max);
+        assert!(kept < 0.5 * bent, "solved {kept}, not solved {bent}");
     }
 }
