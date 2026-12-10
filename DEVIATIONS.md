@@ -38,7 +38,12 @@ These read the estimator's results and never feed back into it.
 
 ## Opt-in (off by default)
 
-None yet.
+- **The rerun stage of the refinement loop** (`lio-core/src/prior.rs`, `Lio::set_rerun`; UAV document 22). FAST-LIO run again over the same data with an earlier pass's corrected path and map:
+  - At the first frame ending at or after each keyframe's time, four rows join the scan's point-to-plane rows in the same iterated update: the levelled position (x, y, z) and the heading about the filter's gravity, from the corrected path interpolated to the frame's end, each whitened to the scans' `LASER_POINT_COV` by its sigma, with a Huber bound. Roll and pitch are left to gravity.
+  - Scan points look for their plane in a second, static ikd-tree of the corrected map first, and in FAST-LIO's own map only where that has too few neighbours within 2.24 m. The own map grows as before.
+  - Priors and map come in the levelled world; the filter carries them into its own world with the shortest rotation taking its gravity at initialisation onto −z, and `Lio::levelling` gives that rotation back to the driver.
+  - Without `set_rerun` nothing changes (the golden tests and a bit-for-bit rerun of the sim's front end check this).
+- **Per-frame residual statistics** in `FrameOutput` (`residual_mean`, `prior_map_features`, `prior`): outputs only.
 
 ## Implementation differences that do not change results
 
