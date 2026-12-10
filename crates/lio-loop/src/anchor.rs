@@ -872,6 +872,9 @@ pub struct Fit {
     pub inliers: usize,
     pub arc: f64,
     pub rms: f64,
+    /// A photo's bearing to the trunk's axis ([`bearing_fits`]), not a LiDAR sighting: it
+    /// holds the centre across the camera's line of sight only (`w` of rank one).
+    pub photo: bool,
 }
 
 /// Every sighting at the poses given: the trunk found in each keyframe's returns in each
@@ -952,6 +955,7 @@ pub fn fits(
                 inliers: found.on.len(),
                 arc: found.arc,
                 rms: found.rms,
+                photo: false,
             });
         }
         out
@@ -1004,7 +1008,7 @@ pub fn landmarks(
         }
     }
     let mut count: HashMap<usize, f64> = HashMap::new();
-    for f in kept.iter().flatten() {
+    for f in kept.iter().flatten().filter(|f| !f.photo) {
         *count.entry(f.k).or_default() += 1.0;
     }
     kept.iter()
@@ -1014,7 +1018,11 @@ pub fn landmarks(
             obs: list
                 .iter()
                 .map(|f| {
-                    let s = (cfg.keyframe_cap / count[&f.k]).min(1.0);
+                    let s = if f.photo {
+                        1.0
+                    } else {
+                        (cfg.keyframe_cap / count[&f.k]).min(1.0)
+                    };
                     PointObs {
                         k: f.k,
                         q: f.q,
@@ -1262,6 +1270,7 @@ pub fn solve(
     used: &dyn Fn(usize) -> bool,
     heights: &[graph::HeightMark],
     height_drift: bool,
+    photos: &[Fit],
     cfg: &AnchorConfig,
     graph_cfg: &graph::GraphConfig,
 ) -> Solution {
@@ -1298,7 +1307,10 @@ pub fn solve(
     let before = fits(groups, trees, radius, start, cfg);
     let drift = drift(&before, kfs, start, used, cfg);
     let (poses, count, rounds) = if drift.run || (height_drift && cfg.gate != Gate::Never) {
-        settle(&odo, start, edges, &before, used, heights, cfg, graph_cfg)
+        // Photo bearings join the trunks' landmarks in the solve only: the drift check and
+        // the scores stay the LiDAR's.
+        let all = [before.as_slice(), photos].concat();
+        settle(&odo, start, edges, &all, used, heights, cfg, graph_cfg)
     } else {
         (start.to_vec(), 0, Vec::new())
     };
@@ -1314,6 +1326,121 @@ pub fn solve(
         sigma_loose: cfg.sigma_loose,
         rounds,
     }
+}
+
+/// One photo's bearing to a trunk's axis (`rescan bearings`): the shutter time, the camera's
+/// centre and the horizontal bearing from it to the axis, measured between the trunk's two
+/// outline edges in the image (the radius cancels), in the world of the path the camera job
+/// was placed on; and the horizontal distance to the axis the tree table gives.
+#[derive(Clone, Copy, Debug)]
+pub struct Bearing {
+    pub t: f64,
+    pub tree: u32,
+    pub c: V3,
+    pub az: f64,
+    pub dist: f64,
+}
+
+/// `bearings.tsv` of `rescan bearings` (columns t, frame, lens, tree, cx, cy, cz, az_rad,
+/// dist_m, ...).
+pub fn read_bearings(path: &Path) -> io::Result<Vec<Bearing>> {
+    let mut out = Vec::new();
+    for line in BufReader::new(File::open(path)?).lines().skip(1) {
+        let line = line?;
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() < 9 {
+            continue;
+        }
+        let n = |i: usize| f[i].parse::<f64>().ok();
+        if let (Some(t), Ok(tree), Some(x), Some(y), Some(z), Some(az), Some(dist)) =
+            (n(0), f[3].parse::<u32>(), n(4), n(5), n(6), n(7), n(8))
+        {
+            out.push(Bearing {
+                t,
+                tree,
+                c: [x, y, z],
+                az,
+                dist,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// The photo bearings as sightings of their trunk's breast-height slice: the point on the
+/// measured bearing at the tree table's distance, carried into the frame of the keyframe
+/// nearest in time by `path` (the poses the camera job was placed on), with information
+/// 1/(distance × `sigma`)² across the bearing and none along it, turned into the world of
+/// `start` (the poses the solve starts from). Bearings of trees not in `trees` are dropped.
+pub fn bearing_fits(
+    bearings: &[Bearing],
+    kfs: &[Keyframe],
+    path: &[Pose],
+    start: &[Pose],
+    trees: &[Tree],
+    sigma: f64,
+) -> Vec<Fit> {
+    let by_id: HashMap<u32, usize> = trees.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
+    let slice = ((BELOW / SLICE) as usize).min(SLICES - 1);
+    let turn = |r: &Pose, v: V3| {
+        Pose {
+            r: r.r,
+            t: [0.0; 3],
+        }
+        .apply(v)
+    };
+    let back = |r: &Pose, v: V3| {
+        Pose {
+            r: r.r,
+            t: [0.0; 3],
+        }
+        .inv()
+        .apply(v)
+    };
+    let mut out = Vec::new();
+    for b in bearings {
+        let Some(&tree) = by_id.get(&b.tree) else {
+            continue;
+        };
+        let i = kfs.partition_point(|k| k.t < b.t);
+        let k = match (i.checked_sub(1), kfs.get(i)) {
+            (Some(a), Some(_)) if (b.t - kfs[a].t) <= (kfs[i].t - b.t) => a,
+            (Some(a), None) => a,
+            (_, Some(_)) => i,
+            (None, None) => continue,
+        };
+        let (ca, sa) = (b.az.cos(), b.az.sin());
+        let p = [b.c[0] + b.dist * ca, b.c[1] + b.dist * sa, trees[tree].z];
+        let q = path[k].inv().apply(p);
+        // The bearing's normal, through the keyframe's own frame into the start's world.
+        let n = turn(&start[k], back(&path[k], [-sa, ca, 0.0]));
+        let nn = n[0].hypot(n[1]);
+        let v = turn(&start[k], back(&path[k], [ca, sa, 0.0]));
+        let vn = v[0].hypot(v[1]);
+        if nn < 0.5 || vn < 0.5 || b.dist <= 0.0 {
+            continue;
+        }
+        let (nx, ny) = (n[0] / nn, n[1] / nn);
+        let info = 1.0 / (b.dist * sigma).powi(2);
+        out.push(Fit {
+            k,
+            tree,
+            slice,
+            q,
+            w: [
+                [info * nx * nx, info * nx * ny],
+                [info * ny * nx, info * ny * ny],
+            ],
+            view: [v[0] / vn, v[1] / vn],
+            range: b.dist,
+            straight: false,
+            inliers: 0,
+            arc: 0.0,
+            rms: 0.0,
+            photo: true,
+        });
+    }
+    out
 }
 
 /// The solve under a fixed set of sightings: the graph of `edges` from the poses `start`, with
@@ -1376,7 +1503,12 @@ pub const GROUND_LIFT: f64 = 0.04;
 /// lower envelope (returns above it are dropped and the plane fitted again), read at the
 /// trunk's centre: that keyframe's own sighting of the trunk's lowest slice where it has one,
 /// so that sideways drift on a slope does not turn into height, else where the tree was mapped.
-pub fn ground_fits(ground: &[Group], fits: &[Fit], trees: &[Tree], start: &[Pose]) -> Vec<GroundFit> {
+pub fn ground_fits(
+    ground: &[Group],
+    fits: &[Fit],
+    trees: &[Tree],
+    start: &[Pose],
+) -> Vec<GroundFit> {
     let mut centre: HashMap<(usize, usize), (usize, V3)> = HashMap::new();
     for f in fits {
         let e = centre.entry((f.k, f.tree)).or_insert((f.slice, f.q));
@@ -1405,7 +1537,10 @@ pub fn ground_fits(ground: &[Group], fits: &[Fit], trees: &[Tree], start: &[Pose
             })
             .collect();
         let n = p.len() as f64;
-        let (mx, my) = (p.iter().map(|v| v[0]).sum::<f64>() / n, p.iter().map(|v| v[1]).sum::<f64>() / n);
+        let (mx, my) = (
+            p.iter().map(|v| v[0]).sum::<f64>() / n,
+            p.iter().map(|v| v[1]).sum::<f64>() / n,
+        );
         let (mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0);
         for v in &p {
             sxx += (v[0] - mx).powi(2);
@@ -1435,7 +1570,12 @@ pub fn ground_fits(ground: &[Group], fits: &[Fit], trees: &[Tree], start: &[Pose
             plane = solve3(&h, &b)?;
             let res = |v: &V3| v[2] - (plane[0] + plane[1] * v[0] + plane[2] * v[1]);
             let next: Vec<bool> = p.iter().map(|v| res(v) <= GROUND_LIFT).collect();
-            let kept: Vec<f64> = p.iter().zip(&next).filter(|(_, k)| **k).map(|(v, _)| res(v)).collect();
+            let kept: Vec<f64> = p
+                .iter()
+                .zip(&next)
+                .filter(|(_, k)| **k)
+                .map(|(v, _)| res(v))
+                .collect();
             if kept.len() < GROUND_POINTS {
                 return None;
             }
@@ -1483,7 +1623,9 @@ pub fn height_check(
 ) -> HeightCheck {
     let mut by: BTreeMap<usize, Vec<(f64, f64)>> = BTreeMap::new();
     for g in gf.iter().filter(|g| pick(g.tree)) {
-        by.entry(g.tree).or_default().push((kfs[g.k].t, poses[g.k].apply(g.q)[2]));
+        by.entry(g.tree)
+            .or_default()
+            .push((kfs[g.k].t, poses[g.k].apply(g.q)[2]));
     }
     let (mut within, mut gaps) = (Vec::new(), Vec::new());
     let mut out = HeightCheck {
@@ -1547,7 +1689,13 @@ pub fn height_marks(
     by.into_values()
         .filter(|list| list.len() >= 2)
         .map(|list| {
-            let at = median(&mut list.iter().map(|g| start[g.k].apply(g.q)[2]).collect::<Vec<f64>>()).unwrap_or(0.0);
+            let at = median(
+                &mut list
+                    .iter()
+                    .map(|g| start[g.k].apply(g.q)[2])
+                    .collect::<Vec<f64>>(),
+            )
+            .unwrap_or(0.0);
             graph::HeightMark {
                 prior: Some((at, 1.0 / (cfg.hold * cfg.hold))),
                 obs: list
