@@ -23,6 +23,20 @@ pub struct MeasureGroup {
     pub imu: Vec<ImuMeasurement>,
 }
 
+/// How the IMU front end integrates between samples. The default is FAST-LIO's: one forward
+/// Euler step per IMU interval with the interval's mean reading.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Integration {
+    /// Not FAST-LIO when above 1: steps per IMU interval (and over the stretch from the last
+    /// sample to the frame's end), each with the readings linearly interpolated in time to its
+    /// ends, and a timeline pose at each step's end. Each step's process noise is the configured
+    /// one times `substeps`, so an interval's noise is FAST-LIO's (it adds `(G·dt)·Q·(G·dt)ᵀ` a
+    /// step). 0 and 1 are FAST-LIO.
+    pub substeps: usize,
+    /// Not FAST-LIO: each step is a midpoint step ([`crate::process::midpoint`]).
+    pub midpoint: bool,
+}
+
 /// The state at one IMU sample of a frame (`Pose6D`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TimelinePose {
@@ -49,6 +63,9 @@ pub struct Timeline {
     pub start_offset: f64,
     /// The frame's end (`end_state`'s time), in seconds since `lidar_beg_time`.
     pub end_offset: f64,
+    /// How the poses were integrated (one step between consecutive poses, and one from the last
+    /// pose to the end).
+    pub integration: Integration,
 }
 
 /// `Exp(ang_vel, dt)` from `include/so3_math.h`: Rodrigues' formula, identity
@@ -83,6 +100,9 @@ pub struct ImuProcess {
     angvel_last: Vec3,
     acc_s_last: Vec3,
     last_lidar_end_time: f64,
+    integration: Integration,
+    /// The first IMU sample after the frame's end, if the buffer holds one (sub-steps only).
+    next_imu: Option<ImuMeasurement>,
 }
 
 impl ImuProcess {
@@ -115,7 +135,20 @@ impl ImuProcess {
             angvel_last: Vec3::zeros(),
             acc_s_last: Vec3::zeros(),
             last_lidar_end_time: 0.0,
+            integration: Integration::default(),
+            next_imu: None,
         }
+    }
+
+    /// Sets how the IMU is integrated (default FAST-LIO's).
+    pub fn set_integration(&mut self, integration: Integration) {
+        self.integration = integration;
+    }
+
+    /// The first IMU sample after the next frame's end, which sub-steps interpolate the stretch
+    /// from the frame's last sample to its end towards. Without it the last reading is held.
+    pub fn set_next_imu(&mut self, next: Option<ImuMeasurement>) {
+        self.next_imu = next;
     }
 
     pub fn initialised(&self) -> bool {
@@ -152,6 +185,10 @@ impl ImuProcess {
 
     /// `UndistortPcl`.
     fn undistort(&mut self, meas: &MeasureGroup, kf: &mut Esekf) -> (Vec<Point>, Timeline) {
+        if self.integration.substeps > 1 {
+            return self.undistort_substeps(meas, kf);
+        }
+        let midpoint = self.integration.midpoint;
         let mut v_imu = Vec::with_capacity(meas.imu.len() + 1);
         v_imu.push(self.last_imu);
         v_imu.extend_from_slice(&meas.imu);
@@ -195,7 +232,7 @@ impl ImuProcess {
                 self.q[(6 + i, 6 + i)] = self.cov_bias_gyr[i];
                 self.q[(9 + i, 9 + i)] = self.cov_bias_acc[i];
             }
-            kf.predict(dt, &self.q, &input);
+            kf.predict_with(dt, &self.q, &input, midpoint);
 
             imu_state = kf.x;
             self.angvel_last = angvel_avr - imu_state.bg;
@@ -218,7 +255,7 @@ impl ImuProcess {
             -1.0
         };
         let dt = note * (pcl_end_time - imu_end_time);
-        kf.predict(dt, &self.q, &input);
+        kf.predict_with(dt, &self.q, &input, midpoint);
         imu_state = kf.x;
         self.last_imu = *meas.imu.last().unwrap();
         self.last_lidar_end_time = pcl_end_time;
@@ -232,8 +269,159 @@ impl ImuProcess {
                 end_state: imu_state,
                 start_offset,
                 end_offset: pcl_end_time - pcl_beg_time,
+                integration: self.integration,
             },
         )
+    }
+
+    /// [`Self::undistort`] with `substeps` steps per IMU interval. The readings are interpolated
+    /// linearly in time between the interval's samples (the first interval, cut at the previous
+    /// frame's end, too), each step takes the mean of its ends' readings, and its end becomes a
+    /// timeline pose. The stretch from the last sample to the frame's end is stepped the same way,
+    /// towards the next sample's reading (held if there is none), so the timeline ends at the
+    /// frame's end. Each step's process noise is the configured one times `substeps`.
+    fn undistort_substeps(
+        &mut self,
+        meas: &MeasureGroup,
+        kf: &mut Esekf,
+    ) -> (Vec<Point>, Timeline) {
+        let n = self.integration.substeps;
+        let mut v_imu = Vec::with_capacity(meas.imu.len() + 1);
+        v_imu.push(self.last_imu);
+        v_imu.extend_from_slice(&meas.imu);
+        let last = *v_imu.last().unwrap();
+        let pcl_beg_time = meas.lidar_beg_time;
+        let pcl_end_time = meas.lidar_end_time;
+
+        let mut pcl_out = meas.lidar.clone();
+        pcl_out.sort_by(|a, b| a.curvature.total_cmp(&b.curvature));
+
+        let start_offset = self.last_lidar_end_time - pcl_beg_time;
+        let imu_state = kf.x;
+        let mut poses = vec![TimelinePose {
+            offset_time: 0.0,
+            acc: self.acc_s_last,
+            gyr: self.angvel_last,
+            vel: imu_state.vel,
+            pos: imu_state.pos,
+            rot: imu_state.rot.to_matrix(),
+        }];
+        for i in 0..3 {
+            self.q[(i, i)] = self.cov_gyr[i];
+            self.q[(3 + i, 3 + i)] = self.cov_acc[i];
+            self.q[(6 + i, 6 + i)] = self.cov_bias_gyr[i];
+            self.q[(9 + i, 9 + i)] = self.cov_bias_acc[i];
+        }
+        let q = self.q * n as f64;
+        let scale = G_M_S2 / self.init.mean_acc().norm();
+        let mut input = Input::default();
+        let end = self.last_lidar_end_time;
+        for w in v_imu.windows(2) {
+            let (head, tail) = (&w[0], &w[1]);
+            if tail.t < end {
+                continue;
+            }
+            let from = if head.t < end { end } else { head.t };
+            self.steps(
+                kf,
+                &q,
+                scale,
+                &mut input,
+                &mut poses,
+                (head, tail),
+                (from, tail.t),
+                pcl_beg_time,
+            );
+        }
+        if pcl_end_time > last.t {
+            let next = self.next_imu.filter(|m| m.t > last.t).unwrap_or(last);
+            self.steps(
+                kf,
+                &q,
+                scale,
+                &mut input,
+                &mut poses,
+                (&last, &next),
+                (last.t, pcl_end_time),
+                pcl_beg_time,
+            );
+        } else if pcl_end_time < last.t {
+            // As FAST-LIO: |pcl_end - imu_end|, forward, with the last input.
+            kf.predict_with(
+                last.t - pcl_end_time,
+                &self.q,
+                &input,
+                self.integration.midpoint,
+            );
+        }
+        let imu_state = kf.x;
+        self.last_imu = *meas.imu.last().unwrap();
+        self.last_lidar_end_time = pcl_end_time;
+
+        compensate(&mut pcl_out, &poses, &imu_state);
+        (
+            pcl_out,
+            Timeline {
+                lidar_beg_time: pcl_beg_time,
+                poses,
+                end_state: imu_state,
+                start_offset,
+                end_offset: pcl_end_time - pcl_beg_time,
+                integration: self.integration,
+            },
+        )
+    }
+
+    /// `substeps` steps from `span.0` to `span.1`, the readings interpolated linearly in time
+    /// between the samples `pair`, a timeline pose at each step's end.
+    #[allow(clippy::too_many_arguments)]
+    fn steps(
+        &mut self,
+        kf: &mut Esekf,
+        q: &ProcessNoise,
+        scale: f64,
+        input: &mut Input,
+        poses: &mut Vec<TimelinePose>,
+        pair: (&ImuMeasurement, &ImuMeasurement),
+        span: (f64, f64),
+        pcl_beg_time: f64,
+    ) {
+        let n = self.integration.substeps;
+        let (a, b) = pair;
+        let reading = |t: f64| -> (Vec3, Vec3) {
+            if b.t > a.t {
+                let s = ((t - a.t) / (b.t - a.t)).clamp(0.0, 1.0);
+                (a.gyro + (b.gyro - a.gyro) * s, a.acc + (b.acc - a.acc) * s)
+            } else {
+                (b.gyro, b.acc)
+            }
+        };
+        let at = |j: usize| -> f64 {
+            if j == n {
+                span.1
+            } else {
+                span.0 + (span.1 - span.0) * j as f64 / n as f64
+            }
+        };
+        for j in 0..n {
+            let (t0, t1) = (at(j), at(j + 1));
+            let (g0, a0) = reading(t0);
+            let (g1, a1) = reading(t1);
+            input.gyro = (g0 + g1) * 0.5;
+            input.acc = (a0 + a1) * 0.5 * scale;
+            kf.predict_with(t1 - t0, q, input, self.integration.midpoint);
+            let x = kf.x;
+            self.angvel_last = input.gyro - x.bg;
+            self.acc_s_last = x.rot.rotate(&(input.acc - x.ba)) + x.grav.vec;
+            poses.push(TimelinePose {
+                offset_time: t1 - pcl_beg_time,
+                acc: self.acc_s_last,
+                gyr: self.angvel_last,
+                vel: x.vel,
+                pos: x.pos,
+                rot: x.rot.to_matrix(),
+            });
+        }
     }
 }
 
@@ -264,12 +452,21 @@ pub fn backward_timeline(tl: &Timeline, end: &State) -> Vec<TimelinePose> {
         })
         .collect();
     let (mut rot, mut vel, mut pos) = (end.rot, end.vel, end.pos);
-    // One backward step over `dt` with reading (w, a): the inverse of `oplus` with `get_f`.
+    let midpoint = tl.integration.midpoint;
+    // One backward step over `dt` with reading (w, a): the inverse of `oplus` with `get_f` (and
+    // `process::midpoint` for midpoint steps).
     let step =
         |rot: &mut so3::Quat, vel: &mut Vec3, pos: &mut Vec3, w: &Vec3, a: &Vec3, dt: f64| {
             *rot = *rot * so3::exp(&(*w - end.bg), -dt);
-            *vel -= (rot.rotate(&(*a - end.ba)) + g) * dt;
-            *pos -= *vel * dt;
+            if midpoint {
+                let mid = *rot * so3::exp(&(*w - end.bg), dt * 0.5);
+                let acc = mid.rotate(&(*a - end.ba)) + g;
+                *vel -= acc * dt;
+                *pos -= (*vel + acc * 0.5 * dt) * dt;
+            } else {
+                *vel -= (rot.rotate(&(*a - end.ba)) + g) * dt;
+                *pos -= *vel * dt;
+            }
         };
     let (w, a) = raw[n - 2];
     let dt = (tl.end_offset - tl.poses[n - 1].offset_time).abs();
@@ -424,8 +621,15 @@ mod tests {
     /// velocity difference times each point's time to the end.
     #[test]
     fn backward_timeline_inverts_the_propagation() {
+        for (substeps, midpoint) in [(0, false), (1, true), (4, false), (4, true)] {
+            backward_timeline_inverts(Integration { substeps, midpoint });
+        }
+    }
+
+    fn backward_timeline_inverts(integration: Integration) {
         let mut rng = Rng(0x1234_5678_9abc_def1);
         let mut imu = ImuProcess::new(Vec3::zeros(), Mat3::identity(), 0.1, 0.1, 1e-4, 1e-4);
+        imu.set_integration(integration);
         imu.imu_need_init = false;
         imu.last_lidar_end_time = 9.999_997;
         imu.last_imu = ImuMeasurement {
@@ -496,6 +700,65 @@ mod tests {
             );
             assert!((got - want).norm() < 1e-4, "{got:?} vs {want:?}");
         }
+    }
+
+    /// Hovering while turning at 1 rad/s about a level axis: the true velocity stays zero. FAST-LIO's
+    /// forward Euler turns the specific force by each interval's starting attitude, so the
+    /// velocity drifts by about ½·ω·g·dt per second of turning; sub-steps divide that by their
+    /// number and midpoint steps remove it to second order.
+    #[test]
+    fn substeps_and_midpoint_cut_the_euler_velocity_error() {
+        let omega = Vec3::new(1.0, 0.0, 0.0);
+        let g = Vec3::new(0.0, 0.0, -1.0);
+        let run = |integration: Integration| -> f64 {
+            let mut imu = ImuProcess::new(Vec3::zeros(), Mat3::identity(), 0.1, 0.1, 1e-4, 1e-4);
+            imu.set_integration(integration);
+            imu.imu_need_init = false;
+            let mut kf = Esekf::default();
+            kf.x.grav = crate::s2::S2::new(&g);
+            let f = kf.x.grav.vec * -1.0;
+            let reading = |t: f64| ImuMeasurement {
+                t,
+                acc: so3::exp(&omega, t).conjugate().rotate(&f) / G_M_S2,
+                gyro: omega,
+            };
+            imu.last_imu = reading(0.0);
+            let mut t_end = 0.0;
+            for frame in 0..5 {
+                let beg = f64::from(frame) * 0.1;
+                t_end = beg + 0.1;
+                let meas = MeasureGroup {
+                    lidar_beg_time: beg,
+                    lidar_end_time: t_end,
+                    lidar: vec![Point::new(1.0, 0.0, 0.0)],
+                    imu: (1..=20)
+                        .map(|k| reading(beg + f64::from(k) * 0.005))
+                        .collect(),
+                };
+                imu.set_next_imu(Some(reading(t_end + 0.005)));
+                imu.undistort(&meas, &mut kf);
+            }
+            assert!(
+                (kf.x.rot.to_matrix() - so3::exp(&omega, t_end).to_matrix())
+                    .trace()
+                    .abs()
+                    < 1e-9
+            );
+            kf.x.vel.norm()
+        };
+        let euler = run(Integration::default());
+        let sub10 = run(Integration {
+            substeps: 10,
+            midpoint: false,
+        });
+        let mid = run(Integration {
+            substeps: 0,
+            midpoint: true,
+        });
+        // ½·1 rad/s·9.809 m/s²·5 ms·0.5 s = 12 mm/s.
+        assert!((euler - 0.0123).abs() < 0.001, "euler {euler}");
+        assert!((sub10 * 10.0 - euler).abs() < 0.001, "10 sub-steps {sub10}");
+        assert!(mid < 1e-4, "midpoint {mid}");
     }
 
     #[test]

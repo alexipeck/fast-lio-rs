@@ -34,7 +34,16 @@ fn rows3<const C: usize>(m: &Mat<24, C>, at: usize) -> Mat<3, C> {
 impl Esekf {
     /// Propagates the state and covariance over `dt` with one IMU input.
     pub fn predict(&mut self, dt: f64, q: &ProcessNoise, input: &Input) {
-        let f = process::get_f(&self.x, input);
+        self.predict_with(dt, q, input, false);
+    }
+
+    /// [`Self::predict`], or with `midpoint` the state moved by a midpoint step
+    /// ([`process::midpoint`]) instead of forward Euler. The covariance is propagated the same way.
+    pub fn predict_with(&mut self, dt: f64, q: &ProcessNoise, input: &Input, midpoint: bool) {
+        let mut f = process::get_f(&self.x, input);
+        if midpoint {
+            process::midpoint(&self.x, input, dt, &mut f);
+        }
         let f_x = process::df_dx(&self.x, input);
         let f_w = process::df_dw(&self.x, input);
         let x_before = self.x;
