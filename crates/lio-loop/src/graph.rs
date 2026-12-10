@@ -38,6 +38,54 @@ pub struct Landmark {
 
 pub type M2 = [[f64; 2]; 2];
 
+/// One keyframe's sighting of a height landmark: a point `q` in the keyframe's frame whose
+/// height in the world is the landmark's, with information `w` (1/m²).
+#[derive(Clone, Copy, Debug)]
+pub struct HeightObs {
+    pub k: usize,
+    pub q: V3,
+    pub w: f64,
+}
+
+/// A height that stands still (the ground at a trunk), seen from several keyframes. As a
+/// [`Landmark`], the height itself is found with the path; `prior` holds it loosely.
+#[derive(Clone, Debug, Default)]
+pub struct HeightMark {
+    pub obs: Vec<HeightObs>,
+    pub prior: Option<(f64, f64)>,
+}
+
+/// Where a height landmark stands by its sightings at the poses `x` (a robust weighted mean),
+/// each sighting's height and the weight each was given.
+pub fn height_centre(lm: &HeightMark, x: &[Pose], cfg: &GraphConfig) -> Option<(f64, Vec<f64>, Vec<f64>)> {
+    if lm.obs.len() < 2 {
+        return None;
+    }
+    let z: Vec<f64> = lm.obs.iter().map(|o| x[o.k].apply(o.q)[2]).collect();
+    let mut v = z.clone();
+    v.sort_by(f64::total_cmp);
+    let mut c = v[v.len() / 2];
+    let mut wt = vec![0.0; z.len()];
+    for _ in 0..6 {
+        let (mut s, mut b) = (0.0, 0.0);
+        for (i, o) in lm.obs.iter().enumerate() {
+            let m = (z[i] - c).abs() * o.w.sqrt();
+            wt[i] = if m <= cfg.point_huber { 1.0 } else { cfg.point_huber / m };
+            s += wt[i] * o.w;
+            b += wt[i] * o.w * z[i];
+        }
+        if let Some((at, info)) = lm.prior {
+            s += info;
+            b += info * at;
+        }
+        if s <= 0.0 {
+            return None;
+        }
+        c = b / s;
+    }
+    Some((c, z, wt))
+}
+
 pub fn inv2(m: &M2) -> Option<M2> {
     let d = m[0][0] * m[1][1] - m[0][1] * m[1][0];
     (d.abs() > 1e-300 && d.is_finite())
@@ -318,7 +366,32 @@ pub fn cost(
     landmarks: &[Landmark],
     cfg: &GraphConfig,
 ) -> f64 {
+    cost_with(odo, x, edges, landmarks, &[], cfg)
+}
+
+/// As [`cost`], with height landmarks.
+pub fn cost_with(
+    odo: &[Pose],
+    x: &[Pose],
+    edges: &[Edge],
+    landmarks: &[Landmark],
+    heights: &[HeightMark],
+    cfg: &GraphConfig,
+) -> f64 {
     let mut s: f64 = edges.iter().map(|e| chi2(e, x)).sum();
+    for lm in heights {
+        let Some((c, z, _)) = height_centre(lm, x, cfg) else {
+            continue;
+        };
+        if let Some((at, info)) = lm.prior {
+            s += info * (c - at).powi(2);
+        }
+        let k = cfg.point_huber;
+        for (o, z) in lm.obs.iter().zip(&z) {
+            let m2 = o.w * (z - c).powi(2);
+            s += if m2 <= k * k { m2 } else { 2.0 * k * m2.sqrt() - k * k };
+        }
+    }
     let level = 1.0 / (cfg.level * cfg.level);
     for k in 1..x.len() {
         let d: V3 = log(&mul(&x[k].r, &transpose(&odo[k].r)));
@@ -362,6 +435,19 @@ pub fn solve_from(
     landmarks: &[Landmark],
     cfg: &GraphConfig,
 ) -> Vec<Pose> {
+    solve_with(odo, start, edges, landmarks, &[], cfg)
+}
+
+/// As [`solve_from`], with height landmarks too ([`HeightMark`]): each holds the world height
+/// of a point seen from several keyframes to one value.
+pub fn solve_with(
+    odo: &[Pose],
+    start: &[Pose],
+    edges: &[Edge],
+    landmarks: &[Landmark],
+    heights: &[HeightMark],
+    cfg: &GraphConfig,
+) -> Vec<Pose> {
     let n = odo.len();
     let mut x = start.to_vec();
     let mut least: Vec<usize> = (0..n).collect();
@@ -370,6 +456,13 @@ pub fn solve_from(
         least[hi] = least[hi].min(lo);
     }
     for lm in landmarks {
+        if let Some(lo) = lm.obs.iter().map(|o| o.k).min() {
+            for o in &lm.obs {
+                least[o.k] = least[o.k].min(lo);
+            }
+        }
+    }
+    for lm in heights {
         if let Some(lo) = lm.obs.iter().map(|o| o.k).min() {
             for o in &lm.obs {
                 least[o.k] = least[o.k].min(lo);
@@ -497,6 +590,60 @@ pub fn solve_from(
                 }
             }
         }
+        for lm in heights {
+            let Some((c, z, wt)) = height_centre(lm, &x, cfg) else {
+                continue;
+            };
+            // Each sighting's Jacobian row (1×6), the same row times its weighted information,
+            // and the residual; the height is eliminated as a landmark's place is.
+            let mut s = 0.0;
+            let mut rows: Vec<(usize, [f64; 6], [f64; 6], f64)> = Vec::new();
+            for (i, o) in lm.obs.iter().enumerate() {
+                if wt[i] <= 0.0 {
+                    continue;
+                }
+                let r = &x[o.k].r;
+                let rq = mul(r, &hat(o.q));
+                let mut a = [0.0; 6];
+                for col in 0..3 {
+                    a[col] = -rq[2][col];
+                    a[col + 3] = r[2][col];
+                }
+                let w = wt[i] * o.w;
+                s += w;
+                rows.push((o.k, a, a.map(|v| w * v), z[i] - c));
+            }
+            if let Some((_, info)) = lm.prior {
+                s += info;
+            }
+            if s <= 0.0 {
+                continue;
+            }
+            for (ki, ai, bi, ri) in &rows {
+                for a in 0..6 {
+                    g[6 * ki + a] += bi[a] * ri;
+                }
+                let mut own = [[0.0; 6]; 6];
+                for a in 0..6 {
+                    for b in 0..6 {
+                        own[a][b] = ai[a] * bi[b];
+                    }
+                }
+                add(&mut h, *ki, *ki, &own);
+                for (kj, _, bj, _) in &rows {
+                    if kj > ki {
+                        continue;
+                    }
+                    let mut m = [[0.0; 6]; 6];
+                    for a in 0..6 {
+                        for b in 0..6 {
+                            m[a][b] = -bi[a] * bj[b] / s;
+                        }
+                    }
+                    add(&mut h, *ki, *kj, &m);
+                }
+            }
+        }
         for a in 0..6 {
             *h.at(a, a) += 1e12;
         }
@@ -505,7 +652,7 @@ pub fn solve_from(
         }
         // Levenberg-Marquardt: a step is taken only if it lowers the cost; if it does not,
         // the diagonal is raised and the step tried again, shorter.
-        let before = cost(odo, &x, edges, landmarks, cfg);
+        let before = cost_with(odo, &x, edges, landmarks, heights, cfg);
         let mut biggest = 0.0f64;
         let mut taken = false;
         while damping < 1e8 {
@@ -528,7 +675,7 @@ pub fn solve_from(
                 y[k].t = crate::math::add(y[k].t, apply(&y[k].r, v));
                 y[k].r = mul(&y[k].r, &exp(w));
             }
-            if cost(odo, &y, edges, landmarks, cfg) <= before {
+            if cost_with(odo, &y, edges, landmarks, heights, cfg) <= before {
                 biggest = d.iter().fold(0.0f64, |m, v| m.max(v.abs()));
                 x = y;
                 damping /= 5.0;
@@ -596,6 +743,39 @@ mod tests {
             apart(&x[40], &truth[40])
         );
         assert!(apart(&x[20], &truth[20]) < 0.03);
+    }
+
+    /// Out along a line and back with an odometry that climbs: the ground seen on both legs
+    /// brings the way back down to the way out's height, and leaves the way across alone.
+    #[test]
+    fn height_landmarks_pull_the_height() {
+        let step = Pose { r: I3, t: [1.0, 0.0, 0.0] };
+        let turn = Pose { r: exp([0.0, 0.0, std::f64::consts::PI]), t: [0.0, 0.5, 0.0] };
+        let climb = Pose { r: I3, t: [0.0, 0.0, 0.01] };
+        let (mut truth, mut odo) = (vec![Pose::IDENTITY], vec![Pose::IDENTITY]);
+        for k in 0..40 {
+            let s = if k == 19 { turn } else { step };
+            truth.push(truth[k].mul(&s));
+            odo.push(odo[k].mul(&s).mul(&climb));
+        }
+        let cfg = GraphConfig::default();
+        let edges = odometry_edges(&odo, &cfg);
+        // The ground at x = 2, 4, …, 18 (height 0), seen from the keyframes within 3 m on each leg.
+        let mut heights = Vec::new();
+        for g in (2..19).step_by(2) {
+            let at = [g as f64, 0.2, -1.5];
+            let obs: Vec<HeightObs> = (0..truth.len())
+                .filter(|&k| (truth[k].t[0] - at[0]).abs() <= 3.0)
+                .map(|k| HeightObs { k, q: truth[k].inv().apply(at), w: 1.0 / 0.01f64.powi(2) })
+                .collect();
+            heights.push(HeightMark { obs, prior: None });
+        }
+        let x = solve_with(&odo, &odo, &edges, &[], &heights, &cfg);
+        let dz = |p: &[Pose], k: usize| (p[k].t[2] - truth[k].t[2]).abs();
+        assert!(dz(&odo, 38) > 0.3, "{}", dz(&odo, 38));
+        assert!(dz(&x, 38) < 0.03, "{}", dz(&x, 38));
+        let side = |p: &[Pose], k: usize| (p[k].t[1] - truth[k].t[1]).abs();
+        assert!(side(&x, 38) < 0.01, "{}", side(&x, 38));
     }
 
     /// Out along a line and back with a drifting odometry and no redetection: trees seen on

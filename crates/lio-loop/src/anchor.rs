@@ -123,7 +123,7 @@ impl TreeIndex {
     pub fn new(trees: Vec<Tree>, reach: f64) -> TreeIndex {
         let mut cells: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
         for (i, t) in trees.iter().enumerate() {
-            let r = t.dbh / 2.0 + reach;
+            let r = t.dbh / 2.0 + reach.max(GROUND_OUT);
             let cell = |v: f64| (v / INDEX_CELL).floor() as i32;
             for cx in cell(t.x - r)..=cell(t.x + r) {
                 for cy in cell(t.y - r)..=cell(t.y + r) {
@@ -158,7 +158,33 @@ impl TreeIndex {
         }
         best.map(|(_, i)| i)
     }
+
+    /// The tree whose ground `p` is (the first pass's world): between [`GROUND_IN`] and
+    /// [`GROUND_OUT`] from the trunk's surface, from [`GROUND_BELOW`] to [`GROUND_ABOVE`] below
+    /// breast height (wide, for the height drift allowed for). Of several, the nearest trunk.
+    pub fn ground(&self, p: V3) -> Option<u32> {
+        let cell = |v: f64| (v / INDEX_CELL).floor() as i32;
+        let mut best: Option<(f64, u32)> = None;
+        for &i in self.cells.get(&(cell(p[0]), cell(p[1])))? {
+            let t = &self.trees[i as usize];
+            if p[2] < t.z - GROUND_BELOW || p[2] > t.z - GROUND_ABOVE {
+                continue;
+            }
+            let d = (p[0] - t.x).hypot(p[1] - t.y) - t.dbh / 2.0;
+            if (GROUND_IN..=GROUND_OUT).contains(&d) && best.is_none_or(|(b, _)| d < b) {
+                best = Some((d, i));
+            }
+        }
+        best.map(|(_, i)| i)
+    }
 }
+
+/// The ground around a trunk: this far from its surface (m),
+pub const GROUND_IN: f64 = 0.3;
+pub const GROUND_OUT: f64 = 1.5;
+/// and this far below its breast-height point (the ground is 1.3 m below it).
+pub const GROUND_BELOW: f64 = 2.4;
+pub const GROUND_ABOVE: f64 = 0.6;
 
 pub const TRUNK_MAGIC: &[u8; 8] = b"LIOTRNK1";
 
@@ -1234,6 +1260,8 @@ pub fn solve(
     trees: &[Tree],
     radius: &[[f64; SLICES]],
     used: &dyn Fn(usize) -> bool,
+    heights: &[graph::HeightMark],
+    height_drift: bool,
     cfg: &AnchorConfig,
     graph_cfg: &graph::GraphConfig,
 ) -> Solution {
@@ -1269,8 +1297,8 @@ pub fn solve(
     // the poses under one fixed set of sightings.
     let before = fits(groups, trees, radius, start, cfg);
     let drift = drift(&before, kfs, start, used, cfg);
-    let (poses, count, rounds) = if drift.run {
-        settle(&odo, start, edges, &before, used, cfg, graph_cfg)
+    let (poses, count, rounds) = if drift.run || (height_drift && cfg.gate != Gate::Never) {
+        settle(&odo, start, edges, &before, used, heights, cfg, graph_cfg)
     } else {
         (start.to_vec(), 0, Vec::new())
     };
@@ -1299,6 +1327,7 @@ pub fn settle(
     edges: &[Edge],
     sightings: &[Fit],
     used: &dyn Fn(usize) -> bool,
+    heights: &[graph::HeightMark],
     cfg: &AnchorConfig,
     graph_cfg: &graph::GraphConfig,
 ) -> (Vec<Pose>, usize, Vec<f64>) {
@@ -1307,7 +1336,7 @@ pub fn settle(
     for _ in 0..cfg.rounds {
         let marks = landmarks(sightings, &poses, start, used, cfg);
         count = marks.len();
-        let next = graph::solve_from(odo, &poses, edges, &marks, graph_cfg);
+        let next = graph::solve_with(odo, &poses, edges, &marks, heights, graph_cfg);
         let moved = poses
             .iter()
             .zip(&next)
@@ -1320,6 +1349,218 @@ pub fn settle(
         }
     }
     (poses, count, rounds)
+}
+
+/// One keyframe's sighting of the ground at a trunk: the ground under the trunk's centre, in
+/// the keyframe's frame. Like a trunk sighting it is found once, at the first pass's poses, and
+/// does not depend on where the keyframe is put.
+#[derive(Clone, Copy, Debug)]
+pub struct GroundFit {
+    pub k: usize,
+    pub tree: usize,
+    pub q: V3,
+    pub points: usize,
+    /// The returns on the ground's lower envelope, their RMS about it (m).
+    pub rms: f64,
+}
+
+/// A ground sighting needs this many returns, spread at least this far (m, the smaller
+/// standard deviation across the ground) round the trunk.
+pub const GROUND_POINTS: usize = 30;
+pub const GROUND_SPREAD: f64 = 0.2;
+/// Returns more than this above the fitted ground are brush, litter or the trunk's foot (m).
+pub const GROUND_LIFT: f64 = 0.04;
+
+/// The ground under each trunk, by keyframe ([`GroundFit`]). `ground` holds each keyframe's
+/// returns round each trunk ([`group`] of `ground.bin`). The ground is a plane fitted to their
+/// lower envelope (returns above it are dropped and the plane fitted again), read at the
+/// trunk's centre: that keyframe's own sighting of the trunk's lowest slice where it has one,
+/// so that sideways drift on a slope does not turn into height, else where the tree was mapped.
+pub fn ground_fits(ground: &[Group], fits: &[Fit], trees: &[Tree], start: &[Pose]) -> Vec<GroundFit> {
+    let mut centre: HashMap<(usize, usize), (usize, V3)> = HashMap::new();
+    for f in fits {
+        let e = centre.entry((f.k, f.tree)).or_insert((f.slice, f.q));
+        if f.slice < e.0 {
+            *e = (f.slice, f.q);
+        }
+    }
+    let one = |g: &Group| -> Option<GroundFit> {
+        if g.points.len() < GROUND_POINTS {
+            return None;
+        }
+        let pose = &start[g.k];
+        let c = match centre.get(&(g.k, g.tree)) {
+            Some((_, q)) => {
+                let w = pose.apply(*q);
+                [w[0], w[1]]
+            }
+            None => [trees[g.tree].x, trees[g.tree].y],
+        };
+        let p: Vec<V3> = g
+            .points
+            .iter()
+            .map(|q| {
+                let w = pose.apply([f64::from(q[0]), f64::from(q[1]), f64::from(q[2])]);
+                [w[0] - c[0], w[1] - c[1], w[2]]
+            })
+            .collect();
+        let n = p.len() as f64;
+        let (mx, my) = (p.iter().map(|v| v[0]).sum::<f64>() / n, p.iter().map(|v| v[1]).sum::<f64>() / n);
+        let (mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0);
+        for v in &p {
+            sxx += (v[0] - mx).powi(2);
+            syy += (v[1] - my).powi(2);
+            sxy += (v[0] - mx) * (v[1] - my);
+        }
+        let (sxx, syy, sxy) = (sxx / n, syy / n, sxy / n);
+        let least = 0.5 * (sxx + syy) - (0.25 * (sxx - syy).powi(2) + sxy * sxy).sqrt();
+        if least.max(0.0).sqrt() < GROUND_SPREAD {
+            return None;
+        }
+        let mut keep: Vec<bool> = vec![true; p.len()];
+        let mut plane = [0.0; 3];
+        let mut rms = 0.0;
+        for _ in 0..8 {
+            let mut h = [[0.0; 3]; 3];
+            let mut b = [0.0; 3];
+            for (v, _) in p.iter().zip(&keep).filter(|(_, k)| **k) {
+                let row = [1.0, v[0], v[1]];
+                for i in 0..3 {
+                    b[i] += row[i] * v[2];
+                    for j in 0..3 {
+                        h[i][j] += row[i] * row[j];
+                    }
+                }
+            }
+            plane = solve3(&h, &b)?;
+            let res = |v: &V3| v[2] - (plane[0] + plane[1] * v[0] + plane[2] * v[1]);
+            let next: Vec<bool> = p.iter().map(|v| res(v) <= GROUND_LIFT).collect();
+            let kept: Vec<f64> = p.iter().zip(&next).filter(|(_, k)| **k).map(|(v, _)| res(v)).collect();
+            if kept.len() < GROUND_POINTS {
+                return None;
+            }
+            rms = (kept.iter().map(|r| r * r).sum::<f64>() / kept.len() as f64).sqrt();
+            if next == keep {
+                break;
+            }
+            keep = next;
+        }
+        Some(GroundFit {
+            k: g.k,
+            tree: g.tree,
+            q: pose.inv().apply([c[0], c[1], plane[0]]),
+            points: keep.iter().filter(|k| **k).count(),
+            rms,
+        })
+    };
+    in_parallel(ground, one).into_iter().flatten().collect()
+}
+
+/// How the ground under the trunks agrees with itself at `poses`: the passes over each tree
+/// (split where `pass_gap` passes without a sighting), each pass's median height.
+#[derive(Clone, Debug, Default)]
+pub struct HeightCheck {
+    pub sightings: usize,
+    pub trees: usize,
+    /// Trees seen on two passes or more.
+    pub trees_passes: usize,
+    /// A sighting's distance from its pass's median (m, median): the noise of one sighting.
+    pub within: f64,
+    /// Two passes' medians apart (m, median, 90 %), over this many pairs of passes.
+    pub gap: f64,
+    pub gap90: f64,
+    pub pairs: usize,
+    /// Whether the height drift is worth a solve: `gap` over `gate_factor` × `within`.
+    pub run: bool,
+}
+
+pub fn height_check(
+    gf: &[GroundFit],
+    kfs: &[Keyframe],
+    poses: &[Pose],
+    pick: &dyn Fn(usize) -> bool,
+    cfg: &AnchorConfig,
+) -> HeightCheck {
+    let mut by: BTreeMap<usize, Vec<(f64, f64)>> = BTreeMap::new();
+    for g in gf.iter().filter(|g| pick(g.tree)) {
+        by.entry(g.tree).or_default().push((kfs[g.k].t, poses[g.k].apply(g.q)[2]));
+    }
+    let (mut within, mut gaps) = (Vec::new(), Vec::new());
+    let mut out = HeightCheck {
+        sightings: by.values().map(Vec::len).sum(),
+        trees: by.len(),
+        ..HeightCheck::default()
+    };
+    for list in by.values_mut() {
+        list.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut passes: Vec<Vec<f64>> = vec![vec![list[0].1]];
+        for w in list.windows(2) {
+            if w[1].0 - w[0].0 > cfg.pass_gap {
+                passes.push(Vec::new());
+            }
+            passes.last_mut().unwrap().push(w[1].1);
+        }
+        let mids: Vec<f64> = passes
+            .iter_mut()
+            .map(|p| {
+                let m = median(&mut p.clone()).unwrap_or(0.0);
+                within.extend(p.iter().map(|z| (z - m).abs()));
+                m
+            })
+            .collect();
+        if mids.len() > 1 {
+            out.trees_passes += 1;
+        }
+        for i in 0..mids.len() {
+            for j in i + 1..mids.len() {
+                gaps.push((mids[i] - mids[j]).abs());
+            }
+        }
+    }
+    out.within = median(&mut within).unwrap_or(0.0);
+    out.pairs = gaps.len();
+    gaps.sort_by(f64::total_cmp);
+    if !gaps.is_empty() {
+        out.gap = gaps[gaps.len() / 2];
+        out.gap90 = gaps[((gaps.len() - 1) as f64 * 0.9).round() as usize];
+    }
+    out.run = out.pairs >= cfg.gate_pairs && out.gap > cfg.gate_factor * out.within;
+    out
+}
+
+/// The height landmarks: the ground under each tree for which `used` holds, seen from two
+/// keyframes or more, each sighting trusted to `sigma` (m), a keyframe's sightings counting as
+/// at most `keyframe_cap`, each height held to where `start` puts it by `hold`.
+pub fn height_marks(
+    gf: &[GroundFit],
+    start: &[Pose],
+    used: &dyn Fn(usize) -> bool,
+    sigma: f64,
+    cfg: &AnchorConfig,
+) -> Vec<graph::HeightMark> {
+    let mut by: BTreeMap<usize, Vec<&GroundFit>> = BTreeMap::new();
+    let mut count: HashMap<usize, f64> = HashMap::new();
+    for g in gf.iter().filter(|g| used(g.tree)) {
+        by.entry(g.tree).or_default().push(g);
+        *count.entry(g.k).or_default() += 1.0;
+    }
+    by.into_values()
+        .filter(|list| list.len() >= 2)
+        .map(|list| {
+            let at = median(&mut list.iter().map(|g| start[g.k].apply(g.q)[2]).collect::<Vec<f64>>()).unwrap_or(0.0);
+            graph::HeightMark {
+                prior: Some((at, 1.0 / (cfg.hold * cfg.hold))),
+                obs: list
+                    .iter()
+                    .map(|g| graph::HeightObs {
+                        k: g.k,
+                        q: g.q,
+                        w: (cfg.keyframe_cap / count[&g.k]).min(1.0) / (sigma * sigma),
+                    })
+                    .collect(),
+            }
+        })
+        .collect()
 }
 
 /// A plain table of the sightings, for figures: tree, slice, keyframe, time, the centre at
@@ -1411,5 +1652,9 @@ mod tests {
         assert_eq!(index.nearest([1.5, 0.0, 2.0]), Some(1));
         assert_eq!(index.nearest([0.3, 0.1, 4.0]), None);
         assert_eq!(index.nearest([0.9, 0.9, 1.0]), None);
+        assert_eq!(index.ground([0.0, -0.8, 0.0]), Some(0));
+        assert_eq!(index.ground([1.9, 1.0, 0.1]), Some(1));
+        assert_eq!(index.ground([0.2, 0.0, 0.0]), None);
+        assert_eq!(index.ground([0.0, -0.8, 1.0]), None);
     }
 }
