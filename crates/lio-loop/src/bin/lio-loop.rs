@@ -34,7 +34,8 @@ const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--withhold T0:T1]... 
       [--wide [--wide-map FILE] [--wide-window 30] [--wide-min-move 0.4] [--wide-min-found 6] [--wide-coarse-rounds 10] [--wide-coarse-huber 1000] [--wide-global-pull] [--wide-no-fine]
        | --wide-score [--wide-map FILE]]
       [--imu-factors [--imu-bias | --imu-bias-fixed GX,GY,GZ,AX,AY,AZ] [--imu FILE] [--imu-gyro-noise 0.003]
-       [--imu-acc-noise 0.03] [--imu-gyro-walk 1e-5] [--imu-acc-walk 1e-4] [--imu-g 9.81] [--imu-sigma-scale 1]]
+       [--imu-acc-noise 0.03] [--imu-gyro-walk 1e-5] [--imu-acc-walk 1e-4] [--imu-g 9.81] [--imu-sigma-scale 1]
+       [--imu-tilt-prior 5] [--imu-bias-prior 0.1,1]]
       [--imu-level] [--graph-iterations 30]
 DUMP holds keyframes.bin and frames.tum (lio-sch16t --keyframes). --withhold leaves out every
 redetection with either keyframe between T0 and T1 (s from the first frame), to score a place
@@ -97,7 +98,10 @@ keyframe, the direction of gravity, and one bias for the run as unknowns, fitted
 starts from; the odometry's edges stay. --imu-bias gives every keyframe its own bias, walking between them at
 --imu-gyro-walk rad/s/sqrt(s) and --imu-acc-walk m/s^2/sqrt(s); --imu-bias-fixed holds it at given values
 (rad/s, m/s^2) instead. --imu-gyro-noise and --imu-acc-noise are one sample's white noise (rad/s, m/s^2);
---imu-sigma-scale multiplies every IMU sigma. OUT then also holds imu.tsv (each keyframe's velocity and bias)
+--imu-sigma-scale multiplies every IMU sigma. --imu-tilt-prior holds gravity's direction about the world's
+vertical (deg): FAST-LIO's world is levelled on the accelerometer at rest, so a tight hold (0.05) keeps the solve
+from tilting the whole path (with --gravity, the keyframes' tilt holds otherwise pull the world to the odometry's
+mean tilt). --imu-bias-prior holds the bias about zero (gyro rad/s, accelerometer m/s^2). OUT then also holds imu.tsv (each keyframe's velocity and bias)
 and the report gives the bias, gravity's tilt and each step's misfit before and after.
 --imu-level (with or without --imu-factors) turns the output (keyframes.tum, trajectory.tum; not base.tum) so
 that gravity, as fitted to the IMU (the tilt of the last solve, or of the fit to the start path), is the
@@ -307,6 +311,15 @@ fn parse_args() -> Result<Args, String> {
             "--imu-acc-walk" => icfg.acc_walk = number(value()?)?,
             "--imu-g" => icfg.g = number(value()?)?,
             "--imu-sigma-scale" => icfg.sigma_scale = number(value()?)?,
+            "--imu-tilt-prior" => icfg.tilt_prior = number(value()?)?.to_radians(),
+            "--imu-bias-prior" => {
+                let v: Vec<f64> = value()?
+                    .split(',')
+                    .map(|x| number(x.to_string()))
+                    .collect::<Result<_, _>>()?;
+                icfg.bias_prior = <[f64; 2]>::try_from(v)
+                    .map_err(|_| "--imu-bias-prior takes two numbers".to_string())?;
+            }
             "--graph-iterations" => cfg.graph.iterations = number(value()?)? as usize,
             "-h" | "--help" => return Err(String::new()),
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
