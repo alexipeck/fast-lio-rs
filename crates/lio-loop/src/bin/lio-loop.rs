@@ -51,7 +51,8 @@ without its own loops. --no-loops solves with the odometry alone. --start replac
 path (frames.tum and every keyframe's pose) with another path of the same frames, such as an
 earlier pass's trajectory.tum: the keyframes' points stay as gathered, the solve starts there.
 --odometry takes the odometry (the steps between keyframes, and the tilt --level or --gravity
-holds) from another path of the same frames, such as the first pass's (FAST-LIO's frames.tum,
+holds) from another path over the same time (read at the keyframes' times, between its poses where
+it has none there), such as the first pass's (FAST-LIO's frames.tum,
 or the drifted start of a test), in place of the keyframes' own poses (the dump's or --start's),
 which then only start the solve; the output's frames between keyframes are carried from it too.
 On a later pass of the refinement loop each pass then has the same odometry, and does not take
@@ -1897,8 +1898,9 @@ fn write_sessions(
     w.flush().map_err(io)
 }
 
-/// The path of --odometry at the keyframes' and the frames' times (each must be one of its
-/// poses).
+/// The path of --odometry at the keyframes' and the frames' times: its own pose where it has
+/// one at that time, else between the two either side (the shift in a line, the turn about one
+/// axis); a time outside it is an error.
 #[allow(clippy::type_complexity)]
 fn odometry_at(
     path: Vec<(f64, Pose)>,
@@ -1909,6 +1911,15 @@ fn odometry_at(
         let i = path.partition_point(|(s, _)| *s < t - 1e-6);
         match path.get(i) {
             Some((s, p)) if (s - t).abs() <= 1e-6 => Ok(*p),
+            Some((s1, p1)) if i > 0 => {
+                let (s0, p0) = &path[i - 1];
+                let u = (t - s0) / (s1 - s0);
+                let turn = lio_loop::math::log(&mul(&transpose(&p0.r), &p1.r));
+                Ok(Pose {
+                    r: mul(&p0.r, &lio_loop::math::exp(turn.map(|w| w * u))),
+                    t: [0, 1, 2].map(|c| p0.t[c] + u * (p1.t[c] - p0.t[c])),
+                })
+            }
             _ => Err(format!("--odometry has no pose at {what} ({t:.6})")),
         }
     };
