@@ -563,6 +563,7 @@ pub fn edges(found: &[Found], kfs: &[Keyframe], poses: &[Pose], cfg: &ConstConfi
                 b: kb,
                 z,
                 info,
+                odo: false,
             }
         })
         .collect()

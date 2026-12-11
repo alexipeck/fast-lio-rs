@@ -340,6 +340,11 @@ pub struct AnchorConfig {
     /// Every fitted centre is moved along its line of sight by −(`offset[0]` + `offset[1]` ×
     /// range) m: the sightings' common offset, which [`solve`] measures from them.
     pub offset: [f64; 2],
+    /// The offset's slope (per metre of range) held at this rather than measured (`--ray-slope`;
+    /// None: measured). A slope is a scale on every sighting's range, which to the trunks is one
+    /// with a scale on the path: with the path's scale solved ([`graph::ScaleConfig`]) it must
+    /// be held, or the trunks say nothing of the scale.
+    pub ray_slope: Option<f64>,
     /// A keyframe's sightings count as at most this many.
     pub keyframe_cap: f64,
     /// A sighting is pulled onto its trunk from at most this far (m).
@@ -389,6 +394,7 @@ impl Default for AnchorConfig {
             sigma_ray: 0.12,
             hold: 0.3,
             offset: [0.0; 2],
+            ray_slope: None,
             keyframe_cap: 12.0,
             pull: 0.5,
             straight: 0.03,
@@ -1168,6 +1174,11 @@ pub fn score(fits: &[Fit], kfs: &[Keyframe], poses: &[Pose], cfg: &AnchorConfig)
 /// returns in front of the bark (branches), or the sensor's spread in depth. Which is not
 /// established.
 pub fn ray_offset(pairs: &[Pair]) -> Option<[f64; 2]> {
+    ray_offset_held(pairs, None)
+}
+
+/// As [`ray_offset`], the slope held at `slope` where given (only the constant is fitted).
+pub fn ray_offset_held(pairs: &[Pair], slope: Option<f64>) -> Option<[f64; 2]> {
     let mut use_: Vec<(f64, f64)> = pairs
         .iter()
         .filter_map(|p| p.along_ray.map(|a| (p.range, a)))
@@ -1184,7 +1195,11 @@ pub fn ray_offset(pairs: &[Pair]) -> Option<[f64; 2]> {
         );
         let sxx: f64 = use_.iter().map(|v| (v.0 - mx).powi(2)).sum();
         let sxy: f64 = use_.iter().map(|v| (v.0 - mx) * (v.1 - my)).sum();
-        let b = if sxx > 1e-9 { sxy / sxx } else { 0.0 };
+        let b = match slope {
+            Some(b) => b,
+            None if sxx > 1e-9 => sxy / sxx,
+            None => 0.0,
+        };
         let a = my - b * mx;
         line = Some([a, b]);
         use_.retain(|v| (v.1 - a - b * v.0).abs() <= 0.3);
@@ -1340,7 +1355,8 @@ pub fn solve_wide(
     // The sightings' offset along the line of sight, from the trees in the solve.
     let raw = score(&fits(groups, trees, radius, start, cfg), kfs, start, cfg).pairs;
     let own: Vec<Pair> = raw.iter().filter(|p| used(p.tree)).copied().collect();
-    let offset = ray_offset(&own).unwrap_or([0.0; 2]);
+    let offset =
+        ray_offset_held(&own, cfg.ray_slope).unwrap_or([0.0, cfg.ray_slope.unwrap_or(0.0)]);
     let cfg = &AnchorConfig { offset, ..*cfg };
     // What a sighting is worth is measured: the scatter of a pass's sightings of one trunk
     // across the line of sight, where drift plays no part, becomes the floor of every
