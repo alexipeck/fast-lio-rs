@@ -10,7 +10,9 @@ use rayon::prelude::*;
 use crate::esekf::{DynShare, Esekf};
 use crate::ikd_tree::{BoxPoint, IkdTree};
 use crate::imu_init::ImuMeasurement;
-use crate::imu_process::{ImuProcess, MeasureGroup, Timeline, backward_timeline, compensate};
+use crate::imu_process::{
+    ImuProcess, Integration, MeasureGroup, Timeline, backward_timeline, compensate,
+};
 use crate::mat::{Mat3, Vec3};
 use crate::plane::{NUM_MATCH_POINTS, esti_plane};
 use crate::point::Point;
@@ -49,6 +51,12 @@ pub struct LioConfig {
     /// attitude, biases and gravity), and redo the update from the propagated state with the
     /// re-de-skewed, re-downsampled points. 0 (the default) is FAST-LIO.
     pub redeskew: usize,
+    /// Not FAST-LIO above 1: IMU integration steps per IMU interval, the readings interpolated
+    /// linearly in time (see [`crate::imu_process::Integration`]). 0 (the default) and 1 are
+    /// FAST-LIO's one step.
+    pub imu_substeps: usize,
+    /// Not FAST-LIO: midpoint integration steps instead of forward Euler (default false).
+    pub imu_midpoint: bool,
 }
 
 impl Default for LioConfig {
@@ -72,6 +80,8 @@ impl Default for LioConfig {
             extrinsic_r: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
             time_offset_lidar_to_imu: 0.0,
             redeskew: 0,
+            imu_substeps: 0,
+            imu_midpoint: false,
         }
     }
 }
@@ -174,7 +184,11 @@ impl Lio {
     pub fn new(cfg: LioConfig) -> Self {
         let t = Vec3::from_array(cfg.extrinsic_t);
         let r = Mat3::from_row_slice(&cfg.extrinsic_r);
-        let imu = ImuProcess::new(t, r, cfg.gyr_cov, cfg.acc_cov, cfg.b_gyr_cov, cfg.b_acc_cov);
+        let mut imu = ImuProcess::new(t, r, cfg.gyr_cov, cfg.acc_cov, cfg.b_gyr_cov, cfg.b_acc_cov);
+        imu.set_integration(Integration {
+            substeps: cfg.imu_substeps,
+            midpoint: cfg.imu_midpoint,
+        });
         Self {
             cfg,
             kf: Esekf::default(),
@@ -484,6 +498,9 @@ impl Lio {
         self.last_stats = (0.0, 0);
         self.last_prior = None;
         let meas = std::mem::take(&mut self.meas);
+        if self.cfg.imu_substeps > 1 {
+            self.imu.set_next_imu(self.imu_buffer.front().copied());
+        }
         let processed = self.imu.process(&meas, &mut self.kf);
         self.meas = meas;
         let Some((undistorted, timeline)) = processed else {
