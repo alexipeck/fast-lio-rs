@@ -16,8 +16,9 @@
 //!    A stem is all the correction needs of a window's trunk, so another fitter (a partial-trunk
 //!    Arbor) can stand in for this one ([`read_stems`], `--window-stems`).
 //! 3. [`solve`]: each window's correction ([`Correction`]: a shift, a turn about the vertical and
-//!    a tilt) and each tree's own centre and lean, found together by least squares over every
-//!    stem (Huber). A tree seen in one window says nothing of that window's correction (its own
+//!    a tilt) and each tree's own centre and lean, by least squares over every stem (Huber): the
+//!    tilt from the stems' leans, then the shift and turn from their centres with the tilt's
+//!    lever taken out. A tree seen in one window says nothing of that window's correction (its own
 //!    lean takes it up) unless the trees are taken to stand straight on average
 //!    (`lean_prior`); seen in several it says how they differ. The correction at the path's start
 //!    (carried back from the first two windows) is held at zero, as keyframe 0 is: the
@@ -413,9 +414,13 @@ pub struct WindowFit {
 }
 
 /// The windows' corrections from their stems, with each tree's centre and lean as unknowns
-/// too (eliminated), by Gauss-Newton with Huber weights. The correction at the path's start
-/// (the line through the first two measured windows' middles, carried back to it) is held at
-/// zero, as keyframe 0 is; with `lean_prior` 0 so is its tilt (only how the windows' tilts
+/// too (eliminated), by Gauss-Newton with Huber weights, in two parts. The tilt from the stems'
+/// leans alone: the breast-height centres would say it too (a tilt turns a trunk about the
+/// sensor, so its centre moves with the height below the sensor), but they carry the sightings'
+/// biases along the line of sight, which that lever turns into degrees. Then the shift and the
+/// heading from the centres, with that tilt's lever taken out. The correction at the path's
+/// start (the line through the first two measured windows' middles, carried back to it) is held
+/// at zero, as keyframe 0 is; with `lean_prior` 0 so is its tilt (only how the windows' tilts
 /// differ is seen), otherwise each tree's lean is held about upright and the tilts are the
 /// world's.
 pub fn solve(
@@ -474,21 +479,127 @@ pub fn solve(
         (Some(a), None) => vec![(a, 1.0)],
         _ => Vec::new(),
     };
+    let ctx = Ctx {
+        stems,
+        by_tree: &by_tree,
+        windows_of_tree: &windows_of_tree,
+        centres: &centres,
+        measured: &measured,
+        gauge: &gauge,
+        wcfg,
+    };
+    let (xt, ct, fit) = part(&ctx, Part::Tilt, &vec![0.0; 5 * nw]);
+    let (xp, cp, _) = part(&ctx, Part::Place, &xt);
+    let dim = 5 * nw;
+    let out: Vec<Correction> = (0..nw)
+        .map(|w| {
+            let mut u = [0.0; 5];
+            let mut c = [[0.0; 5]; 5];
+            for p in 0..5 {
+                let (x, cov) = if p < 3 { (&xp, &cp) } else { (&xt, &ct) };
+                u[p] = x[5 * w + p];
+                for q in 0..5 {
+                    if (p < 3) == (q < 3) {
+                        c[p][q] = cov[(5 * w + p) * dim + 5 * w + q];
+                    }
+                }
+            }
+            Correction {
+                u,
+                cov: c,
+                stems: count[w].0,
+                shared: count[w].1,
+                measured: measured[w],
+                centre: centres[w],
+            }
+        })
+        .collect();
+    (out, fit)
+}
+
+/// What both parts of [`solve`] share.
+struct Ctx<'a> {
+    stems: &'a [Stem],
+    by_tree: &'a BTreeMap<usize, Vec<usize>>,
+    windows_of_tree: &'a HashMap<usize, usize>,
+    centres: &'a [P2],
+    measured: &'a [bool],
+    gauge: &'a [(usize, f64)],
+    wcfg: &'a WindowConfig,
+}
+
+/// The parts of [`solve`]: the tilt from the leans, the shift and heading from the centres.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Tilt,
+    Place,
+}
+
+/// One part of [`solve`]: the windows' unknowns (5 each; the other part's held at zero) and
+/// their covariance (raised by the misfit), with `tilt` (the tilt part's unknowns) taken out of
+/// the centres in the place part. A stem's rows are its centre's (0, 1) and its lean's (2, 3).
+fn part(c: &Ctx, which: Part, tilt: &[f64]) -> (Vec<f64>, Vec<f64>, WindowFit) {
+    let (stems, wcfg) = (c.stems, c.wcfg);
+    let nw = c.centres.len();
+    let absolute = wcfg.lean_prior > 0.0;
+    let ours = |p: usize| (p >= 3) == (which == Part::Tilt);
+    // Block-diagonal weights: the centre's and the lean's, each from its own covariance.
     let weights: Vec<[[f64; 4]; 4]> = stems
         .iter()
-        .map(|s| spd_inverse(&flat4(&s.cov), 4).map_or([[0.0; 4]; 4], unflat4))
+        .map(|s| {
+            let mut w = [[0.0; 4]; 4];
+            for o in [0, 2] {
+                let b = [
+                    [s.cov[o][o], s.cov[o][o + 1]],
+                    [s.cov[o + 1][o], s.cov[o + 1][o + 1]],
+                ];
+                if let Some(i) = inv2(&b) {
+                    for p in 0..2 {
+                        for q in 0..2 {
+                            w[o + p][o + q] = i[p][q];
+                        }
+                    }
+                }
+            }
+            w
+        })
         .collect();
-    let a_of = |s: &Stem| -> [[f64; 5]; 4] {
-        let m = centres[s.window];
-        let h = s.z - s.sensor[2];
-        [
-            [-1.0, 0.0, s.c[1] - m[1], -h, 0.0],
-            [0.0, -1.0, -(s.c[0] - m[0]), 0.0, -h],
-            [0.0, 0.0, 0.0, -1.0, 0.0],
-            [0.0, 0.0, 0.0, 0.0, -1.0],
-        ]
+    // The rows this part fits: the leans for the tilt, the centres for the place.
+    let rows: [bool; 4] = match which {
+        Part::Tilt => [false, false, true, true],
+        Part::Place => [true, true, false, false],
     };
-    let b_of = |s: &Stem| [s.c[0], s.c[1], s.a[0], s.a[1]];
+    let a_of = |s: &Stem| -> [[f64; 5]; 4] {
+        let m = c.centres[s.window];
+        match which {
+            Part::Tilt => [
+                [0.0; 5],
+                [0.0; 5],
+                [0.0, 0.0, 0.0, -1.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, -1.0],
+            ],
+            Part::Place => [
+                [-1.0, 0.0, s.c[1] - m[1], 0.0, 0.0],
+                [0.0, -1.0, -(s.c[0] - m[0]), 0.0, 0.0],
+                [0.0; 5],
+                [0.0; 5],
+            ],
+        }
+    };
+    // With the tilt known, the centre it puts the trunk at: the tilt turns the trunk about the
+    // sensor, moving the centre by the tilt times the height below the sensor.
+    let b_of = |s: &Stem| {
+        let h = s.z - s.sensor[2];
+        let t = [tilt[5 * s.window + 3], tilt[5 * s.window + 4]];
+        [s.c[0] + h * t[0], s.c[1] + h * t[1], s.a[0], s.a[1]]
+    };
+    let prior = |htt: &mut [[f64; 4]; 4]| {
+        if absolute && which == Part::Tilt {
+            let p = 1.0 / (wcfg.lean_prior * wcfg.lean_prior);
+            htt[2][2] += p;
+            htt[3][3] += p;
+        }
+    };
     let mut rho = vec![1.0; stems.len()];
     let dim = 5 * nw;
     let mut x = vec![0.0; dim];
@@ -497,14 +608,10 @@ pub fn solve(
     for _ in 0..6 {
         let mut s = vec![0.0; dim * dim];
         let mut r = vec![0.0; dim];
-        for list in by_tree.values() {
+        for list in c.by_tree.values() {
             let mut htt = [[0.0; 4]; 4];
             let mut gt = [0.0; 4];
-            if absolute {
-                let p = 1.0 / (wcfg.lean_prior * wcfg.lean_prior);
-                htt[2][2] += p;
-                htt[3][3] += p;
-            }
+            prior(&mut htt);
             // Per stem: its window and W A (4×5).
             let mut cross: Vec<(usize, [[f64; 5]; 4])> = Vec::new();
             for &i in list {
@@ -549,18 +656,24 @@ pub fn solve(
                 }
             }
         }
-        // Held: the unmeasured windows lightly at zero, and the correction at the start firmly
-        // at zero (the line through the first two measured windows' middles, or the first).
+        // Held: the other part's unknowns and the unmeasured windows at zero, and the
+        // correction at the start firmly at zero (the line through the first two measured
+        // windows' middles, or the first).
         for w in 0..nw {
             for p in 0..5 {
                 let i = 5 * w + p;
-                s[i * dim + i] += if measured[w] { 1e-9 } else { 1e6 };
+                s[i * dim + i] += if !ours(p) {
+                    1.0
+                } else if c.measured[w] {
+                    1e-9
+                } else {
+                    1e6
+                };
             }
         }
-        let parts = if absolute { 0..3 } else { 0..5 };
-        for p in parts {
-            for &(a, ca) in &gauge {
-                for &(b, cb) in &gauge {
+        for p in (0..5).filter(|&p| ours(p) && !(absolute && p >= 3)) {
+            for &(a, ca) in c.gauge {
+                for &(b, cb) in c.gauge {
                     s[(5 * a + p) * dim + 5 * b + p] += 1e10 * ca * cb;
                 }
             }
@@ -575,14 +688,10 @@ pub fn solve(
         // Each tree's unknowns back, then the stems' misfits and new weights.
         let mut m2s: Vec<f64> = Vec::new();
         let (mut chi2, mut ntrees, mut shared) = (0.0, 0, 0);
-        for list in by_tree.values() {
+        for list in c.by_tree.values() {
             let mut htt = [[0.0; 4]; 4];
             let mut gt = [0.0; 4];
-            if absolute {
-                let p = 1.0 / (wcfg.lean_prior * wcfg.lean_prior);
-                htt[2][2] += p;
-                htt[3][3] += p;
-            }
+            prior(&mut htt);
             for &i in list {
                 let st = &stems[i];
                 let w = scaled(&weights[i], rho[i]);
@@ -605,7 +714,7 @@ pub fn solve(
             };
             let xt = mul4v(&hi, &gt);
             ntrees += 1;
-            if windows_of_tree[&stems[list[0]].tree] > 1 {
+            if c.windows_of_tree[&stems[list[0]].tree] > 1 {
                 shared += 1;
             }
             for &i in list {
@@ -613,7 +722,7 @@ pub fn solve(
                 let a = a_of(st);
                 let b = b_of(st);
                 let mut e = [0.0; 4];
-                for p in 0..4 {
+                for p in (0..4).filter(|&p| rows[p]) {
                     e[p] =
                         xt[p] + (0..5).map(|q| a[p][q] * x[5 * st.window + q]).sum::<f64>() - b[p];
                 }
@@ -625,8 +734,9 @@ pub fn solve(
                 m2s.push(m);
             }
         }
-        let nmeas = measured.iter().filter(|&&m| m).count();
-        let dof = (4 * stems.len()).saturating_sub(4 * ntrees + 5 * nmeas.saturating_sub(1));
+        let nmeas = c.measured.iter().filter(|&&m| m).count();
+        let per = if which == Part::Tilt { 2 } else { 3 };
+        let dof = (2 * stems.len()).saturating_sub(2 * ntrees + per * nmeas.saturating_sub(1));
         let scale = if dof > 0 {
             (chi2 / dof as f64).max(1.0)
         } else {
@@ -641,27 +751,10 @@ pub fn solve(
             down: rho.iter().filter(|&&r| r < 1.0).count(),
         };
     }
-    let out: Vec<Correction> = (0..nw)
-        .map(|w| {
-            let mut u = [0.0; 5];
-            let mut c = [[0.0; 5]; 5];
-            for p in 0..5 {
-                u[p] = x[5 * w + p];
-                for q in 0..5 {
-                    c[p][q] = fit.scale * cov[(5 * w + p) * dim + 5 * w + q];
-                }
-            }
-            Correction {
-                u,
-                cov: c,
-                stems: count[w].0,
-                shared: count[w].1,
-                measured: measured[w],
-                centre: centres[w],
-            }
-        })
-        .collect();
-    (out, fit)
+    for v in cov.iter_mut() {
+        *v *= fit.scale;
+    }
+    (x, cov, fit)
 }
 
 fn scaled(w: &[[f64; 4]; 4], s: f64) -> [[f64; 4]; 4] {
@@ -1310,6 +1403,58 @@ mod tests {
             let added = if p >= 3 { tilt[p - 3] } else { 0.0 };
             assert!((u1 - u0 + added).abs() < 1e-6, "{p}: {u0} {u1}");
             assert!((1.5 * u0 - 0.5 * u1).abs() < 1e-6, "{p}: {u0} {u1}");
+        }
+    }
+
+    /// Upright trees seen from two windows, each tilted: with the trees held upright the solve
+    /// finds each window's own tilt, not only their difference.
+    #[test]
+    fn lean_prior_finds_each_windows_tilt() {
+        let kfs: Vec<Keyframe> = (0..41).map(|i| kf(i as f64, i as f64 * 0.5)).collect();
+        let wins = vec![window_of(&kfs, 0.0, 20.0), window_of(&kfs, 20.0, 40.0)];
+        let poses: Vec<Pose> = kfs.iter().map(|k| k.pose).collect();
+        let tilt = [[0.01, 0.02], [0.03, -0.01]];
+        let mut stems = Vec::new();
+        for t in 0..40 {
+            let at = [t as f64 * 0.5, 4.0 + (t % 3) as f64];
+            for (w, tl) in tilt.iter().enumerate() {
+                let sensor = [
+                    if w == 0 { 5.0 } else { 15.0 },
+                    0.0,
+                    3.0 + 0.1 * (t % 5) as f64,
+                ];
+                let h = 1.3 - sensor[2];
+                let mut cov = [[0.0; 4]; 4];
+                for i in 0..2 {
+                    cov[i][i] = 1e-4;
+                    cov[i + 2][i + 2] = 1e-4;
+                }
+                stems.push(Stem {
+                    window: w,
+                    tree: t,
+                    sensor,
+                    z: 1.3,
+                    c: [at[0] + tl[0] * h, at[1] + tl[1] * h],
+                    a: *tl,
+                    cov,
+                    slices: 6,
+                    points: 400,
+                });
+            }
+        }
+        let wcfg = WindowConfig {
+            lean_prior: 0.02,
+            ..WindowConfig::default()
+        };
+        let (corr, _) = solve(&stems, &wins, &poses, &wcfg);
+        for w in 0..2 {
+            for c in 0..2 {
+                assert!(
+                    (corr[w].u[3 + c] + tilt[w][c]).abs() < 2e-3,
+                    "{w} {c}: {:?}",
+                    corr[w].u
+                );
+            }
         }
     }
 
