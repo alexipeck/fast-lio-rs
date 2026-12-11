@@ -468,10 +468,11 @@ pub fn solve(
         .map(|&(n, shared)| (if absolute { n } else { shared }) >= wcfg.min_trees)
         .collect();
     // The measured windows fall in groups that trees seen in both tie together; how one group
-    // stands to another is not seen. The first group's correction at the path's start is held
-    // at zero: the line through its first two windows' middles carried back to the start, or
-    // its first window alone when the start is before that window's own start (a line carried
-    // far back mostly carries the noise). Each later group's mean correction is held at zero.
+    // stands to another is not seen. When the path's start is in the first group's first window
+    // the group's correction at the start is held at zero (the line through its first two
+    // windows' middles carried back to the start), as keyframe 0 is. Otherwise, and for every
+    // later group, the group's mean correction is held at zero: one thin window's reading, or a
+    // line carried far back, would set the whole group's level from its noise.
     let mut group: Vec<usize> = (0..nw).collect();
     fn root(g: &mut [usize], mut i: usize) -> usize {
         while g[i] != i {
@@ -501,19 +502,16 @@ pub fn solve(
     let start = wins.iter().map(|w| w.t0).fold(f64::INFINITY, f64::min);
     let mut gauges: Vec<Vec<(usize, f64)>> = Vec::new();
     for (k, list) in groups.values().enumerate() {
-        if k > 0 {
+        let a = list[0];
+        let at_start = wins[a].mid() - start <= 0.5 * (wins[a].t1 - wins[a].t0) + 1e-6;
+        if k > 0 || !at_start || list.len() < 2 {
             let n = list.len() as f64;
             gauges.push(list.iter().map(|&w| (w, 1.0 / n)).collect());
             continue;
         }
-        let a = list[0];
-        gauges.push(match list.get(1) {
-            Some(&b) if wins[a].mid() - start <= 0.5 * (wins[a].t1 - wins[a].t0) + 1e-6 => {
-                let u = (start - wins[a].mid()) / (wins[b].mid() - wins[a].mid());
-                vec![(a, 1.0 - u), (b, u)]
-            }
-            _ => vec![(a, 1.0)],
-        });
+        let b = list[1];
+        let u = (start - wins[a].mid()) / (wins[b].mid() - wins[a].mid());
+        gauges.push(vec![(a, 1.0 - u), (b, u)]);
     }
     let ctx = Ctx {
         stems,
