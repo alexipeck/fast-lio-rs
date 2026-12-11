@@ -29,6 +29,21 @@ pub fn get_f(s: &State, input: &Input) -> FlatState {
     res
 }
 
+/// Not FAST-LIO: turns [`get_f`]'s derivative `f` at the start of a step of `dt` into a midpoint
+/// step's. The specific force is turned by the attitude halfway through the step (the start's
+/// attitude moved by half the step's rate), not the start's, and the position moves by the step's
+/// mean velocity. Only the velocity and position parts change; the covariance still uses the
+/// start's Jacobians.
+pub fn midpoint(s: &State, input: &Input, dt: f64, f: &mut FlatState) {
+    let omega = input.gyro - s.bg;
+    let rot_mid = s.rot * crate::so3::exp(&omega, dt * 0.5);
+    let acc = rot_mid.rotate(&(input.acc - s.ba)) + s.grav.vec;
+    for i in 0..3 {
+        f[idx::VEL + i] = acc[i];
+        f[idx::POS + i] = s.vel[i] + acc[i] * 0.5 * dt;
+    }
+}
+
 /// Jacobian of [`get_f`] with respect to the error state.
 pub fn df_dx(s: &State, input: &Input) -> Mat<DIM, DOF> {
     let mut cov = Mat::<DIM, DOF>::zeros();
