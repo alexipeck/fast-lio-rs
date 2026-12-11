@@ -33,7 +33,8 @@ pub struct OverlapConfig {
     /// Outside the revisit gate, a pair counts only when the travel between them is at least
     /// `near_ratio` times the distance between the sensors: another pass (a neighbouring lane,
     /// the way back), not the track just followed, whose relative pose the odometry already
-    /// holds. Pairs closer in travel than `min_travel` count when they are this far apart in
+    /// holds (at 1.5, slow wiggling stretches of one lane on the sim still passed and recovered
+    /// drift that was added after the fact). Pairs closer in travel than `min_travel` count when they are this far apart in
     /// travel (m, 0: none) and pass the same test: a turn onto the next lane.
     pub near_travel: f64,
     pub near_ratio: f64,
@@ -57,7 +58,7 @@ impl Default for OverlapConfig {
             min_share: 0.3,
             reach: 20.0,
             near_travel: 0.0,
-            near_ratio: 1.5,
+            near_ratio: 3.0,
             passes: 4,
             max_jobs: 4000,
             agree_pair: 9,
@@ -411,6 +412,7 @@ mod tests {
         let cfg = LoopConfig::default();
         let ocfg = OverlapConfig {
             near_travel: 5.0,
+            near_ratio: 1.5,
             ..OverlapConfig::default()
         };
         let jobs = overlap_candidates(&kfs, &cfg, &ocfg);
@@ -419,7 +421,7 @@ mod tests {
         for o in near {
             let d = sub(kfs[o.job.i].pose.t, kfs[o.job.j].pose.t);
             let gap = kfs[o.job.i].travel - kfs[o.job.j].travel;
-            assert!(gap >= 1.5 * d[0].hypot(d[1]), "{o:?}");
+            assert!(gap >= ocfg.near_ratio * d[0].hypot(d[1]), "{o:?}");
         }
     }
 
