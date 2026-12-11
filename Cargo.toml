@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/jt128", "crates/lio-core", "crates/lio", "crates/lio-loop"]
+members = ["crates/jt128", "crates/lio-core", "crates/lio", "crates/lio-loop", "crates/incidence"]
 
 [workspace.package]
 version = "0.0.0"
@@ -10,6 +10,7 @@ license = "GPL-2.0-only"
 publish = false
 
 [workspace.dependencies]
+incidence = { path = "crates/incidence" }
 jt128 = { path = "crates/jt128" }
 lio-core = { path = "crates/lio-core" }
 nix = { version = "0.31", default-features = false, features = ["sched"] }
