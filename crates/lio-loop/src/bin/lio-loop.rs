@@ -29,7 +29,7 @@ const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--withhold T0:T1]... 
       [--reach 3] [--drift-max 8] [--target-stride 3] [--min-share 0.25] [--few-inliers 300] [--loop-sigma 0.03]
       [--trees QSM-STATS.csv --trunk-points FILE [--ground FILE] [--photos BEARINGS.tsv [--photo-sigma 0.4]
         [--photo-calib [--calib-prior 1,0,0.1,0]]] [--hold-out 4] [--min-dbh 0.07] [--merge 0.7]
-       [--min-arc 90] [--trunk-inliers 40] [--sigma-ray 0.12] [--hold 0.3] [--pull 0.5]
+       [--min-arc 90] [--trunk-inliers 40] [--sigma-ray 0.12] [--incidence-weight 0] [--hold 0.3] [--pull 0.5]
        [--straight 0.03] [--straight-slices 3] [--anchor check|always|never] [--drift-factor 3]
        [--inject-drift DEG-PER-M]]
       [--terrain [--terrain-cell 6] [--terrain-range 20] [--terrain-rounds 2]] [--gravity DEG]
@@ -314,6 +314,7 @@ fn parse_args() -> Result<Args, String> {
             "--min-arc" => anchor.min_arc = number(value()?)?.to_radians(),
             "--trunk-inliers" => anchor.min_inliers = number(value()?)? as usize,
             "--sigma-ray" => anchor.sigma_ray = number(value()?)?,
+            "--incidence-weight" => anchor.incidence_weight = number(value()?)?,
             "--hold" => anchor.hold = number(value()?)?,
             "--pull" => anchor.pull = number(value()?)?,
             "--straight" => anchor.straight = number(value()?)?,

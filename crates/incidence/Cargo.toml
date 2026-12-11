@@ -1,0 +1,13 @@
+[package]
+name = "incidence"
+description = "Each LiDAR return's angle of incidence from the sensor's own range image, edge flags, the bench range × incidence table and incidence weights"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

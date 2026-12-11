@@ -38,6 +38,9 @@ pub struct Point {
     /// cover lens's contamination level, bits 5–0 the discrete-noise level. 0 when the packets
     /// carry none (status flags bit 5 clear).
     pub confidence: u8,
+    /// The laser (0–127, the angle file's channel − 1): with its elevation, the return's row in the
+    /// sweep's range image (the `incidence` crate's neighbours).
+    pub channel: u8,
 }
 
 impl Point {

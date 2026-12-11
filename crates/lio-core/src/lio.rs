@@ -23,6 +23,8 @@ use crate::voxel;
 
 const INIT_TIME: f64 = 0.1;
 const LASER_POINT_COV: f64 = 0.001;
+/// cos 85°: [`LioConfig::incidence_weight`] holds cos θ at or above this.
+const INCIDENCE_FLOOR_COS: f64 = 0.087_155_742_747_658_17;
 const MOV_THRESHOLD: f32 = 1.5;
 
 /// FAST-LIO's parameters, named as in its YAML and launch files.
@@ -57,6 +59,10 @@ pub struct LioConfig {
     pub imu_substeps: usize,
     /// Not FAST-LIO: midpoint integration steps instead of forward Euler (default false).
     pub imu_midpoint: bool,
+    /// Not FAST-LIO: each point-to-plane row weighted by cos^k θ (θ the incidence of the point's
+    /// ray on its matched map plane, cos held at or above cos 85°, so no point is dropped for it);
+    /// this is k. 0 (the default) is FAST-LIO, every row alike.
+    pub incidence_weight: f64,
 }
 
 impl Default for LioConfig {
@@ -82,6 +88,7 @@ impl Default for LioConfig {
             redeskew: 0,
             imu_substeps: 0,
             imu_midpoint: false,
+            incidence_weight: 0.0,
         }
     }
 }
@@ -638,6 +645,7 @@ impl Lio {
             let nearest = &mut self.nearest_points[..];
             let from_prior = &mut self.point_from_prior[..n];
             let extrinsic_est = self.cfg.extrinsic_est_en;
+            let inc_weight = self.cfg.incidence_weight;
             let body = down_body;
             self.kf.update_iterated_dyn_share_modified(
                 LASER_POINT_COV,
@@ -653,6 +661,7 @@ impl Lio {
                         selected,
                         from_prior,
                         extrinsic_est,
+                        inc_weight,
                         d,
                     );
                     effective = eff;
@@ -813,6 +822,7 @@ fn h_share_model(
     selected: &mut [bool],
     from_prior: &mut [bool],
     extrinsic_est: bool,
+    inc_weight: f64,
     d: &mut DynShare,
 ) -> (usize, (f64, usize)) {
     let search = d.converge;
@@ -888,6 +898,25 @@ fn h_share_model(
             let b = be.hat() * s.offset_r_l_i.conjugate().to_matrix() * c;
             row[6..9].copy_from_slice(&[b[0], b[1], b[2]]);
             row[9..12].copy_from_slice(&[c[0], c[1], c[2]]);
+        }
+        if inc_weight != 0.0 {
+            // The ray in the world (from the LiDAR to the point) against the plane's normal.
+            let ray = s.rot.rotate(&s.offset_r_l_i.rotate(&be));
+            let (rl, nl) = (ray.norm(), norm_vec.norm());
+            let c = if rl > 0.0 && nl > 0.0 {
+                ((ray[0] * norm_vec[0] + ray[1] * norm_vec[1] + ray[2] * norm_vec[2]) / (rl * nl))
+                    .abs()
+                    .min(1.0)
+            } else {
+                1.0
+            };
+            let sw = c.max(INCIDENCE_FLOOR_COS).powf(inc_weight).sqrt();
+            for v in &mut row {
+                *v *= sw;
+            }
+            d.h_x.push(row);
+            d.h.push(-f64::from(*pd2) * sw);
+            continue;
         }
         d.h_x.push(row);
         d.h.push(-f64::from(*pd2));
