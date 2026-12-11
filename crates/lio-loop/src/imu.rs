@@ -800,6 +800,164 @@ impl ImuChain {
     }
 }
 
+/// Gravity as measured at each keyframe (`--gravity-imu`): the tilt factor that takes the place
+/// of the hold to the odometry's tilt ([`crate::graph::GraphConfig::up`]).
+///
+/// Each keyframe's measured up is the mean specific force over a window about it, every sample
+/// carried into the keyframe's frame by the gyro. What the path predicts there is its rotation's
+/// view of the world's up plus the motion's mean acceleration over the window (the change of the
+/// IMU origin's velocity along the path, lever arm included): `Rₖᵀ unit(g e_z + ā)`. The motion
+/// sits in the prediction so the start path's absolute tilt does not enter the measurement. The
+/// residual is that prediction less `Exp(o) mₖ`, `o` a fixed turn of the IMU against the poses'
+/// frame about the two axes across the mean measured up (an accelerometer offset or a mount
+/// error look the same); `o` is solved with the path, held to `prior` by `prior_sigma`.
+#[derive(Clone, Debug)]
+pub struct UpTargets {
+    /// Each keyframe's measured up (unit, the poses' frame); None where the IMU does not cover
+    /// enough of its window.
+    pub m: Vec<Option<V3>>,
+    /// Each keyframe's world direction of `g e_z + ā` (unit).
+    pub world: Vec<V3>,
+    /// The two axes of the offset (unit, the poses' frame, across the mean measured up).
+    pub axes: [V3; 2],
+    /// One keyframe's sigma (rad, on the unit vectors: about the angle).
+    pub sigma: f64,
+    /// The offset about `axes` that the solve starts from and is held to (rad).
+    pub prior: [f64; 2],
+    /// The offset's sigma about `prior` (rad); 0: held at `prior`, not solved.
+    pub prior_sigma: f64,
+}
+
+impl UpTargets {
+    pub fn len(&self) -> usize {
+        self.m.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.m.is_empty()
+    }
+
+    /// The offset's unknowns in the solve: 2, or 0 when it is held.
+    pub fn unknowns(&self) -> usize {
+        if self.prior_sigma > 0.0 { 2 } else { 0 }
+    }
+
+    /// The turn the offset `o` makes (about `axes`).
+    pub fn turn(&self, o: [f64; 2]) -> M3 {
+        exp(add(scale(self.axes[0], o[0]), scale(self.axes[1], o[1])))
+    }
+
+    /// Keyframe `k`'s residual at rotation `r` and offset `o`: the prediction `rᵀ world`, the
+    /// measurement turned by the offset, and their difference. None without a measurement.
+    pub fn residual(&self, k: usize, r: &M3, o: [f64; 2]) -> Option<(V3, V3, V3)> {
+        let m = self.m[k]?;
+        let u = apply(&transpose(r), self.world[k]);
+        let mo = apply(&self.turn(o), m);
+        Some((sub(u, mo), u, mo))
+    }
+
+    /// The angle (rad) between keyframe `k`'s prediction at `r` and its measurement at `o`.
+    pub fn angle(&self, k: usize, r: &M3, o: [f64; 2]) -> Option<f64> {
+        let (_, u, mo) = self.residual(k, r, o)?;
+        Some(crate::math::norm(crate::math::cross(u, mo)).atan2(crate::math::dot(u, mo)))
+    }
+}
+
+/// Each keyframe's measured up and its motion term for [`UpTargets`]: the samples within
+/// `window` s about each of `times`, each carried into the keyframe's frame by the gyro from the
+/// keyframe's time, their mean specific force made a unit vector; and the world direction of
+/// `g e_z + ā`, ā the change of the IMU origin's velocity on `frames` across the samples' span
+/// over that span. A keyframe whose window holds fewer than 10 samples has no measurement. The
+/// offset's axes are across the mean of the measurements.
+pub fn up_targets(
+    data: &ImuData,
+    times: &[f64],
+    frames: &[(f64, Pose)],
+    window: f64,
+    g: f64,
+) -> (Vec<Option<V3>>, Vec<V3>, [V3; 2]) {
+    let s = &data.samples;
+    let lever = data.lever;
+    // The IMU origin's velocity at `t` on the frames' path (central differences).
+    let vel = |t: f64| -> V3 {
+        let i = frames.partition_point(|f| f.0 < t);
+        let (a, b) = (i.saturating_sub(1), i.min(frames.len() - 1));
+        let (a, b) = if b > a {
+            (a, b)
+        } else {
+            (a.saturating_sub(1), (b + 1).min(frames.len() - 1))
+        };
+        if b <= a {
+            return [0.0; 3];
+        }
+        let pa = add(frames[a].1.t, apply(&frames[a].1.r, lever));
+        let pb = add(frames[b].1.t, apply(&frames[b].1.r, lever));
+        scale(sub(pb, pa), 1.0 / (frames[b].0 - frames[a].0))
+    };
+    let (f0, f1) = (
+        frames.first().map_or(f64::NAN, |f| f.0),
+        frames.last().map_or(f64::NAN, |f| f.0),
+    );
+    let mut m = Vec::with_capacity(times.len());
+    let mut world = Vec::with_capacity(times.len());
+    for &tk in times {
+        let (t0, t1) = ((tk - 0.5 * window).max(f0), (tk + 0.5 * window).min(f1));
+        let i0 = s.partition_point(|x| x.t < t0);
+        let i1 = s.partition_point(|x| x.t <= t1);
+        if i1 < i0 + 10 {
+            m.push(None);
+            world.push([0.0, 0.0, 1.0]);
+            continue;
+        }
+        let ic = s.partition_point(|x| x.t < tk).clamp(i0, i1);
+        let mut sum = [0.0; 3];
+        // Forward from the keyframe: the body at t in the keyframe's frame, ΔR(t + dt) =
+        // ΔR(t) Exp(ω dt).
+        let (mut r, mut tp) = (I3, tk);
+        for x in &s[ic..i1] {
+            let w = at(s, 0.5 * (tp + x.t)).w;
+            r = mul(&r, &exp(scale(w, x.t - tp)));
+            sum = add(sum, apply(&r, x.a));
+            tp = x.t;
+        }
+        // Backward: ΔR(t − dt) = ΔR(t) Exp(−ω dt).
+        let (mut r, mut tp) = (I3, tk);
+        for x in s[i0..ic].iter().rev() {
+            let w = at(s, 0.5 * (tp + x.t)).w;
+            r = mul(&r, &exp(scale(w, x.t - tp)));
+            sum = add(sum, apply(&r, x.a));
+            tp = x.t;
+        }
+        let n = crate::math::norm(sum);
+        m.push((n > 0.0).then(|| scale(sum, 1.0 / n)));
+        let (ta, tb) = (s[i0].t, s[i1 - 1].t);
+        let acc = if tb > ta {
+            scale(sub(vel(tb), vel(ta)), 1.0 / (tb - ta))
+        } else {
+            [0.0; 3]
+        };
+        let w = add(acc, [0.0, 0.0, g]);
+        world.push(scale(w, 1.0 / crate::math::norm(w)));
+    }
+    let mean = m.iter().flatten().fold([0.0; 3], |a, v| add(a, *v));
+    let n = crate::math::norm(mean);
+    let up = if n > 0.0 {
+        scale(mean, 1.0 / n)
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    // The first axis across `up` along whichever of the frame's axes is least along it.
+    let e = (0..3)
+        .min_by(|&a, &b| up[a].abs().total_cmp(&up[b].abs()))
+        .unwrap();
+    let mut ax = [0.0; 3];
+    ax[e] = 1.0;
+    let a0 = sub(ax, scale(up, crate::math::dot(ax, up)));
+    let a0 = scale(a0, 1.0 / crate::math::norm(a0));
+    let a1 = crate::math::cross(up, a0);
+    (m, world, [a0, a1])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

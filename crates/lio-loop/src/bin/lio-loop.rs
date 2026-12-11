@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use lio_loop::anchor::{self, AnchorConfig, Fit, Tree};
 use lio_loop::constellation::{self, ConstConfig};
-use lio_loop::imu::{BiasMode, ImuChain, ImuConfig, Misfit, read_imu};
+use lio_loop::imu::{BiasMode, ImuChain, ImuConfig, Misfit, UpTargets, read_imu, up_targets};
 use lio_loop::keyframe::{Keyframe, read_keyframes, read_tum, write_tum};
 use lio_loop::math::{Pose, mul, sub, transpose};
 use lio_loop::session::{self, Merged, Offset, SessionArgs};
@@ -38,6 +38,7 @@ const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--withhold T0:T1]... 
        [--imu-acc-noise 0.03] [--imu-gyro-walk 1e-5] [--imu-acc-walk 1e-4] [--imu-g 9.81] [--imu-sigma-scale 1]
        [--imu-tilt-prior 5] [--imu-bias-prior 0.1,1]]
       [--imu-level] [--graph-iterations 30] [--level 0.2]
+      [--gravity-imu SIGMA_DEG [--imu FILE] [--gravity-imu-window 6] [--gravity-imu-offset 0,0] [--gravity-imu-offset-sigma 1]]
       [--window SECONDS [--window-use tilt[,heading][,shift]] [--window-lean-prior DEG] [--window-weight 1] [--window-height M]
        [--window-rounds 1] [--window-min-trees 3] [--window-stems FILE]] [--densify SECONDS]
       [--scale [--scale-sigma 2] [--scale-segment 0] [--scale-walk 0.1]] [--ray-slope B]
@@ -110,6 +111,14 @@ and the report gives the bias, gravity's tilt and each step's misfit before and 
 --imu-level (with or without --imu-factors) turns the output (keyframes.tum, trajectory.tum; not base.tum) so
 that gravity, as fitted to the IMU (the tilt of the last solve, or of the fit to the start path), is the
 vertical: FAST-LIO's levelled world can lean (0.64 deg on the sim, from the accelerometer's bias at the start).
+--gravity-imu holds each keyframe's tilt to gravity as the IMU measured it there (lio_loop::imu::UpTargets), to
+SIGMA_DEG, in place of --level and --gravity: the mean specific force over --gravity-imu-window s about the keyframe,
+each sample carried to the keyframe by the gyro, against the keyframe's rotation of the world's up plus the path's
+own mean acceleration over the window (--imu, DUMP/imu.bin by default). The IMU's fixed turn against the poses (a
+mount or accelerometer offset) is solved as two shared unknowns about the axes across the mean measured up, held to
+--gravity-imu-offset (deg about those axes) by --gravity-imu-offset-sigma (deg; 0 holds it there). Keyframe 0 is then
+held only in place and heading. OUT then also holds up.tsv (each keyframe's measured and solved up), and the report
+gives the offset, its sigma and the tilt each 60 s block moved.
 --graph-iterations caps the Levenberg-Marquardt iterations of every graph solve.
 --level holds every keyframe's roll and pitch to the odometry's to DEG (0.2; with --gravity on, --gravity does instead).
 --window (with trees) adds the trunks over windows of SECONDS (each starting half a window after the one before) to
@@ -168,9 +177,22 @@ struct Args {
     imu: Option<(ImuConfig, Option<PathBuf>)>,
     imu_factors: bool,
     imu_level: bool,
+    up: Option<UpArgs>,
+    /// --imu, and the IMU's g (for --gravity-imu).
+    imu_path: Option<PathBuf>,
+    imu_g: f64,
     window: Option<WindowConfig>,
     window_stems: Option<PathBuf>,
     densify: f64,
+}
+
+/// `--gravity-imu`: one keyframe's sigma, the window, the offset's prior and its sigma (rad, s).
+#[derive(Clone, Copy)]
+struct UpArgs {
+    sigma: f64,
+    window: f64,
+    prior: [f64; 2],
+    prior_sigma: f64,
 }
 
 /// One line on the scale a solve found (`--scale`), percent.
@@ -235,6 +257,13 @@ fn parse_args() -> Result<Args, String> {
     let (mut imu_on, mut imu_walk, mut imu_fixed, mut imu_file) = (false, false, None, None);
     let mut imu_level = false;
     let mut icfg = ImuConfig::default();
+    let mut up_sigma = None;
+    let mut up = UpArgs {
+        sigma: 0.0,
+        window: 6.0,
+        prior: [0.0; 2],
+        prior_sigma: 1f64.to_radians(),
+    };
     let (mut window_on, mut wcfg, mut window_stems) = (false, WindowConfig::default(), None);
     let mut densify = 0.0;
     let (mut scale_on, mut scfg) = (false, graph::ScaleConfig::default());
@@ -394,6 +423,19 @@ fn parse_args() -> Result<Args, String> {
             }
             "--graph-iterations" => cfg.graph.iterations = number(value()?)? as usize,
             "--level" => cfg.graph.level = number(value()?)?.to_radians(),
+            "--gravity-imu" => up_sigma = Some(number(value()?)?.to_radians()),
+            "--gravity-imu-window" => up.window = number(value()?)?,
+            "--gravity-imu-offset" => {
+                let v: Vec<f64> = value()?
+                    .split(',')
+                    .map(|x| x.parse::<f64>())
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| "--gravity-imu-offset takes two numbers".to_string())?;
+                up.prior = <[f64; 2]>::try_from(v)
+                    .map_err(|_| "--gravity-imu-offset takes two numbers".to_string())?
+                    .map(f64::to_radians);
+            }
+            "--gravity-imu-offset-sigma" => up.prior_sigma = number(value()?)?.to_radians(),
             "--window" => {
                 window_on = true;
                 wcfg.length = number(value()?)?;
@@ -435,8 +477,19 @@ fn parse_args() -> Result<Args, String> {
     if (imu_walk || imu_fixed.is_some()) && !imu_on {
         return Err("--imu-bias and --imu-bias-fixed need --imu-factors".into());
     }
-    if imu_file.is_some() && !imu_on && !imu_level {
-        return Err("--imu needs --imu-factors or --imu-level".into());
+    if imu_file.is_some() && !imu_on && !imu_level && up_sigma.is_none() {
+        return Err("--imu needs --imu-factors, --imu-level or --gravity-imu".into());
+    }
+    if let Some(sg) = up_sigma {
+        if imu_on || !sessions.is_empty() {
+            return Err("--gravity-imu does not go with --imu-factors or --session".into());
+        }
+        if !(sg > 0.0 && up.window > 0.0 && up.prior_sigma >= 0.0) {
+            return Err(
+                "--gravity-imu and its window must be above 0, its offset sigma not below".into(),
+            );
+        }
+        up.sigma = sg;
     }
     if (imu_on || imu_level) && !sessions.is_empty() {
         return Err("--imu-factors and --imu-level do not go with --session".into());
@@ -481,6 +534,7 @@ fn parse_args() -> Result<Args, String> {
     let (yaw, tilt) = (info(yaw.to_radians()), info(tilt.to_radians()));
     let (clock, shift) = (info(clock), info(shift));
     cfg.graph.cal_info = [tilt, tilt, yaw, clock, shift, shift, shift];
+    let imu_path = imu_file.clone();
     Ok(Args {
         start,
         trees,
@@ -507,6 +561,9 @@ fn parse_args() -> Result<Args, String> {
         imu: (imu_on || imu_level).then_some((icfg, imu_file)),
         imu_factors: imu_on,
         imu_level,
+        up: up_sigma.map(|_| up),
+        imu_path,
+        imu_g: icfg.g,
         window: window_on.then_some(wcfg),
         window_stems,
         densify,
@@ -1543,6 +1600,99 @@ fn state_line(label: &str, c: &ImuChain) {
     }
 }
 
+/// The IMU file: --imu, or DUMP/imu.bin.
+fn imu_file_of(a: &Args) -> PathBuf {
+    a.imu_path.clone().unwrap_or_else(|| a.dump.join("imu.bin"))
+}
+
+/// The IMU offset the last solve found (`--gravity-imu`).
+fn up_line(label: &str) {
+    match graph::last_up() {
+        Some(u) => eprintln!(
+            "gravity imu, {label}: offset {:+.3} +- {:.3}, {:+.3} +- {:.3} deg about its axes",
+            u.o[0].to_degrees(),
+            u.sd[0].to_degrees(),
+            u.o[1].to_degrees(),
+            u.sd[1].to_degrees()
+        ),
+        None => eprintln!("gravity imu, {label}: not used"),
+    }
+}
+
+/// The measured gravity after the solves (`--gravity-imu`): each keyframe's angle to it before
+/// and after, how far each 60 s block's tilt moved (the world's x and y of the turn from the
+/// start), and up.tsv.
+fn up_report(
+    t: &UpTargets,
+    kfs: &[Keyframe],
+    poses: &[Pose],
+    out: &std::path::Path,
+) -> Result<(), String> {
+    let io = |e: std::io::Error| e.to_string();
+    let o = graph::last_up().map_or(t.prior, |u| u.o);
+    let mut w = std::io::BufWriter::new(std::fs::File::create(out.join("up.tsv")).map_err(io)?);
+    writeln!(
+        w,
+        "k\tt\tmeasured\tbefore_deg\tafter_deg\tturn_x_deg\tturn_y_deg"
+    )
+    .map_err(io)?;
+    let (mut before, mut after) = (Vec::new(), Vec::new());
+    let mut blocks: std::collections::BTreeMap<i64, (f64, f64, usize)> = Default::default();
+    let t0 = kfs[0].t;
+    for (k, (kf, p)) in kfs.iter().zip(poses).enumerate() {
+        let b = t.angle(k, &kf.pose.r, t.prior).map(f64::to_degrees);
+        let f = t.angle(k, &p.r, o).map(f64::to_degrees);
+        // The turn from the start's rotation to the solved one, in the world.
+        let d = lio_loop::math::log(&lio_loop::math::mul(&p.r, &transpose(&kf.pose.r)));
+        let e = blocks
+            .entry(((kf.t - t0) / 60.0).floor() as i64)
+            .or_default();
+        e.0 += d[0];
+        e.1 += d[1];
+        e.2 += 1;
+        if let (Some(b), Some(f)) = (b, f) {
+            before.push(b);
+            after.push(f);
+        }
+        writeln!(
+            w,
+            "{k}\t{:.6}\t{}\t{:.4}\t{:.4}\t{:+.4}\t{:+.4}",
+            kf.t,
+            u8::from(t.m[k].is_some()),
+            b.unwrap_or(f64::NAN),
+            f.unwrap_or(f64::NAN),
+            d[0].to_degrees(),
+            d[1].to_degrees()
+        )
+        .map_err(io)?;
+    }
+    let turn = lio_loop::math::add(
+        lio_loop::math::scale(t.axes[0], o[0]),
+        lio_loop::math::scale(t.axes[1], o[1]),
+    );
+    eprintln!(
+        "gravity imu: keyframes against it {:.3} deg (median), {:.3} at 90 % before; {:.3}, {:.3} after; the offset as a turn in the poses' frame {:+.3}, {:+.3}, {:+.3} deg; tilt moved by 60 s block (deg world x,y): {}",
+        quantile(&mut before.clone(), 0.5),
+        quantile(&mut before, 0.9),
+        quantile(&mut after.clone(), 0.5),
+        quantile(&mut after, 0.9),
+        turn[0].to_degrees(),
+        turn[1].to_degrees(),
+        turn[2].to_degrees(),
+        blocks
+            .iter()
+            .map(|(b, (x, y, n))| format!(
+                "{}:{:+.2},{:+.2}",
+                b * 60,
+                (x / *n as f64).to_degrees(),
+                (y / *n as f64).to_degrees()
+            ))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    w.flush().map_err(io)
+}
+
 /// The IMU chain over the keyframes (--imu-factors), fitted to the path the solve starts from.
 fn imu_chain(
     a: &Args,
@@ -1819,6 +1969,51 @@ fn run(a: &Args) -> Result<(), String> {
     } else {
         a
     };
+    // Measured gravity (--gravity-imu) at every keyframe: every solve over them holds their tilt
+    // to it.
+    let up_args;
+    let a = match &a.up {
+        Some(ua) => {
+            let path = imu_file_of(a);
+            let data = read_imu(&path, a.imu_g).map_err(|e| format!("{}: {e}", path.display()))?;
+            let times: Vec<f64> = kfs.iter().map(|k| k.t).collect();
+            let (m, world, axes) = up_targets(&data, &times, &frames, ua.window, a.imu_g);
+            let t: &'static UpTargets = Box::leak(Box::new(UpTargets {
+                m,
+                world,
+                axes,
+                sigma: ua.sigma,
+                prior: ua.prior,
+                prior_sigma: ua.prior_sigma,
+            }));
+            let start: Vec<Pose> = kfs.iter().map(|k| k.pose).collect();
+            let mut ang: Vec<f64> = (0..t.len())
+                .filter_map(|k| t.angle(k, &start[k].r, t.prior))
+                .map(f64::to_degrees)
+                .collect();
+            eprintln!(
+                "gravity imu: {} of {} keyframes measured ({} samples, {:.1} s window), sigma {:.3} deg; offset axes {:?}, {:?} (the poses' frame), prior {:+.3}, {:+.3} deg, sigma {:.3} deg; the start path against it {:.3} deg (median), {:.3} at 90 %, {:.3} at most",
+                ang.len(),
+                t.len(),
+                data.samples.len(),
+                ua.window,
+                ua.sigma.to_degrees(),
+                axes[0].map(|v| (v * 1e4).round() / 1e4),
+                axes[1].map(|v| (v * 1e4).round() / 1e4),
+                ua.prior[0].to_degrees(),
+                ua.prior[1].to_degrees(),
+                ua.prior_sigma.to_degrees(),
+                quantile(&mut ang, 0.5),
+                quantile(&mut ang, 0.9),
+                quantile(&mut ang, 1.0)
+            );
+            let mut b = a.clone();
+            b.cfg.graph.up = Some(t);
+            up_args = b;
+            &up_args
+        }
+        None => a,
+    };
     let kfs = Arc::new(kfs);
     if kfs.len() < 2 || frames.is_empty() {
         return Err("too few keyframes or frames".into());
@@ -1868,6 +2063,13 @@ fn run(a: &Args) -> Result<(), String> {
     };
     let solve_s = solved.elapsed().as_secs_f64();
     let loop_scale = graph::take_last_scale();
+    if a.cfg.graph.up.is_some() {
+        up_line(if a.no_loops {
+            "the odometry alone (--no-loops)"
+        } else {
+            "the loop solve"
+        });
+    }
 
     std::fs::create_dir_all(&a.out).map_err(io)?;
     let mut w =
@@ -1954,6 +2156,10 @@ fn run(a: &Args) -> Result<(), String> {
     };
     if let Some(c) = imu.filter(|_| a.imu_factors) {
         imu_report(c, &kfs, &poses, &a.out)?;
+    }
+    if let Some(t) = a.cfg.graph.up {
+        up_line("the last solve");
+        up_report(t, &kfs, &poses, &a.out)?;
     }
     let (frames, out) = match &merged {
         None => {
