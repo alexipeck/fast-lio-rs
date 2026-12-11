@@ -38,7 +38,7 @@ const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--withhold T0:T1]... 
        [--imu-acc-noise 0.03] [--imu-gyro-walk 1e-5] [--imu-acc-walk 1e-4] [--imu-g 9.81] [--imu-sigma-scale 1]
        [--imu-tilt-prior 5] [--imu-bias-prior 0.1,1]]
       [--imu-level] [--graph-iterations 30] [--level 0.2]
-      [--window SECONDS [--window-use tilt[,heading][,shift]] [--window-lean-prior DEG] [--window-weight 1]
+      [--window SECONDS [--window-use tilt[,heading][,shift]] [--window-lean-prior DEG] [--window-weight 1] [--window-height M]
        [--window-rounds 1] [--window-min-trees 3] [--window-stems FILE]] [--densify SECONDS]
 DUMP holds keyframes.bin and frames.tum (lio-sch16t --keyframes). --withhold leaves out every
 redetection with either keyframe between T0 and T1 (s from the first frame), to score a place
@@ -114,11 +114,12 @@ vertical: FAST-LIO's levelled world can lean (0.64 deg on the sim, from the acce
 --window (with trees) adds the trunks over windows of SECONDS (each starting half a window after the one before) to
 the tree-anchor pass (lio_loop::window): in each window the returns on each trunk, laid together at the path, give its
 axis (where it stands at breast height and how it leans); each window's correction (a shift, a turn about the vertical,
-a tilt) and each tree's own centre and lean are solved from every window's trunks, the first window measured held as
-it is, and each keyframe's pose is then held to where its windows' corrections put it, by the parts --window-use
-names (tilt by default: the roll and pitch the trunks' landmarks cannot move; loosen --level, or --gravity with
---terrain, to let them). --window-lean-prior holds each tree's lean about upright to DEG (0: free, only how the windows'
-tilts differ is measured). --window-weight multiplies the corrections' information; --window-rounds measures and
+a tilt) and each tree's own centre and lean are solved from every window's trunks, the correction at the start
+held at zero, and each keyframe's pose is then held to where its windows' corrections put it, by the parts --window-use
+names (tilt by default; loosen --level, or --gravity with --terrain, to let the tilt move). --window-lean-prior holds each tree's lean about upright to DEG (0: free, only how the windows'
+tilts differ is measured). --window-weight multiplies the corrections' information; --window-height holds each
+keyframe's height to the path's to M (0: off): where the tilt is corrected, the odometry's steps (in each keyframe's
+frame) tilt with it and would bend the path up or down; --window-rounds measures and
 solves again at the solved poses; a window is measured with --window-min-trees trunks also seen in another window.
 --window-stems reads the windows' trunks from FILE (as OUT/stems.tsv) instead of fitting them. OUT then also holds
 windows.tsv (each window's correction, before and after) and stems.tsv.
@@ -362,6 +363,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--window-lean-prior" => wcfg.lean_prior = number(value()?)?.to_radians(),
             "--window-weight" => wcfg.weight = number(value()?)?,
+            "--window-height" => wcfg.height = number(value()?)?,
             "--window-rounds" => wcfg.rounds = (number(value()?)? as usize).max(1),
             "--window-min-trees" => wcfg.min_trees = number(value()?)? as usize,
             "--window-stems" => window_stems = Some(PathBuf::from(value()?)),
