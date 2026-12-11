@@ -228,6 +228,11 @@ pub struct GraphConfig {
     pub imu: Option<&'static crate::imu::ImuChain>,
     /// A scale on the odometry's steps, solved with the poses (`--scale`; off: None).
     pub scale: Option<ScaleConfig>,
+    /// The odometry's own poses at the keyframes (`--odometry`; off: None): their steps make the
+    /// odometry edges ([`odometry_edges`]) and their tilt the tilt held ([`tilt_cost`]) in place
+    /// of the poses given there, which then only start the solve. A later pass of the
+    /// refinement loop then keeps the first pass's odometry rather than the pass before's path.
+    pub odometry: Option<&'static [Pose]>,
 }
 
 /// The odometry's scale as unknowns ([`solve_cal`]): every odometry step's shift is taken as
@@ -336,7 +341,24 @@ impl Default for GraphConfig {
             cal_info: [1.0; CAL],
             imu: None,
             scale: None,
+            odometry: None,
         }
+    }
+}
+
+/// The poses the odometry's steps and tilt are taken from: `cfg.odometry` where given (of the
+/// same keyframes), else `odo`.
+fn measured<'a>(odo: &'a [Pose], cfg: &GraphConfig) -> &'a [Pose] {
+    match cfg.odometry {
+        Some(o) => {
+            assert_eq!(
+                o.len(),
+                odo.len(),
+                "the odometry (--odometry) is of other keyframes"
+            );
+            o
+        }
+        None => odo,
     }
 }
 
@@ -351,7 +373,8 @@ pub fn diagonal(rot_sigma: f64, shift_sigma: f64) -> M6 {
 
 /// The odometry edges of a chain of poses.
 pub fn odometry_edges(odo: &[Pose], cfg: &GraphConfig) -> Vec<Edge> {
-    odo.windows(2)
+    measured(odo, cfg)
+        .windows(2)
         .enumerate()
         .map(|(k, w)| {
             let z = w[0].inv().mul(&w[1]);
@@ -522,6 +545,7 @@ pub fn up(r: &M3) -> V3 {
 /// The tilt term of the cost: roll and pitch against the odometry's (`level`), or, with
 /// `gravity` on, the world's up in each keyframe's frame against the odometry's.
 pub fn tilt_cost(odo: &[Pose], x: &[Pose], cfg: &GraphConfig) -> f64 {
+    let odo = measured(odo, cfg);
     let mut s = 0.0;
     // Keyframe 0 is held whole without the IMU; with it, only its place and heading are, and
     // its tilt is weighed as the others'.
@@ -988,6 +1012,7 @@ fn assemble(
     cfg: &GraphConfig,
     first: &[usize],
 ) -> (Skyline, Vec<f64>) {
+    let odo = measured(odo, cfg);
     let n = x.len();
     let nl = theta.len();
     let lay = Layout::new(n, nl, sc.len(), cfg);
@@ -1423,6 +1448,72 @@ pub fn apart(a: &Pose, b: &Pose) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With the odometry given apart (`--odometry`), the poses the solve starts from are only a
+    /// guess: started from a path bent away from the answer, it comes back to the answer, where
+    /// the odometry taken from that path would hold it bent.
+    #[test]
+    fn given_odometry_only_starts_from_the_poses() {
+        let step = Pose {
+            r: exp([0.0, 0.0, std::f64::consts::FRAC_PI_2 / 5.0]),
+            t: [1.0, 0.0, 0.0],
+        };
+        let drift = Pose {
+            r: exp([0.0, 0.0, 0.004]),
+            t: [0.01, 0.0, 0.002],
+        };
+        let (mut truth, mut odo) = (vec![Pose::IDENTITY], vec![Pose::IDENTITY]);
+        for k in 0..40 {
+            truth.push(truth[k].mul(&step));
+            odo.push(odo[k].mul(&step).mul(&drift));
+        }
+        let loops: Vec<Edge> = [(0usize, 20usize), (20, 40), (1, 21)]
+            .into_iter()
+            .map(|(a, b)| Edge {
+                a,
+                b,
+                z: truth[a].inv().mul(&truth[b]),
+                info: diagonal(0.002, 0.02),
+                odo: false,
+            })
+            .collect();
+        let plain = GraphConfig::default();
+        let mut edges = odometry_edges(&odo, &plain);
+        edges.extend(loops.iter().cloned());
+        let x = solve(&odo, &edges, &plain);
+        // A start bent away from the answer: each keyframe turned and shifted a little more.
+        let bent: Vec<Pose> = x
+            .iter()
+            .enumerate()
+            .map(|(k, p)| {
+                Pose {
+                    r: exp([0.0, 0.0, 0.001 * k as f64]),
+                    t: [0.003 * k as f64, 0.002 * k as f64, 0.0],
+                }
+                .mul(p)
+            })
+            .collect();
+        assert!(apart(&bent[40], &x[40]) > 0.05);
+        let given = GraphConfig {
+            odometry: Some(Box::leak(odo.clone().into_boxed_slice())),
+            ..GraphConfig::default()
+        };
+        let mut edges = odometry_edges(&bent, &given);
+        edges.extend(loops.iter().cloned());
+        let y = solve(&bent, &edges, &given);
+        let far = (0..y.len())
+            .map(|k| apart(&y[k], &x[k]))
+            .fold(0.0, f64::max);
+        assert!(far < 1e-3, "{far}");
+        // The odometry taken from the bent start keeps the bend.
+        let mut edges = odometry_edges(&bent, &plain);
+        edges.extend(loops.iter().cloned());
+        let z = solve(&bent, &edges, &plain);
+        let kept = (0..z.len())
+            .map(|k| apart(&z[k], &x[k]))
+            .fold(0.0, f64::max);
+        assert!(kept > 0.01, "{kept}");
+    }
 
     /// A square walked twice with a drifting odometry: one redetection at the end of each lap
     /// brings the laps back onto each other.

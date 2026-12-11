@@ -24,7 +24,7 @@ use lio_loop::wide::{self, WideConfig};
 use lio_loop::window::{self, WindowConfig};
 use lio_loop::{LoopConfig, Verdict, candidates, graph, kept_edges, run_jobs, solve};
 
-const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--withhold T0:T1]... [--no-loops] [--threads N]
+const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--odometry PATH.tum] [--withhold T0:T1]... [--no-loops] [--threads N]
       [--min-inliers 800] [--min-agree 0.8] [--min-hold 0.03] [--max-rms 0.05] [--passes 2] [--min-travel 15]
       [--reach 3] [--drift-max 8] [--target-stride 3] [--min-share 0.25] [--few-inliers 300] [--loop-sigma 0.03]
       [--trees QSM-STATS.csv --trunk-points FILE [--ground FILE] [--photos BEARINGS.tsv [--photo-sigma 0.4]
@@ -50,6 +50,12 @@ redetection with either keyframe between T0 and T1 (s from the first frame), to 
 without its own loops. --no-loops solves with the odometry alone. --start replaces the dump's
 path (frames.tum and every keyframe's pose) with another path of the same frames, such as an
 earlier pass's trajectory.tum: the keyframes' points stay as gathered, the solve starts there.
+--odometry takes the odometry (the steps between keyframes, and the tilt --level or --gravity
+holds) from another path of the same frames, such as the first pass's (FAST-LIO's frames.tum,
+or the drifted start of a test), in place of the keyframes' own poses (the dump's or --start's),
+which then only start the solve; the output's frames between keyframes are carried from it too.
+On a later pass of the refinement loop each pass then has the same odometry, and does not take
+an earlier pass's corrections as measured again. Not with --session or --inject-drift.
 --trees and --trunk-points (lio-sch16t --trunk-points, placed by this run's trajectory.tum
 without them) add the tree-anchor pass: the path is solved again with each trunk a landmark.
 --photos (rescan bearings, on the camera job placed on DUMP's path) adds each photo's bearing to
@@ -135,7 +141,8 @@ they have no points).
 M m of odometry travelled, each held to the one before by --scale-walk (% per segment). The odometry then no
 longer holds the path's length; what is metric across keyframes does (loops, trunks, the ground, the IMU).
 The report gives the scale each solve found and its sigma; OUT/scale.tsv the segments of the last.
-With --start the odometry is the start path, so a later pass finds what is left of the scale on it.
+With --start the odometry is the start path, so a later pass finds what is left of the scale on it;
+with --odometry it is that path, so every pass finds the whole scale again.
 --ray-slope holds the slope of the trunk sightings' offset along the line of sight (per metre of range) at B
 instead of measuring it; the constant is still measured. A slope scales every sighting's range, which to the
 trunks is one unknown with the path's scale: with --scale and the slope measured, the trunks carry no scale.
@@ -161,6 +168,7 @@ with the correction. --overlap does not go with --session or --densify.";
 struct Args {
     dump: PathBuf,
     start: Option<PathBuf>,
+    odometry: Option<PathBuf>,
     out: PathBuf,
     withhold: Vec<(f64, f64)>,
     no_loops: bool,
@@ -238,6 +246,7 @@ fn parse_args() -> Result<Args, String> {
     let mut withhold = Vec::new();
     let mut no_loops = false;
     let mut start = None;
+    let mut odometry = None;
     let (mut trees, mut trunk_points, mut ground) = (None, None, None);
     let (mut photos, mut photo_sigma, mut photo_calib) = (None, 0.4, false);
     let mut calib_prior = [1.0, 0.0, 0.1, 0.0];
@@ -279,6 +288,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--no-loops" => no_loops = true,
             "--start" => start = Some(PathBuf::from(value()?)),
+            "--odometry" => odometry = Some(PathBuf::from(value()?)),
             "--threads" => cfg.threads = number(value()?)? as usize,
             "--min-inliers" => cfg.min_inliers = number(value()?)? as usize,
             "--min-agree" => cfg.min_agree = number(value()?)?,
@@ -502,6 +512,9 @@ fn parse_args() -> Result<Args, String> {
     if window_on && trees.is_none() {
         return Err("--window needs --trees".into());
     }
+    if odometry.is_some() && (!sessions.is_empty() || inject != 0.0) {
+        return Err("--odometry does not go with --session or --inject-drift".into());
+    }
     if densify > 0.0 && (!no_loops || !sessions.is_empty() || overlap_on) {
         return Err(
             "--densify needs --no-loops and no --session or --overlap (its keyframes have no points)"
@@ -525,6 +538,7 @@ fn parse_args() -> Result<Args, String> {
     cfg.graph.cal_info = [tilt, tilt, yaw, clock, shift, shift, shift];
     Ok(Args {
         start,
+        odometry,
         trees,
         trunk_points,
         ground,
@@ -574,6 +588,17 @@ fn against(a: &Pose, b: &Pose) -> (f64, f64, f64) {
 
 /// Every frame, carried by the keyframes either side of it.
 fn carry_frames(kfs: &[Keyframe], frames: &[(f64, Pose)], poses: &[Pose]) -> Vec<(f64, Pose)> {
+    let old: Vec<Pose> = kfs.iter().map(|k| k.pose).collect();
+    carry_frames_from(kfs, &old, frames, poses)
+}
+
+/// The frames carried as their keyframes moved from `old` to `poses`.
+fn carry_frames_from(
+    kfs: &[Keyframe],
+    old: &[Pose],
+    frames: &[(f64, Pose)],
+    poses: &[Pose],
+) -> Vec<(f64, Pose)> {
     let mut out = Vec::with_capacity(frames.len());
     let mut k = 0;
     for (t, f) in frames {
@@ -588,7 +613,7 @@ fn carry_frames(kfs: &[Keyframe], frames: &[(f64, Pose)], poses: &[Pose]) -> Vec
         };
         out.push((
             *t,
-            graph::carry(f, &kfs[k].pose, &poses[k], &kfs[n].pose, &poses[n], u),
+            graph::carry(f, &old[k], &poses[k], &old[n], &poses[n], u),
         ));
     }
     out
@@ -1872,6 +1897,32 @@ fn write_sessions(
     w.flush().map_err(io)
 }
 
+/// The path of --odometry at the keyframes' and the frames' times (each must be one of its
+/// poses).
+#[allow(clippy::type_complexity)]
+fn odometry_at(
+    path: Vec<(f64, Pose)>,
+    kfs: &[Keyframe],
+    frames: &[(f64, Pose)],
+) -> Result<(Vec<Pose>, Vec<(f64, Pose)>), String> {
+    let at = |t: f64, what: &str| -> Result<Pose, String> {
+        let i = path.partition_point(|(s, _)| *s < t - 1e-6);
+        match path.get(i) {
+            Some((s, p)) if (s - t).abs() <= 1e-6 => Ok(*p),
+            _ => Err(format!("--odometry has no pose at {what} ({t:.6})")),
+        }
+    };
+    let k = kfs
+        .iter()
+        .map(|k| at(k.t, "a keyframe's time"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let f = frames
+        .iter()
+        .map(|(t, _)| at(*t, "a frame's time").map(|p| (*t, p)))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((k, f))
+}
+
 fn run(a: &Args) -> Result<(), String> {
     let io = |e: std::io::Error| e.to_string();
     let started = Instant::now();
@@ -1890,6 +1941,33 @@ fn run(a: &Args) -> Result<(), String> {
             a.densify
         );
     }
+    // --odometry: the solves hold the steps and tilt of that path, the keyframes' poses only
+    // start them; the output's frames are carried from its frames.
+    let odo_args;
+    let (a, odo_frames) = match &a.odometry {
+        None => (a, None),
+        Some(p) => {
+            let (k, f) = odometry_at(read_tum(p).map_err(io)?, &kfs, &frames)?;
+            let mut d: Vec<f64> = kfs
+                .iter()
+                .zip(&k)
+                .map(|(kf, o)| graph::apart(&kf.pose, o))
+                .collect();
+            d.sort_by(f64::total_cmp);
+            eprintln!(
+                "odometry from {}: {} keyframes, {} frames; the start lies {:.3} m from it at the median keyframe, {:.3} m at most",
+                p.display(),
+                k.len(),
+                f.len(),
+                d[d.len() / 2],
+                d[d.len() - 1]
+            );
+            let mut b = a.clone();
+            b.cfg.graph.odometry = Some(Box::leak(k.into_boxed_slice()));
+            odo_args = b;
+            (&odo_args, Some(f))
+        }
+    };
     // Other recordings of the site (--session): appended in the first's world, their trees and
     // returns merged with its own; the tree-anchor pass then reads the merged files.
     let merged_args;
@@ -2134,7 +2212,10 @@ fn run(a: &Args) -> Result<(), String> {
         }
     }
     let base = match &merged {
-        None => carry_frames(&kfs, &frames, &sol.poses),
+        None => match (&odo_frames, a.cfg.graph.odometry) {
+            (Some(f), Some(o)) => carry_frames_from(&kfs, o, f, &sol.poses),
+            _ => carry_frames(&kfs, &frames, &sol.poses),
+        },
         Some(m) => session_frames(m, &kfs, &frames, &sol.poses, 0).1,
     };
     let poses = match (&a.trees, &a.trunk_points) {
@@ -2166,7 +2247,10 @@ fn run(a: &Args) -> Result<(), String> {
         None => {
             let mut new_kfs: Vec<(f64, Pose)> =
                 kfs.iter().zip(&poses).map(|(k, p)| (k.t, *p)).collect();
-            let mut out = carry_frames(&kfs, &frames, &poses);
+            let mut out = match (&odo_frames, a.cfg.graph.odometry) {
+                (Some(f), Some(o)) => carry_frames_from(&kfs, o, f, &poses),
+                _ => carry_frames(&kfs, &frames, &poses),
+            };
             if let (Some(c), true) = (imu, a.imu_level) {
                 // The world turned so that gravity, as the IMU puts it, points straight down.
                 let tilt = c.state().tilt;
