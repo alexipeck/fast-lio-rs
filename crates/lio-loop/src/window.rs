@@ -467,25 +467,61 @@ pub fn solve(
         .iter()
         .map(|&(n, shared)| (if absolute { n } else { shared }) >= wcfg.min_trees)
         .collect();
-    // The correction at the path's start, as the line through the first two measured windows'
-    // middles puts it: (window, weight) pairs.
-    let start = wins.iter().map(|w| w.t0).fold(f64::INFINITY, f64::min);
-    let mut first = (0..nw).filter(|&w| measured[w]);
-    let gauge: Vec<(usize, f64)> = match (first.next(), first.next()) {
-        (Some(a), Some(b)) => {
-            let u = (start - wins[a].mid()) / (wins[b].mid() - wins[a].mid());
-            vec![(a, 1.0 - u), (b, u)]
+    // The measured windows fall in groups that trees seen in both tie together; how one group
+    // stands to another is not seen. The first group's correction at the path's start is held
+    // at zero: the line through its first two windows' middles carried back to the start, or
+    // its first window alone when the start is more than a window before it (a line carried
+    // far back mostly carries the noise). Each later group's mean correction is held at zero.
+    let mut group: Vec<usize> = (0..nw).collect();
+    fn root(g: &mut [usize], mut i: usize) -> usize {
+        while g[i] != i {
+            g[i] = g[g[i]];
+            i = g[i];
         }
-        (Some(a), None) => vec![(a, 1.0)],
-        _ => Vec::new(),
-    };
+        i
+    }
+    for list in by_tree.values() {
+        let mut ws: Vec<usize> = list
+            .iter()
+            .map(|&i| stems[i].window)
+            .filter(|&w| measured[w])
+            .collect();
+        ws.sort();
+        ws.dedup();
+        for pair in ws.windows(2) {
+            let (a, b) = (root(&mut group, pair[0]), root(&mut group, pair[1]));
+            group[a.max(b)] = a.min(b);
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for w in (0..nw).filter(|&w| measured[w]) {
+        let r = root(&mut group, w);
+        groups.entry(r).or_default().push(w);
+    }
+    let start = wins.iter().map(|w| w.t0).fold(f64::INFINITY, f64::min);
+    let mut gauges: Vec<Vec<(usize, f64)>> = Vec::new();
+    for (k, list) in groups.values().enumerate() {
+        if k > 0 {
+            let n = list.len() as f64;
+            gauges.push(list.iter().map(|&w| (w, 1.0 / n)).collect());
+            continue;
+        }
+        let a = list[0];
+        gauges.push(match list.get(1) {
+            Some(&b) if wins[a].mid() - start <= wins[a].t1 - wins[a].t0 => {
+                let u = (start - wins[a].mid()) / (wins[b].mid() - wins[a].mid());
+                vec![(a, 1.0 - u), (b, u)]
+            }
+            _ => vec![(a, 1.0)],
+        });
+    }
     let ctx = Ctx {
         stems,
         by_tree: &by_tree,
         windows_of_tree: &windows_of_tree,
         centres: &centres,
         measured: &measured,
-        gauge: &gauge,
+        gauges: &gauges,
         wcfg,
     };
     let (xt, ct, fit) = part(&ctx, Part::Tilt, &vec![0.0; 5 * nw]);
@@ -524,7 +560,7 @@ struct Ctx<'a> {
     windows_of_tree: &'a HashMap<usize, usize>,
     centres: &'a [P2],
     measured: &'a [bool],
-    gauge: &'a [(usize, f64)],
+    gauges: &'a [Vec<(usize, f64)>],
     wcfg: &'a WindowConfig,
 }
 
@@ -672,9 +708,11 @@ fn part(c: &Ctx, which: Part, tilt: &[f64]) -> (Vec<f64>, Vec<f64>, WindowFit) {
             }
         }
         for p in (0..5).filter(|&p| ours(p) && !(absolute && p >= 3)) {
-            for &(a, ca) in c.gauge {
-                for &(b, cb) in c.gauge {
-                    s[(5 * a + p) * dim + 5 * b + p] += 1e10 * ca * cb;
+            for gauge in c.gauges {
+                for &(a, ca) in gauge {
+                    for &(b, cb) in gauge {
+                        s[(5 * a + p) * dim + 5 * b + p] += 1e10 * ca * cb;
+                    }
                 }
             }
         }
