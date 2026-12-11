@@ -495,7 +495,7 @@ pub(crate) fn solve3(h: &[[f64; 3]; 3], g: &[f64; 3]) -> Option<[f64; 3]> {
 }
 
 /// The arc the points cover about `c` (rad): the full turn less the widest empty gap.
-fn arc(p: &[P2], c: P2) -> f64 {
+pub(crate) fn arc(p: &[P2], c: P2) -> f64 {
     let mut a: Vec<f64> = p.iter().map(|q| (q[1] - c[1]).atan2(q[0] - c[0])).collect();
     if a.len() < 2 {
         return 0.0;
@@ -510,7 +510,13 @@ fn arc(p: &[P2], c: P2) -> f64 {
 
 /// A circle of radius `r` through `p`, from the centre `c`. Returns the centre, Σ n nᵀ over
 /// the returns on the circle, those returns and their RMS.
-fn fit_fixed(p: &[P2], r: f64, mut c: P2, cut: f64, inlier: f64) -> Option<(P2, M2, Vec<P2>, f64)> {
+pub(crate) fn fit_fixed(
+    p: &[P2],
+    r: f64,
+    mut c: P2,
+    cut: f64,
+    inlier: f64,
+) -> Option<(P2, M2, Vec<P2>, f64)> {
     for _ in 0..15 {
         let (mut h, mut g) = ([[0.0; 2]; 2], [0.0; 2]);
         for q in p {
@@ -570,12 +576,12 @@ pub fn slice_of(tree: &Tree, z: f64) -> Option<usize> {
     (s >= 0.0 && (s as usize) < SLICES).then_some(s as usize)
 }
 
-fn slice_mid(tree: &Tree, s: usize) -> f64 {
+pub(crate) fn slice_mid(tree: &Tree, s: usize) -> f64 {
     tree.z - BELOW + (s as f64 + 0.5) * SLICE
 }
 
 /// A group's returns in the world at `pose`, by slice (horizontal place only).
-fn slices(g: &Group, tree: &Tree, pose: &Pose) -> [Vec<P2>; SLICES] {
+pub(crate) fn slices(g: &Group, tree: &Tree, pose: &Pose) -> [Vec<P2>; SLICES] {
     let mut out: [Vec<P2>; SLICES] = Default::default();
     for p in &g.points {
         let w = pose.apply([f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]);
@@ -595,13 +601,13 @@ pub(crate) fn median(v: &mut [f64]) -> Option<f64> {
 }
 
 /// A trunk found in one slice's returns.
-struct Sight {
-    c: P2,
+pub(crate) struct Sight {
+    pub(crate) c: P2,
     /// Σ n nᵀ over the returns on the circle.
-    h: M2,
-    on: Vec<P2>,
-    rms: f64,
-    arc: f64,
+    pub(crate) h: M2,
+    pub(crate) on: Vec<P2>,
+    pub(crate) rms: f64,
+    pub(crate) arc: f64,
 }
 
 const VOTE_CELL: f64 = 0.02;
@@ -619,7 +625,7 @@ fn sight(p: &[P2], r: f64, sensor: P2, expect: P2, cfg: &AnchorConfig) -> Option
 /// As [`sight`], every candidate: the three best-voted centres at least a radius (and 0.1 m)
 /// from each other, each fitted and tested, best-voted first. Which of them is the trunk is
 /// settled across the slices ([`straight`]).
-fn sights(p: &[P2], r: f64, sensor: P2, expect: P2, cfg: &AnchorConfig) -> Vec<Sight> {
+pub(crate) fn sights(p: &[P2], r: f64, sensor: P2, expect: P2, cfg: &AnchorConfig) -> Vec<Sight> {
     if p.len() < cfg.min_inliers {
         return Vec::new();
     }
@@ -709,7 +715,7 @@ fn sights(p: &[P2], r: f64, sensor: P2, expect: P2, cfg: &AnchorConfig) -> Vec<S
 /// most one a slice: those within `cfg.straight` of the straight line, leaning at most 15°,
 /// that the most slices have a candidate on (of equals the line they lie nearest to). None
 /// when fewer than `cfg.straight_slices` slices are on it.
-fn straight(found: &[Vec<Sight>], z: &[f64], cfg: &AnchorConfig) -> Vec<Option<usize>> {
+pub(crate) fn straight(found: &[Vec<Sight>], z: &[f64], cfg: &AnchorConfig) -> Vec<Option<usize>> {
     let none = vec![None; found.len()];
     let mut best: Option<(usize, f64, Vec<Option<usize>>)> = None;
     for a in 0..found.len() {

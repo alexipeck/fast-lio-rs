@@ -30,6 +30,7 @@ pub mod register;
 pub mod session;
 pub mod terrain;
 pub mod wide;
+pub mod window;
 
 use std::sync::{Arc, OnceLock};
 

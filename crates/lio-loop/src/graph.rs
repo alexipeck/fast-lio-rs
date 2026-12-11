@@ -214,6 +214,9 @@ pub struct GraphConfig {
     pub iterations: usize,
     /// Landmark sightings: full weight up to this many sigmas, falling off beyond.
     pub point_huber: f64,
+    /// Each keyframe's pose held to where its windows' trunks put it (`--window`;
+    /// [`crate::window`]): off when None.
+    pub window: Option<&'static crate::window::Priors>,
     /// The information (1/σ²) holding each lens's calibration unknowns ([`CAL`]) to zero (the
     /// job's calibration); used only where lenses are solved ([`solve_cal`]).
     pub cal_info: [f64; CAL],
@@ -233,6 +236,7 @@ impl Default for GraphConfig {
             gravity: 0.0,
             iterations: 30,
             point_huber: 2.5,
+            window: None,
             cal_info: [1.0; CAL],
             imu: None,
         }
@@ -436,6 +440,9 @@ pub fn tilt_cost(odo: &[Pose], x: &[Pose], cfg: &GraphConfig) -> f64 {
             let d: V3 = log(&mul(&x[k].r, &transpose(&odo[k].r)));
             s += level * (d[0] * d[0] + d[1] * d[1]);
         }
+    }
+    if let Some(w) = cfg.window {
+        s += w.cost(x);
     }
     s
 }
@@ -878,6 +885,13 @@ fn assemble(
                 }
             }
         }
+    }
+    if let Some(w) = cfg.window {
+        w.linearise(
+            x,
+            &mut |k, a, b, v| *h.at(kd * k + a, kd * k + b) += v,
+            &mut |k, a, v| g[kd * k + a] += v,
+        );
     }
     for lm in landmarks {
         if nl > 0

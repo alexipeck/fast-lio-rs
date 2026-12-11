@@ -19,6 +19,7 @@ use lio_loop::math::{Pose, mul, sub, transpose};
 use lio_loop::session::{self, Merged, Offset, SessionArgs};
 use lio_loop::terrain::{self, TerrainConfig};
 use lio_loop::wide::{self, WideConfig};
+use lio_loop::window::{self, WindowConfig};
 use lio_loop::{LoopConfig, Verdict, candidates, graph, kept_edges, run_jobs, solve};
 
 const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--withhold T0:T1]... [--no-loops] [--threads N]
@@ -36,7 +37,9 @@ const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--withhold T0:T1]... 
       [--imu-factors [--imu-bias | --imu-bias-fixed GX,GY,GZ,AX,AY,AZ] [--imu FILE] [--imu-gyro-noise 0.003]
        [--imu-acc-noise 0.03] [--imu-gyro-walk 1e-5] [--imu-acc-walk 1e-4] [--imu-g 9.81] [--imu-sigma-scale 1]
        [--imu-tilt-prior 5] [--imu-bias-prior 0.1,1]]
-      [--imu-level] [--graph-iterations 30]
+      [--imu-level] [--graph-iterations 30] [--level 0.2]
+      [--window SECONDS [--window-use tilt[,heading][,shift]] [--window-lean-prior DEG] [--window-weight 1]
+       [--window-rounds 1] [--window-min-trees 3] [--window-stems FILE]] [--densify SECONDS]
 DUMP holds keyframes.bin and frames.tum (lio-sch16t --keyframes). --withhold leaves out every
 redetection with either keyframe between T0 and T1 (s from the first frame), to score a place
 without its own loops. --no-loops solves with the odometry alone. --start replaces the dump's
@@ -106,7 +109,21 @@ and the report gives the bias, gravity's tilt and each step's misfit before and 
 --imu-level (with or without --imu-factors) turns the output (keyframes.tum, trajectory.tum; not base.tum) so
 that gravity, as fitted to the IMU (the tilt of the last solve, or of the fit to the start path), is the
 vertical: FAST-LIO's levelled world can lean (0.64 deg on the sim, from the accelerometer's bias at the start).
---graph-iterations caps the Levenberg-Marquardt iterations of every graph solve.";
+--graph-iterations caps the Levenberg-Marquardt iterations of every graph solve.
+--level holds every keyframe's roll and pitch to the odometry's to DEG (0.2; with --gravity on, --gravity does instead).
+--window (with trees) adds the trunks over windows of SECONDS (each starting half a window after the one before) to
+the tree-anchor pass (lio_loop::window): in each window the returns on each trunk, laid together at the path, give its
+axis (where it stands at breast height and how it leans); each window's correction (a shift, a turn about the vertical,
+a tilt) and each tree's own centre and lean are solved from every window's trunks, the first window measured held as
+it is, and each keyframe's pose is then held to where its windows' corrections put it, by the parts --window-use
+names (tilt by default: the roll and pitch the trunks' landmarks cannot move; loosen --level, or --gravity with
+--terrain, to let them). --window-lean-prior holds each tree's lean about upright to DEG (0: free, only how the windows'
+tilts differ is measured). --window-weight multiplies the corrections' information; --window-rounds measures and
+solves again at the solved poses; a window is measured with --window-min-trees trunks also seen in another window.
+--window-stems reads the windows' trunks from FILE (as OUT/stems.tsv) instead of fitting them. OUT then also holds
+windows.tsv (each window's correction, before and after) and stems.tsv.
+--densify takes frames of the path as keyframes too, so that no two are more than SECONDS apart (with --no-loops:
+they have no points).";
 
 #[derive(Clone)]
 struct Args {
@@ -140,6 +157,9 @@ struct Args {
     imu: Option<(ImuConfig, Option<PathBuf>)>,
     imu_factors: bool,
     imu_level: bool,
+    window: Option<WindowConfig>,
+    window_stems: Option<PathBuf>,
+    densify: f64,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -166,6 +186,8 @@ fn parse_args() -> Result<Args, String> {
     let (mut imu_on, mut imu_walk, mut imu_fixed, mut imu_file) = (false, false, None, None);
     let mut imu_level = false;
     let mut icfg = ImuConfig::default();
+    let (mut window_on, mut wcfg, mut window_stems) = (false, WindowConfig::default(), None);
+    let mut densify = 0.0;
     let mut positional = Vec::new();
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -321,6 +343,29 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|_| "--imu-bias-prior takes two numbers".to_string())?;
             }
             "--graph-iterations" => cfg.graph.iterations = number(value()?)? as usize,
+            "--level" => cfg.graph.level = number(value()?)?.to_radians(),
+            "--window" => {
+                window_on = true;
+                wcfg.length = number(value()?)?;
+            }
+            "--window-use" => {
+                let v = value()?;
+                (wcfg.tilt, wcfg.heading, wcfg.shift) = (false, false, false);
+                for part in v.split(',') {
+                    match part {
+                        "tilt" => wcfg.tilt = true,
+                        "heading" => wcfg.heading = true,
+                        "shift" => wcfg.shift = true,
+                        _ => return Err(format!("--window-use: unknown part {part}")),
+                    }
+                }
+            }
+            "--window-lean-prior" => wcfg.lean_prior = number(value()?)?.to_radians(),
+            "--window-weight" => wcfg.weight = number(value()?)?,
+            "--window-rounds" => wcfg.rounds = (number(value()?)? as usize).max(1),
+            "--window-min-trees" => wcfg.min_trees = number(value()?)? as usize,
+            "--window-stems" => window_stems = Some(PathBuf::from(value()?)),
+            "--densify" => densify = number(value()?)?,
             "-h" | "--help" => return Err(String::new()),
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             _ => positional.push(arg),
@@ -353,6 +398,14 @@ fn parse_args() -> Result<Args, String> {
         .to_radians();
     if photo_calib && photos.is_none() {
         return Err("--photo-calib needs --photos".into());
+    }
+    if window_on && trees.is_none() {
+        return Err("--window needs --trees".into());
+    }
+    if densify > 0.0 && (!no_loops || !sessions.is_empty()) {
+        return Err(
+            "--densify needs --no-loops and no --session (its keyframes have no points)".into(),
+        );
     }
     // A sigma of 0 holds that part at the job's.
     let info = |sigma: f64| {
@@ -392,6 +445,9 @@ fn parse_args() -> Result<Args, String> {
         imu: (imu_on || imu_level).then_some((icfg, imu_file)),
         imu_factors: imu_on,
         imu_level,
+        window: window_on.then_some(wcfg),
+        window_stems,
+        densify,
         dump: dump.into(),
         out: out.into(),
         withhold,
@@ -603,6 +659,65 @@ fn terrain_pass(a: &Args, kfs: &[Keyframe], start: &[Pose], edges: &[graph::Edge
 
 /// Each lens's calibration as solved, with its sigma from the solve's information (the prior
 /// included) and the correlation of the yaw with the clock; to stderr and OUT/calib.tsv.
+/// What every window round needs besides the poses.
+struct Window0<'a> {
+    kfs: &'a [Keyframe],
+    groups: &'a [anchor::Group],
+    trees: &'a [Tree],
+    radius: &'a [[f64; anchor::SLICES]],
+    cfg: &'a AnchorConfig,
+    t0: f64,
+}
+
+/// One round of --window at `poses`: the windows' trunks (fitted, or read from --window-stems in
+/// the first round), their corrections, a line of what they say, OUT/windows.tsv and
+/// OUT/stems.tsv (appended after the first round); returns the keyframes' priors.
+fn window_round(
+    a: &Args,
+    w: &WindowConfig,
+    c: &Window0,
+    poses: &[Pose],
+    round: usize,
+    label: &str,
+) -> Result<window::Priors, String> {
+    let io = |e: std::io::Error| e.to_string();
+    let began = Instant::now();
+    let (wins, stems) = match &a.window_stems {
+        Some(p) if round == 0 => window::read_stems(p, c.trees, c.kfs).map_err(io)?,
+        _ => {
+            let wins = window::windows(c.kfs, w.length);
+            let stems = window::measure(c.groups, c.trees, c.radius, poses, &wins, w, c.cfg);
+            (wins, stems)
+        }
+    };
+    let (corr, fit) = window::solve(&stems, &wins, poses, w);
+    eprintln!(
+        "window {} s, {label}: {}; {:.1} s",
+        w.length,
+        window::summary(&wins, &corr, &fit, c.t0, 60.0),
+        began.elapsed().as_secs_f64()
+    );
+    window::write_windows(
+        &a.out.join("windows.tsv"),
+        round,
+        &wins,
+        &corr,
+        c.t0,
+        round > 0,
+    )
+    .map_err(io)?;
+    window::write_stems(
+        &a.out.join("stems.tsv"),
+        round,
+        &stems,
+        &wins,
+        c.trees,
+        round > 0,
+    )
+    .map_err(io)?;
+    Ok(window::priors(&wins, &corr, c.kfs, poses, w))
+}
+
 fn calib_report(
     a: &Args,
     lenses: &[String],
@@ -892,6 +1007,22 @@ fn anchor_pass(
             from,
         }
     };
+    // --window: each window's trunks measured at the start, and each keyframe held to where its
+    // windows' corrections put it.
+    let t0 = frames.first().map_or(0.0, |f| f.0);
+    let mut graph_cfg = a.cfg.graph;
+    if let Some(w) = &a.window {
+        let w0 = Window0 {
+            kfs,
+            groups: &groups,
+            trees: &trees,
+            radius: &radius,
+            cfg: &cfg,
+            t0,
+        };
+        let pr = window_round(a, w, &w0, start, 0, "at the start")?;
+        graph_cfg.window = Some(Box::leak(Box::new(pr)));
+    }
     let mut sol = anchor::solve_wide(
         kfs,
         start,
@@ -905,7 +1036,7 @@ fn anchor_pass(
         &photos,
         &theta0,
         &cfg,
-        &a.cfg.graph,
+        &graph_cfg,
         a.wide
             .map(|w| (&make as &dyn Fn(&[Fit], &AnchorConfig) -> wide::Plan, w)),
     );
@@ -947,22 +1078,14 @@ fn anchor_pass(
                                 coarse_rounds: 0,
                                 ..w
                             },
-                            &a.cfg.graph,
+                            &graph_cfg,
                         );
                         (p, r)
                     }
                     _ => {
                         let s = anchor::settle_cal(
-                            &odo,
-                            start,
-                            &sol.poses,
-                            &sol.calib,
-                            edges,
-                            &all,
-                            &used,
-                            &heights,
-                            &weighed,
-                            &a.cfg.graph,
+                            &odo, start, &sol.poses, &sol.calib, edges, &all, &used, &heights,
+                            &weighed, &graph_cfg,
                         );
                         sol.calib = s.theta;
                         sol.calib_cov = s.cov;
@@ -980,6 +1103,55 @@ fn anchor_pass(
             }
         }
         terrain_line("after", &terrain_at(a, kfs, &sol.poses, Some(sigma)).check);
+    }
+    // --window-rounds: the windows measured again at the solved poses, and the trunks' settle run
+    // again from there; then what the windows say of the path the pass arrived at.
+    if let Some(w) = &a.window {
+        let w0 = Window0 {
+            kfs,
+            groups: &groups,
+            trees: &trees,
+            radius: &radius,
+            cfg: &cfg,
+            t0,
+        };
+        if w.rounds > 1 && a.wide.is_some() {
+            eprintln!("window: --window-rounds does not go with --wide; one round");
+        } else if !sol.rounds.is_empty() {
+            let odo: Vec<Pose> = kfs.iter().map(|k| k.pose).collect();
+            let weighed = AnchorConfig {
+                offset: sol.offset,
+                sigma_floor: sol.sigma,
+                sigma_loose: sol.sigma_loose,
+                ..cfg
+            };
+            let all = [sol.before.as_slice(), photos.as_slice()].concat();
+            for round in 1..w.rounds {
+                let pr = window_round(
+                    a,
+                    w,
+                    &w0,
+                    &sol.poses,
+                    round,
+                    &format!("round {}", round + 1),
+                )?;
+                graph_cfg.window = Some(Box::leak(Box::new(pr)));
+                let s = anchor::settle_cal(
+                    &odo, start, &sol.poses, &sol.calib, edges, &all, &used, &heights, &weighed,
+                    &graph_cfg,
+                );
+                let moved: Vec<String> = s.rounds.iter().map(|m| format!("{m:.4}")).collect();
+                eprintln!(
+                    "window round {}: solved again; rounds moved a keyframe at most {} m",
+                    round + 1,
+                    moved.join(", ")
+                );
+                sol.calib = s.theta;
+                sol.calib_cov = s.cov;
+                sol.poses = s.poses;
+            }
+        }
+        window_round(a, w, &w0, &sol.poses, w.rounds, "after")?;
     }
     if !gfits.is_empty() {
         height_line(
@@ -1486,6 +1658,16 @@ fn run(a: &Args) -> Result<(), String> {
     let mut frames = read_tum(&a.dump.join("frames.tum")).map_err(io)?;
     if let Some(p) = &a.start {
         frames = restart(&mut kfs, &frames, read_tum(p).map_err(io)?)?;
+    }
+    if a.densify > 0.0 {
+        let before = kfs.len();
+        kfs = window::densify(&kfs, &frames, a.densify);
+        eprintln!(
+            "densify: {} keyframes, {} of them frames taken so that none is more than {} s from the next",
+            kfs.len(),
+            kfs.len() - before,
+            a.densify
+        );
     }
     // Other recordings of the site (--session): appended in the first's world, their trees and
     // returns merged with its own; the tree-anchor pass then reads the merged files.
