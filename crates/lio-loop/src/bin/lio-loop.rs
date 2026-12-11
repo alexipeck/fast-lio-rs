@@ -27,7 +27,7 @@ const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--withhold T0:T1]... 
        [--straight 0.03] [--straight-slices 3] [--anchor check|always|never] [--drift-factor 3]
        [--inject-drift DEG-PER-M]]
       [--terrain [--terrain-cell 6] [--terrain-range 20] [--terrain-rounds 2]] [--gravity DEG]
-      [--overlap [--overlap-cell 2] [--overlap-share 0.3] [--overlap-reach 20] [--overlap-near 0] [--overlap-ratio 1.5]
+      [--overlap [--overlap-cell 2] [--overlap-share 0.3] [--overlap-reach 20] [--overlap-near 0] [--overlap-ratio 3]
        [--overlap-passes 4] [--overlap-max 4000] [--overlap-agree 9] [--overlap-trunks 0]]
 DUMP holds keyframes.bin and frames.tum (lio-sch16t --keyframes). --withhold leaves out every
 redetection with either keyframe between T0 and T1 (s from the first frame), to score a place
@@ -66,7 +66,7 @@ between them, not the track just followed) is searched when --overlap-share of t
 is in both; the best of each run of neighbouring old
 keyframes, at most --overlap-passes a keyframe, at most --overlap-max searches in all (most
 shared kept). --overlap-near M also pairs keyframes M m or more of travel apart when the travel
-between them is at least 1.5 times the distance between them (a turn onto the next lane). The
+between them is at least --overlap-ratio times the distance between them (a turn onto the next lane). The
 searches are accepted as any other, but a confirming neighbour must have matched an old keyframe
 within --overlap-agree of this one's, and with --trees and --overlap-trunks M, the trunks seen
 from both sides must agree with the correction to M m (median; none seen: kept; 0, the default:
