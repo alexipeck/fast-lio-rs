@@ -366,6 +366,10 @@ pub struct AnchorConfig {
     pub gate_pairs: usize,
     /// Pairs of passes further apart in time than this (s) are also reported on their own.
     pub gate_far: f64,
+    /// Each return in a sighting's circle fit weighted by cos^k θ, θ its ray's incidence on the
+    /// circle where the ray meets it (cos held at or above cos 85°: no return is dropped for it);
+    /// this is k. 0 (the default): every return alike.
+    pub incidence_weight: f64,
 }
 
 /// When the tree-anchor solve runs.
@@ -406,6 +410,7 @@ impl Default for AnchorConfig {
             gate_factor: 3.0,
             gate_pairs: 10,
             gate_far: 150.0,
+            incidence_weight: 0.0,
         }
     }
 }
@@ -519,9 +524,46 @@ pub(crate) fn arc(p: &[P2], c: P2) -> f64 {
 pub(crate) fn fit_fixed(
     p: &[P2],
     r: f64,
+    c: P2,
+    cut: f64,
+    inlier: f64,
+) -> Option<(P2, M2, Vec<P2>, f64)> {
+    fit_fixed_seen(p, r, c, cut, inlier, None)
+}
+
+/// The weight cos^k θ of a return at `q` seen from `sensor` on the circle (`c`, `r`): θ where its
+/// ray meets the circle (at the return itself, noise would lend weight to returns that read short
+/// on grazing rays and pull the centre towards the sensor); a ray that misses it takes the floor.
+pub(crate) fn incidence_weight(q: P2, sensor: P2, c: P2, r: f64, k: f64) -> f64 {
+    const FLOOR: f64 = 0.087_155_742_747_658_17; // cos 85°
+    let d = [q[0] - sensor[0], q[1] - sensor[1]];
+    let l = d[0].hypot(d[1]);
+    if l < 1e-9 {
+        return 1.0;
+    }
+    let u = [d[0] / l, d[1] / l];
+    let o = [sensor[0] - c[0], sensor[1] - c[1]];
+    let b = o[0] * u[0] + o[1] * u[1];
+    let disc = b * b - (o[0] * o[0] + o[1] * o[1] - r * r);
+    let cos = if disc < 0.0 || r <= 0.0 {
+        FLOOR
+    } else {
+        let t = -b - disc.sqrt();
+        let h = [o[0] + t * u[0], o[1] + t * u[1]];
+        (-(h[0] * u[0] + h[1] * u[1]) / r).clamp(FLOOR, 1.0)
+    };
+    cos.powf(k)
+}
+
+/// As [`fit_fixed`], each return weighted by its incidence as seen from `seen.0` with power
+/// `seen.1` ([`incidence_weight`]) where given.
+pub(crate) fn fit_fixed_seen(
+    p: &[P2],
+    r: f64,
     mut c: P2,
     cut: f64,
     inlier: f64,
+    seen: Option<(P2, f64)>,
 ) -> Option<(P2, M2, Vec<P2>, f64)> {
     for _ in 0..15 {
         let (mut h, mut g) = ([[0.0; 2]; 2], [0.0; 2]);
@@ -533,7 +575,12 @@ pub(crate) fn fit_fixed(
             }
             let e = l - r;
             // Returns far off the circle are something else (a branch, the next stem).
-            let w = if e.abs() > cut { 0.0 } else { huber(e, 0.02) };
+            let mut w = if e.abs() > cut { 0.0 } else { huber(e, 0.02) };
+            if let Some((sensor, k)) = seen
+                && w > 0.0
+            {
+                w *= incidence_weight(*q, sensor, c, r, k);
+            }
             let n = [d[0] / l, d[1] / l];
             for u in 0..2 {
                 g[u] += w * n[u] * e;
@@ -677,7 +724,8 @@ pub(crate) fn sights(p: &[P2], r: f64, sensor: P2, expect: P2, cfg: &AnchorConfi
     }
     let mut out: Vec<Sight> = Vec::new();
     for start in starts {
-        let Some((c, h, on, rms)) = fit_fixed(p, r, start, 0.08, cfg.inlier) else {
+        let seen = (cfg.incidence_weight != 0.0).then_some((sensor, cfg.incidence_weight));
+        let Some((c, h, on, rms)) = fit_fixed_seen(p, r, start, 0.08, cfg.inlier, seen) else {
             continue;
         };
         if out
@@ -2065,6 +2113,51 @@ pub fn write_fits(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incidence_weight_on_the_circle() {
+        // Square on: 1; a ray past the circle: the floor; 60° on its way in: 0.5^k.
+        let (c, r) = ([0.0, 0.0], 1.0);
+        assert!((incidence_weight([-1.0, 0.0], [-5.0, 0.0], c, r, 2.0) - 1.0).abs() < 1e-12);
+        let floor = incidence_weight([-1.0, 3.0], [-5.0, 3.0], c, r, 1.0);
+        assert!((floor - 85f64.to_radians().cos()).abs() < 1e-12);
+        let h = [-(60f64.to_radians().cos()), 60f64.to_radians().sin()];
+        let w = incidence_weight(h, [-5.0, h[1]], c, r, 2.0);
+        assert!((w - 0.25).abs() < 1e-9, "{w}");
+        // Off: the same fit, bit for bit.
+        let p = arc_points([3.0, -2.0], 0.12, 2.0, 4.5, 60);
+        let a = fit_fixed(&p, 0.12, [3.05, -1.95], 0.15, 0.03).unwrap();
+        let b = fit_fixed_seen(&p, 0.12, [3.05, -1.95], 0.15, 0.03, None).unwrap();
+        assert_eq!(a.0, b.0);
+        // On, an arc with its grazing ends pushed 2 cm out: the centre moves less towards the sensor.
+        let sensor = [3.0 - 6.0 * 3.25f64.cos(), -2.0 - 6.0 * 3.25f64.sin()];
+        let biased: Vec<P2> = p
+            .iter()
+            .map(|q| {
+                let d = [q[0] - 3.0, q[1] + 2.0];
+                let l = d[0].hypot(d[1]);
+                let to = [sensor[0] - 3.0, sensor[1] + 2.0];
+                let cos = (d[0] * to[0] + d[1] * to[1]) / (l * to[0].hypot(to[1]));
+                let push = 0.02 * (1.0 - cos.max(0.0));
+                [q[0] + push * d[0] / l, q[1] + push * d[1] / l]
+            })
+            .collect();
+        let plain = fit_fixed(&biased, 0.12, [3.05, -1.95], 0.15, 0.05)
+            .unwrap()
+            .0;
+        let seen = fit_fixed_seen(
+            &biased,
+            0.12,
+            [3.05, -1.95],
+            0.15,
+            0.05,
+            Some((sensor, 2.0)),
+        )
+        .unwrap()
+        .0;
+        let err = |c: P2| (c[0] - 3.0).hypot(c[1] + 2.0);
+        assert!(err(seen) < err(plain), "{} {}", err(seen), err(plain));
+    }
 
     fn arc_points(c: P2, r: f64, from: f64, to: f64, n: usize) -> Vec<P2> {
         (0..n)
