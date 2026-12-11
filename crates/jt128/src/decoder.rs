@@ -360,6 +360,7 @@ impl Decoder {
                     dt_ms: 0.0,
                     range: distance,
                     confidence: p.confidence(b, ch).unwrap_or(0),
+                    channel: ch as u8,
                 };
                 self.frame.push((t_ns, point));
             }
