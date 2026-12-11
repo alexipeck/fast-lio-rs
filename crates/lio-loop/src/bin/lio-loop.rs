@@ -56,7 +56,8 @@ it has none there), such as the first pass's (FAST-LIO's frames.tum,
 or the drifted start of a test), in place of the keyframes' own poses (the dump's or --start's),
 which then only start the solve; the output's frames between keyframes are carried from it too.
 On a later pass of the refinement loop each pass then has the same odometry, and does not take
-an earlier pass's corrections as measured again. Not with --session or --inject-drift.
+an earlier pass's corrections as measured again (the matches and trunks are still measured on the
+start path, so a later pass can still move). Not with --session or --inject-drift.
 --trees and --trunk-points (lio-sch16t --trunk-points, placed by this run's trajectory.tum
 without them) add the tree-anchor pass: the path is solved again with each trunk a landmark.
 --photos (rescan bearings, on the camera job placed on DUMP's path) adds each photo's bearing to
@@ -143,7 +144,7 @@ M m of odometry travelled, each held to the one before by --scale-walk (% per se
 longer holds the path's length; what is metric across keyframes does (loops, trunks, the ground, the IMU).
 The report gives the scale each solve found and its sigma; OUT/scale.tsv the segments of the last.
 With --start the odometry is the start path, so a later pass finds what is left of the scale on it;
-with --odometry it is that path, so every pass finds the whole scale again.
+with --odometry it is that path, so every pass solves the whole scale again, not what is left of it.
 --ray-slope holds the slope of the trunk sightings' offset along the line of sight (per metre of range) at B
 instead of measuring it; the constant is still measured. A slope scales every sighting's range, which to the
 trunks is one unknown with the path's scale: with --scale and the slope measured, the trunks carry no scale.
