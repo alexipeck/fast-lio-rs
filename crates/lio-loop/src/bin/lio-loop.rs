@@ -28,7 +28,7 @@ const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--withhold T0:T1]... 
        [--inject-drift DEG-PER-M]]
       [--terrain [--terrain-cell 6] [--terrain-range 20] [--terrain-rounds 2]] [--gravity DEG]
       [--overlap [--overlap-cell 2] [--overlap-share 0.3] [--overlap-reach 20] [--overlap-near 0]
-       [--overlap-passes 4] [--overlap-max 4000] [--overlap-agree 9] [--overlap-trunks 0.15]]
+       [--overlap-passes 4] [--overlap-max 4000] [--overlap-agree 9] [--overlap-trunks 0]]
 DUMP holds keyframes.bin and frames.tum (lio-sch16t --keyframes). --withhold leaves out every
 redetection with either keyframe between T0 and T1 (s from the first frame), to score a place
 without its own loops. --no-loops solves with the odometry alone. --start replaces the dump's
@@ -60,14 +60,17 @@ world's up, not its heading) to the odometry's, which the IMU's gravity levels, 
 --overlap adds searches between every pair of keyframes whose views overlap, neighbouring lanes
 included: each keyframe's points within 30 m, placed at the start poses, counted in cells of
 --overlap-cell m; an older keyframe (every --target-stride-th, at least --min-travel m of travel
-back, its sensor within --overlap-reach m plus the drift allowed) is searched when
---overlap-share of the smaller view's cells is in both; the best of each run of neighbouring old
+back, its sensor within --overlap-reach m plus the drift allowed, and outside the revisit
+search's gate on another pass: the travel between them at least 1.5 times the distance between
+them, not the track just followed) is searched when --overlap-share of the smaller view's cells
+is in both; the best of each run of neighbouring old
 keyframes, at most --overlap-passes a keyframe, at most --overlap-max searches in all (most
 shared kept). --overlap-near M also pairs keyframes M m or more of travel apart when the travel
 between them is at least 1.5 times the distance between them (a turn onto the next lane). The
 searches are accepted as any other, but a confirming neighbour must have matched an old keyframe
-within --overlap-agree of this one's, and with --trees, the trunks seen from both sides must
-agree with the correction to --overlap-trunks m (median; 0: unchecked; none seen: kept). With
+within --overlap-agree of this one's, and with --trees and --overlap-trunks M, the trunks seen
+from both sides must agree with the correction to M m (median; none seen: kept; 0, the default:
+unchecked). --loop-sigma weighs every geometry match (overlap or not). With
 --no-loops, the overlap searches alone run. loops.tsv then has four more columns: source
 (loops or the overlap kind), view_share, trunk slices seen from both sides and their median gap
 with the correction.";
@@ -980,7 +983,7 @@ fn run(a: &Args) -> Result<(), String> {
             }
         }
         eprintln!(
-            "overlap: {} pairs by view overlap, {} of them not searched by the revisit search ({} revisits, {} neighbouring lanes, {} near in travel); {:.1} s",
+            "overlap: {} pairs by view overlap, {} of them not searched by the revisit search ({} revisits, {} on other passes, {} near in travel); {:.1} s",
             found.len(),
             extra.len(),
             by[0],

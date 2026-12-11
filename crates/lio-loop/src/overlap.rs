@@ -30,9 +30,11 @@ pub struct OverlapConfig {
     /// their sensors are at most this far apart, horizontally, plus the drift allowed (m),
     pub reach: f64,
     /// and at least `min_travel` (m, [`LoopConfig::min_travel`]) of travel lies between them.
-    /// Pairs closer in time count when they are this far apart in travel (m, 0: none) and the
-    /// travel between them is at least `near_ratio` times the distance between the sensors: a
-    /// turn onto the next lane, not the track just followed.
+    /// Outside the revisit gate, a pair counts only when the travel between them is at least
+    /// `near_ratio` times the distance between the sensors: another pass (a neighbouring lane,
+    /// the way back), not the track just followed, whose relative pose the odometry already
+    /// holds. Pairs closer in travel than `min_travel` count when they are this far apart in
+    /// travel (m, 0: none) and pass the same test: a turn onto the next lane.
     pub near_travel: f64,
     pub near_ratio: f64,
     /// Old passes tried a keyframe, most shared first.
@@ -42,7 +44,8 @@ pub struct OverlapConfig {
     /// A neighbour confirming a match must have matched an old keyframe within this many.
     pub agree_pair: usize,
     /// The trunks a match brings together must agree to this (m, median horizontal distance;
-    /// 0: not checked).
+    /// 0: not checked, the default: on flight-1 few matches had trunks seen from both sides,
+    /// and real trunk centres seen from opposite sides differ by the near-face offset).
     pub trunk_tol: f64,
 }
 
@@ -58,7 +61,7 @@ impl Default for OverlapConfig {
             passes: 4,
             max_jobs: 4000,
             agree_pair: 9,
-            trunk_tol: 0.15,
+            trunk_tol: 0.0,
         }
     }
 }
@@ -68,7 +71,8 @@ impl Default for OverlapConfig {
 pub enum Kind {
     /// Inside [`crate::candidates`]' gate: the same place, revisited.
     Revisit,
-    /// Far in travel, further apart than that gate: a neighbouring lane.
+    /// Far in travel, further apart than that gate, on another pass: a neighbouring lane or
+    /// the way back.
     Lane,
     /// Near in travel, on a turn ([`OverlapConfig::near_travel`]).
     Near,
@@ -158,8 +162,11 @@ pub fn overlap_candidates(
             let kind = if gap >= cfg.min_travel {
                 if flat <= cfg.reach + drift && d[2].abs() <= cfg.height0 + cfg.height1 * gap {
                     Kind::Revisit
-                } else {
+                } else if gap >= ocfg.near_ratio * flat {
                     Kind::Lane
+                } else {
+                    // The track just followed: the odometry holds it.
+                    continue;
                 }
             } else if ocfg.near_travel > 0.0
                 && gap >= ocfg.near_travel
@@ -376,6 +383,11 @@ mod tests {
         let apart = 2 * cfg.register.target_span + 1;
         for o in &jobs {
             assert!(o.job.i - o.job.j >= apart);
+            if o.kind != Kind::Revisit {
+                let d = sub(kfs[o.job.i].pose.t, kfs[o.job.j].pose.t);
+                let gap = kfs[o.job.i].travel - kfs[o.job.j].travel;
+                assert!(gap >= ocfg.near_ratio * d[0].hypot(d[1]), "{o:?}");
+            }
             assert!(kfs[o.job.i].travel - kfs[o.job.j].travel >= cfg.min_travel);
             assert_eq!(o.job.j % cfg.target_stride, 0);
             assert!(o.share >= ocfg.min_share);
@@ -383,6 +395,14 @@ mod tests {
         for i in 0..kfs.len() {
             assert!(jobs.iter().filter(|o| o.job.i == i).count() <= ocfg.passes);
         }
+    }
+
+    #[test]
+    fn the_track_just_followed_is_not_paired() {
+        // One lane: every pair is the track just followed, which the odometry holds.
+        let kfs: Vec<Keyframe> = lanes().into_iter().take(101).collect();
+        let jobs = overlap_candidates(&kfs, &LoopConfig::default(), &OverlapConfig::default());
+        assert!(jobs.is_empty(), "{} pairs on one lane", jobs.len());
     }
 
     #[test]
