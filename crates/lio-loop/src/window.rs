@@ -19,8 +19,9 @@
 //!    a tilt) and each tree's own centre and lean, found together by least squares over every
 //!    stem (Huber). A tree seen in one window says nothing of that window's correction (its own
 //!    lean takes it up) unless the trees are taken to stand straight on average
-//!    (`lean_prior`); seen in several it says how they differ. The first window measured is held
-//!    as it is, as keyframe 0 is: the corrections are of the path's wander from its start.
+//!    (`lean_prior`); seen in several it says how they differ. The correction at the path's start
+//!    (carried back from the first two windows) is held at zero, as keyframe 0 is: the
+//!    corrections are of the path's wander from its start.
 //! 4. [`Priors`]: each keyframe's pose held to where the corrections of the windows about it put
 //!    it (interpolated between the windows' middles), each window's information shared out among
 //!    its keyframes: a factor in the pose graph ([`crate::graph::GraphConfig::window`]), with
@@ -71,6 +72,11 @@ pub struct WindowConfig {
     pub shift: bool,
     /// The information of every window's correction is multiplied by this.
     pub weight: f64,
+    /// Each keyframe's height held to where the path measured on put it, to this (m; 0: off).
+    /// The odometry's steps are in each keyframe's own frame: where its tilt is corrected and
+    /// its place was right (FAST-LIO's height closes where its tilt wanders), the steps tilt with
+    /// it and would bend the path up or down.
+    pub height: f64,
     /// Measure and solve this many times, each at the poses the one before arrived at.
     pub rounds: usize,
 }
@@ -91,6 +97,7 @@ impl Default for WindowConfig {
             heading: false,
             shift: false,
             weight: 1.0,
+            height: 0.0,
             rounds: 1,
         }
     }
@@ -406,9 +413,11 @@ pub struct WindowFit {
 }
 
 /// The windows' corrections from their stems, with each tree's centre and lean as unknowns
-/// too (eliminated), by Gauss-Newton with Huber weights. Window `g`, the first measured, is
-/// held at zero; with `lean_prior` 0 so is its tilt (only how the windows' tilts differ is
-/// seen), otherwise each tree's lean is held about upright and the tilts are the world's.
+/// too (eliminated), by Gauss-Newton with Huber weights. The correction at the path's start
+/// (the line through the first two measured windows' middles, carried back to it) is held at
+/// zero, as keyframe 0 is; with `lean_prior` 0 so is its tilt (only how the windows' tilts
+/// differ is seen), otherwise each tree's lean is held about upright and the tilts are the
+/// world's.
 pub fn solve(
     stems: &[Stem],
     wins: &[Window],
@@ -453,7 +462,18 @@ pub fn solve(
         .iter()
         .map(|&(n, shared)| (if absolute { n } else { shared }) >= wcfg.min_trees)
         .collect();
-    let gauge = measured.iter().position(|&m| m);
+    // The correction at the path's start, as the line through the first two measured windows'
+    // middles puts it: (window, weight) pairs.
+    let start = wins.iter().map(|w| w.t0).fold(f64::INFINITY, f64::min);
+    let mut first = (0..nw).filter(|&w| measured[w]);
+    let gauge: Vec<(usize, f64)> = match (first.next(), first.next()) {
+        (Some(a), Some(b)) => {
+            let u = (start - wins[a].mid()) / (wins[b].mid() - wins[a].mid());
+            vec![(a, 1.0 - u), (b, u)]
+        }
+        (Some(a), None) => vec![(a, 1.0)],
+        _ => Vec::new(),
+    };
     let weights: Vec<[[f64; 4]; 4]> = stems
         .iter()
         .map(|s| spd_inverse(&flat4(&s.cov), 4).map_or([[0.0; 4]; 4], unflat4))
@@ -529,18 +549,20 @@ pub fn solve(
                 }
             }
         }
-        // Held: the unmeasured windows lightly at zero, the first measured one firmly.
+        // Held: the unmeasured windows lightly at zero, and the correction at the start firmly
+        // at zero (the line through the first two measured windows' middles, or the first).
         for w in 0..nw {
             for p in 0..5 {
                 let i = 5 * w + p;
                 s[i * dim + i] += if measured[w] { 1e-9 } else { 1e6 };
             }
         }
-        if let Some(g) = gauge {
-            let parts = if absolute { 0..3 } else { 0..5 };
-            for p in parts {
-                let i = 5 * g + p;
-                s[i * dim + i] += 1e10;
+        let parts = if absolute { 0..3 } else { 0..5 };
+        for p in parts {
+            for &(a, ca) in &gauge {
+                for &(b, cb) in &gauge {
+                    s[(5 * a + p) * dim + 5 * b + p] += 1e10 * ca * cb;
+                }
             }
         }
         let Some(inv) = spd_inverse(&s, dim) else {
@@ -619,7 +641,7 @@ pub fn solve(
             down: rho.iter().filter(|&&r| r < 1.0).count(),
         };
     }
-    let mut out: Vec<Correction> = (0..nw)
+    let out: Vec<Correction> = (0..nw)
         .map(|w| {
             let mut u = [0.0; 5];
             let mut c = [[0.0; 5]; 5];
@@ -639,18 +661,6 @@ pub fn solve(
             }
         })
         .collect();
-    // The window held at zero is as uncertain as the others, not exact: it takes the
-    // covariance of the measured window of median tilt variance.
-    if let Some(g) = gauge {
-        let mut others: Vec<(f64, usize)> = (0..nw)
-            .filter(|&w| measured[w] && w != g)
-            .map(|w| (out[w].cov[3][3] + out[w].cov[4][4], w))
-            .collect();
-        others.sort_by(|a, b| a.0.total_cmp(&b.0));
-        if let Some(&(_, w)) = others.get(others.len() / 2) {
-            out[g].cov = out[w].cov;
-        }
-    }
     (out, fit)
 }
 
@@ -795,7 +805,10 @@ pub fn priors(
     for (k, kf) in kfs.iter().enumerate() {
         let after = used.partition_point(|&w| wins[w].mid() <= kf.t);
         let blend: Vec<(usize, f64)> = if after == 0 {
-            vec![(used[0], 1.0)]
+            // From zero at the start (where the corrections are held) to the first window.
+            let (a, m) = (wins[0].t0, wins[used[0]].mid());
+            let u = if m > a { (kf.t - a) / (m - a) } else { 1.0 };
+            vec![(used[0], u.clamp(0.0, 1.0))]
         } else if after == used.len() {
             vec![(used[used.len() - 1], 1.0)]
         } else {
@@ -805,8 +818,11 @@ pub fn priors(
         };
         let p = &poses[k];
         let mut turn = [0.0; 3];
-        let mut at = [0.0; 3];
+        let mut at = p.t;
         let mut m = [[0.0; 6]; 6];
+        if wcfg.height > 0.0 {
+            m[5][5] = 1.0 / (wcfg.height * wcfg.height);
+        }
         for &(w, l) in &blend {
             let c = &corr[w];
             let d = c.turn();
@@ -814,12 +830,8 @@ pub fn priors(
                 turn[i] += l * d[i];
             }
             let rel = [p.t[0] - c.centre[0], p.t[1] - c.centre[1]];
-            let moved = [
-                p.t[0] + c.u[0] - c.u[2] * rel[1],
-                p.t[1] + c.u[1] + c.u[2] * rel[0],
-                p.t[2],
-            ];
-            for i in 0..3 {
+            let moved = [c.u[0] - c.u[2] * rel[1], c.u[1] + c.u[2] * rel[0]];
+            for i in 0..2 {
                 at[i] += l * moved[i];
             }
             for a in 0..6 {
@@ -1285,11 +1297,14 @@ mod tests {
         let (corr, fit) = solve(&stems, &wins, &poses, &wcfg);
         assert_eq!(fit.shared, 8);
         assert!(corr[0].measured && corr[1].measured);
-        assert!(corr[0].u.iter().all(|v| v.abs() < 1e-6), "{:?}", corr[0].u);
-        // The correction takes the added lean out.
-        assert!((corr[1].u[3] + tilt[0]).abs() < 1e-6, "{:?}", corr[1].u);
-        assert!((corr[1].u[4] + tilt[1]).abs() < 1e-6, "{:?}", corr[1].u);
-        assert!(corr[1].u[0].abs() < 1e-6 && corr[1].u[2].abs() < 1e-6);
+        // The second window's correction takes the added lean out, against the first's; carried
+        // back to the start (t 0, the middles at 10 and 30 s) the corrections are zero.
+        for p in 0..5 {
+            let (u0, u1) = (corr[0].u[p], corr[1].u[p]);
+            let added = if p >= 3 { tilt[p - 3] } else { 0.0 };
+            assert!((u1 - u0 + added).abs() < 1e-6, "{p}: {u0} {u1}");
+            assert!((1.5 * u0 - 0.5 * u1).abs() < 1e-6, "{p}: {u0} {u1}");
+        }
     }
 
     /// The prior's gradient is the cost's.
