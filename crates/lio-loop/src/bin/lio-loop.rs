@@ -684,7 +684,7 @@ fn window_round(
 ) -> Result<window::Priors, String> {
     let io = |e: std::io::Error| e.to_string();
     let began = Instant::now();
-    let (wins, stems) = match &a.window_stems {
+    let (wins, mut stems) = match &a.window_stems {
         Some(p) if round == 0 => window::read_stems(p, c.trees, c.kfs).map_err(io)?,
         _ => {
             let wins = window::windows(c.kfs, w.length);
@@ -692,6 +692,8 @@ fn window_round(
             (wins, stems)
         }
     };
+    // The held-out trees stay out, so their checks stay independent of the windows.
+    stems.retain(|s| !(a.hold_out > 0 && s.tree % a.hold_out == a.hold_out - 1));
     let (corr, fit) = window::solve(&stems, &wins, poses, w);
     eprintln!(
         "window {} s, {label}: {}; {:.1} s",
