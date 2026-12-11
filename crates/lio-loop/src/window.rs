@@ -805,9 +805,15 @@ pub fn priors(
     for (k, kf) in kfs.iter().enumerate() {
         let after = used.partition_point(|&w| wins[w].mid() <= kf.t);
         let blend: Vec<(usize, f64)> = if after == 0 {
-            // From zero at the start (where the corrections are held) to the first window.
+            // From zero at the start (where the corrections are held) to the first window; with
+            // the trees held upright the tilt is the world's, not held at the start: the first
+            // window's alone.
             let (a, m) = (wins[0].t0, wins[used[0]].mid());
-            let u = if m > a { (kf.t - a) / (m - a) } else { 1.0 };
+            let u = if m > a && wcfg.lean_prior <= 0.0 {
+                (kf.t - a) / (m - a)
+            } else {
+                1.0
+            };
             vec![(used[0], u.clamp(0.0, 1.0))]
         } else if after == used.len() {
             vec![(used[used.len() - 1], 1.0)]
