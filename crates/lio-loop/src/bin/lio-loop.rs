@@ -113,8 +113,8 @@ that gravity, as fitted to the IMU (the tilt of the last solve, or of the fit to
 vertical: FAST-LIO's levelled world can lean (0.64 deg on the sim, from the accelerometer's bias at the start).
 --gravity-imu holds each keyframe's tilt to gravity as the IMU measured it there (lio_loop::imu::UpTargets), to
 SIGMA_DEG, in place of --level and --gravity: the mean specific force over --gravity-imu-window s about the keyframe,
-each sample carried to the keyframe by the gyro, against the keyframe's rotation of the world's up plus the path's
-own mean acceleration over the window (--imu, DUMP/imu.bin by default). The IMU's fixed turn against the poses (a
+each sample carried to the keyframe by the gyro, less the path's own mean acceleration over the window, against the
+keyframe's rotation of the world's up (--imu, DUMP/imu.bin by default). The IMU's fixed turn against the poses (a
 mount or accelerometer offset) is solved as two shared unknowns about the axes across the mean measured up, held to
 --gravity-imu-offset (deg about those axes) by --gravity-imu-offset-sigma (deg; 0 holds it there). Keyframe 0 is then
 held only in place and heading. OUT then also holds up.tsv (each keyframe's measured and solved up), and the report

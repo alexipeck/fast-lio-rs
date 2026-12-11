@@ -804,10 +804,10 @@ impl ImuChain {
 /// of the hold to the odometry's tilt ([`crate::graph::GraphConfig::up`]).
 ///
 /// Each keyframe's measured up is the mean specific force over a window about it, every sample
-/// carried into the keyframe's frame by the gyro. What the path predicts there is its rotation's
-/// view of the world's up plus the motion's mean acceleration over the window (the change of the
-/// IMU origin's velocity along the path, lever arm included): `Rₖᵀ unit(g e_z + ā)`. The motion
-/// sits in the prediction so the start path's absolute tilt does not enter the measurement. The
+/// carried into the keyframe's frame by the gyro, less the motion's mean acceleration over the
+/// window (the change of the IMU origin's velocity along the path, lever arm included, turned
+/// into the keyframe's frame by the start path). What the path predicts there is its rotation's
+/// view of the world's up, `Rₖᵀ e_z`, which a turn about the vertical leaves alone. The
 /// residual is that prediction less `Exp(o) mₖ`, `o` a fixed turn of the IMU against the poses'
 /// frame about the two axes across the mean measured up (an accelerometer offset or a mount
 /// error look the same); `o` is solved with the path, held to `prior` by `prior_sigma`.
@@ -816,7 +816,8 @@ pub struct UpTargets {
     /// Each keyframe's measured up (unit, the poses' frame); None where the IMU does not cover
     /// enough of its window.
     pub m: Vec<Option<V3>>,
-    /// Each keyframe's world direction of `g e_z + ā` (unit).
+    /// Each keyframe's world direction the measurement is compared with (unit; e_z from
+    /// [`up_targets`]).
     pub world: Vec<V3>,
     /// The two axes of the offset (unit, the poses' frame, across the mean measured up).
     pub axes: [V3; 2],
@@ -863,12 +864,13 @@ impl UpTargets {
     }
 }
 
-/// Each keyframe's measured up and its motion term for [`UpTargets`]: the samples within
-/// `window` s about each of `times`, each carried into the keyframe's frame by the gyro from the
-/// keyframe's time, their mean specific force made a unit vector; and the world direction of
-/// `g e_z + ā`, ā the change of the IMU origin's velocity on `frames` across the samples' span
-/// over that span. A keyframe whose window holds fewer than 10 samples has no measurement. The
-/// offset's axes are across the mean of the measurements.
+/// Each keyframe's measured up for [`UpTargets`]: the samples within `window` s about each of
+/// `times`, each carried into the keyframe's frame by the gyro from the keyframe's time, their
+/// mean specific force less ā (the change of the IMU origin's velocity on `frames` across the
+/// samples' span over that span, turned into the keyframe's frame by the frame at its time),
+/// made a unit vector; and the world's up (e_z) it is compared with. A keyframe whose window
+/// holds fewer than 10 samples has no measurement. The offset's axes are across the mean of the
+/// measurements.
 pub fn up_targets(
     data: &ImuData,
     times: &[f64],
@@ -928,16 +930,22 @@ pub fn up_targets(
             sum = add(sum, apply(&r, x.a));
             tp = x.t;
         }
-        let n = crate::math::norm(sum);
-        m.push((n > 0.0).then(|| scale(sum, 1.0 / n)));
+        let mean = scale(sum, 1.0 / (i1 - i0) as f64);
         let (ta, tb) = (s[i0].t, s[i1 - 1].t);
         let acc = if tb > ta {
             scale(sub(vel(tb), vel(ta)), 1.0 / (tb - ta))
         } else {
             [0.0; 3]
         };
-        let w = add(acc, [0.0, 0.0, g]);
-        world.push(scale(w, 1.0 / crate::math::norm(w)));
+        // The motion taken out of the measurement, in the keyframe's frame as the frames' path
+        // has it there: its tilt error turns ā by a few degrees, which is a few hundredths of a
+        // degree of up. In the prediction instead, ā would tie the keyframe's heading to the
+        // path's world (flight-1 without loops: the path turned 3.7° and the pad 4.8 m off).
+        let fi = frames.partition_point(|f| f.0 < tk).min(frames.len() - 1);
+        let f = sub(mean, apply(&transpose(&frames[fi].1.r), acc));
+        let n = crate::math::norm(f);
+        m.push((n > 0.0 && g > 0.0).then(|| scale(f, 1.0 / n)));
+        world.push([0.0, 0.0, 1.0]);
     }
     let mean = m.iter().flatten().fold([0.0; 3], |a, v| add(a, *v));
     let n = crate::math::norm(mean);
