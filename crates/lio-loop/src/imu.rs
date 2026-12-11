@@ -680,7 +680,7 @@ impl ImuChain {
                         9..=14 => nudge(&mut xj, c - 9),
                         15..=17 => vj[c - 15] += e,
                         _ if bias_at.is_some() && c < 24 => b[c - 18] += e,
-                        _ => tilt[c - idx.len() + 2] += e,
+                        _ => tilt[c + 2 - idx.len()] += e,
                     }
                     residual(p, &xi, &xj, vi, vj, &b, gravity(tilt, self.cfg.g), lever)
                 };
