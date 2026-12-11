@@ -228,6 +228,11 @@ pub struct GraphConfig {
     pub imu: Option<&'static crate::imu::ImuChain>,
     /// A scale on the odometry's steps, solved with the poses (`--scale`; off: None).
     pub scale: Option<ScaleConfig>,
+    /// Each keyframe's tilt held to gravity as the IMU measured it there, with the IMU's fixed
+    /// offset as two shared unknowns (`--gravity-imu`; [`crate::imu::UpTargets`]): in place of
+    /// `level` and `gravity`, and keyframe 0 then held only in place and heading. Used by a solve
+    /// over the targets' own keyframes. Off: None.
+    pub up: Option<&'static crate::imu::UpTargets>,
 }
 
 /// The odometry's scale as unknowns ([`solve_cal`]): every odometry step's shift is taken as
@@ -311,6 +316,23 @@ thread_local! {
     static LAST_SCALE: std::cell::RefCell<Option<ScaleSolve>> = const { std::cell::RefCell::new(None) };
 }
 
+/// What a solve found of the IMU's offset (`--gravity-imu`): about the targets' two axes (rad),
+/// and its sigma (the rest marginalised; NaN if not positive).
+#[derive(Clone, Copy, Debug)]
+pub struct UpSolve {
+    pub o: [f64; 2],
+    pub sd: [f64; 2],
+}
+
+thread_local! {
+    static LAST_UP: std::cell::Cell<Option<UpSolve>> = const { std::cell::Cell::new(None) };
+}
+
+/// The IMU offset the last solve on this thread found, if it solved one.
+pub fn last_up() -> Option<UpSolve> {
+    LAST_UP.with(|c| c.get())
+}
+
 /// The scale the last solve on this thread found, if it solved one.
 pub fn last_scale() -> Option<ScaleSolve> {
     LAST_SCALE.with(|c| c.borrow().clone())
@@ -336,6 +358,7 @@ impl Default for GraphConfig {
             cal_info: [1.0; CAL],
             imu: None,
             scale: None,
+            up: None,
         }
     }
 }
@@ -522,7 +545,42 @@ pub fn up(r: &M3) -> V3 {
 /// The tilt term of the cost: roll and pitch against the odometry's (`level`), or, with
 /// `gravity` on, the world's up in each keyframe's frame against the odometry's.
 pub fn tilt_cost(odo: &[Pose], x: &[Pose], cfg: &GraphConfig) -> f64 {
+    tilt_cost_at(odo, x, cfg, &[])
+}
+
+/// The measured gravity's targets, if they are for these `n` keyframes.
+fn up_of(cfg: &GraphConfig, n: usize) -> Option<&'static crate::imu::UpTargets> {
+    cfg.up.filter(|u| u.len() == n)
+}
+
+/// The IMU offset at the solve's unknowns `og` (empty: held at the prior).
+fn offset_of(u: &crate::imu::UpTargets, og: &[f64]) -> [f64; 2] {
+    match og {
+        [a, b] => [*a, *b],
+        _ => u.prior,
+    }
+}
+
+/// As [`tilt_cost`], with the IMU offset's unknowns `og` (`--gravity-imu`; empty: none).
+fn tilt_cost_at(odo: &[Pose], x: &[Pose], cfg: &GraphConfig, og: &[f64]) -> f64 {
     let mut s = 0.0;
+    if let Some(u) = up_of(cfg, x.len()) {
+        let o = offset_of(u, og);
+        let w = 1.0 / (u.sigma * u.sigma);
+        for (k, p) in x.iter().enumerate() {
+            if let Some((r, _, _)) = u.residual(k, &p.r, o) {
+                s += w * crate::math::dot(r, r);
+            }
+        }
+        if og.len() == 2 {
+            let wp = 1.0 / (u.prior_sigma * u.prior_sigma);
+            s += wp * ((og[0] - u.prior[0]).powi(2) + (og[1] - u.prior[1]).powi(2));
+        }
+        if let Some(w) = cfg.window {
+            s += w.cost(x);
+        }
+        return s;
+    }
     // Keyframe 0 is held whole without the IMU; with it, only its place and heading are, and
     // its tilt is weighed as the others'.
     let k0 = usize::from(!cfg.imu.is_some_and(|m| m.len() == x.len()));
@@ -579,7 +637,7 @@ pub fn cost_cal(
     heights: &[HeightMark],
     cfg: &GraphConfig,
 ) -> f64 {
-    cost_scaled(odo, x, theta, &[], &[], edges, landmarks, heights, cfg)
+    cost_scaled(odo, x, theta, &[], &[], &[], edges, landmarks, heights, cfg)
 }
 
 /// The scale unknowns' own terms: the first held to zero, each to the one before.
@@ -603,6 +661,7 @@ fn cost_scaled(
     theta: &[[f64; CAL]],
     sc: &[f64],
     seg: &[Option<usize>],
+    og: &[f64],
     edges: &[Edge],
     landmarks: &[Landmark],
     heights: &[HeightMark],
@@ -637,7 +696,7 @@ fn cost_scaled(
             };
         }
     }
-    s += tilt_cost(odo, x, cfg);
+    s += tilt_cost_at(odo, x, cfg, og);
     for lm in landmarks {
         let Some((c, p, _)) = landmark_centre_cal(lm, x, theta, cfg) else {
             continue;
@@ -695,27 +754,34 @@ pub fn solve_with(
 /// Where the unknowns of [`solve_cal`] sit: each keyframe's `kd` in turn (its pose's 6, then,
 /// with IMU factors, its velocity's 3 and, with `--imu-bias`, its bias's 6), then the IMU's
 /// shared unknowns ([`crate::imu::ImuChain::globals`]), then from `cb` each lens's [`CAL`],
-/// then from `cs` the odometry's scale segments ([`ScaleConfig`]); `nv` in all.
+/// then from `cs` the odometry's scale segments ([`ScaleConfig`]), then from `co` the IMU
+/// offset's 2 (`--gravity-imu`, when solved); `nv` in all.
 struct Layout {
     imu: Option<&'static crate::imu::ImuChain>,
+    up: Option<&'static crate::imu::UpTargets>,
     kd: usize,
     cb: usize,
     cs: usize,
+    co: usize,
     nv: usize,
 }
 
 impl Layout {
     fn new(n: usize, nl: usize, ns: usize, cfg: &GraphConfig) -> Layout {
         let imu = cfg.imu.filter(|m| m.len() == n);
+        let up = up_of(cfg, n);
         let kd = imu.map_or(6, |m| m.dim());
         let cb = kd * n + imu.map_or(0, |m| m.globals());
         let cs = cb + CAL * nl;
+        let co = cs + ns;
         Layout {
             imu,
+            up,
             kd,
             cb,
             cs,
-            nv: cs + ns,
+            co,
+            nv: co + up.map_or(0, |u| u.unknowns()),
         }
     }
 }
@@ -755,6 +821,12 @@ pub fn solve_cal(
     let mut x = start.to_vec();
     let mut theta = theta0.to_vec();
     let mut sc = vec![0.0; ns];
+    let co = lay.co;
+    let no = dim - co;
+    let mut og: Vec<f64> = match lay.up {
+        Some(u) if no == 2 => u.prior.to_vec(),
+        _ => Vec::new(),
+    };
     let mut least: Vec<usize> = (0..n).collect();
     if imu.is_some() {
         // The IMU factors tie each keyframe to the one before.
@@ -797,6 +869,7 @@ pub fn solve_cal(
             &x,
             &theta,
             (&sc, &seg),
+            &og,
             st.as_ref(),
             edges,
             landmarks,
@@ -806,8 +879,9 @@ pub fn solve_cal(
         );
         // Levenberg-Marquardt: a step is taken only if it lowers the cost; if it does not,
         // the diagonal is raised and the step tried again, shorter.
-        let before = cost_scaled(odo, &x, &theta, &sc, &seg, edges, landmarks, heights, cfg)
-            + imu_cost(&x, &st);
+        let before = cost_scaled(
+            odo, &x, &theta, &sc, &seg, &og, edges, landmarks, heights, cfg,
+        ) + imu_cost(&x, &st);
         let mut biggest = 0.0f64;
         let mut taken = false;
         while damping < 1e8 {
@@ -846,7 +920,8 @@ pub fn solve_cal(
                 }
             }
             let ys: Vec<f64> = sc.iter().enumerate().map(|(j, v)| v - d[cs + j]).collect();
-            if cost_scaled(odo, &y, &yt, &ys, &seg, edges, landmarks, heights, cfg)
+            let yo: Vec<f64> = og.iter().enumerate().map(|(j, v)| v - d[co + j]).collect();
+            if cost_scaled(odo, &y, &yt, &ys, &seg, &yo, edges, landmarks, heights, cfg)
                 + imu_cost(&y, &sy)
                 <= before
             {
@@ -854,6 +929,7 @@ pub fn solve_cal(
                 x = y;
                 theta = yt;
                 sc = ys;
+                og = yo;
                 st = sy;
                 damping /= 5.0;
                 taken = true;
@@ -868,12 +944,13 @@ pub fn solve_cal(
     // The covariance of the calibration and the scale: their rows are last, so the
     // bottom-right block L_t of the factor of the whole information gives their marginal
     // information L_t L_tᵀ.
-    let (cov, scale) = if nl + ns > 0 {
+    let (cov, scale, up_sd) = if nl + ns + no > 0 {
         let (mut h, _) = assemble(
             odo,
             &x,
             &theta,
             (&sc, &seg),
+            &og,
             st.as_ref(),
             edges,
             landmarks,
@@ -882,7 +959,7 @@ pub fn solve_cal(
             &first,
         );
         let joint = if h.factor() {
-            let m = CAL * nl + ns;
+            let m = CAL * nl + ns + no;
             let lc: Vec<Vec<f64>> = (0..m)
                 .map(|a| {
                     let row = h.row(cb + a);
@@ -926,11 +1003,25 @@ pub fn solve_cal(
                 from,
             }
         });
-        (cov, scale)
+        let m = CAL * nl + ns;
+        let up_sd: [f64; 2] = std::array::from_fn(|i| {
+            if no == 2 {
+                joint.as_ref().map_or(f64::NAN, |c| c[m + i][m + i].sqrt())
+            } else {
+                0.0
+            }
+        });
+        (cov, scale, up_sd)
     } else {
-        (None, None)
+        (None, None, [0.0; 2])
     };
     LAST_SCALE.with(|c| *c.borrow_mut() = scale.clone());
+    LAST_UP.with(|c| {
+        c.set(lay.up.map(|u| UpSolve {
+            o: offset_of(u, &og),
+            sd: up_sd,
+        }))
+    });
     if let (Some(m), Some(s)) = (imu, st) {
         m.set_state(s);
     }
@@ -981,6 +1072,7 @@ fn assemble(
     x: &[Pose],
     theta: &[[f64; CAL]],
     (sc, seg): (&[f64], &[Option<usize>]),
+    og: &[f64],
     st: Option<&crate::imu::ImuState>,
     edges: &[Edge],
     landmarks: &[Landmark],
@@ -994,6 +1086,7 @@ fn assemble(
     let (kd, cb, cs, dim) = (lay.kd, lay.cb, lay.cs, lay.nv);
     debug_assert_eq!(dim, first.len());
     let imu = lay.imu;
+    let upt = lay.up;
     // Keyframe 0's tilt is held by the gauge without the IMU and weighed with it.
     let k0 = usize::from(imu.is_none());
     let level = 1.0 / (cfg.level * cfg.level);
@@ -1062,7 +1155,49 @@ fn assemble(
             g[kd * e.b + a] += (0..6).map(|k| wb[a][k] * r[k]).sum::<f64>();
         }
     }
-    if cfg.gravity > 0.0 {
+    if let Some(u) = upt {
+        // Measured gravity (`--gravity-imu`): r = Rᵀ w − Exp(o) m. Turned by δ on the right,
+        // Rᵀ w becomes Rᵀ w + hat(Rᵀ w) δ; the offset turned by ε about its axes moves Exp(o) m
+        // by ε × Exp(o) m, so r by hat(Exp(o) m) a_i ε_i. Every keyframe's, keyframe 0's too.
+        let o = offset_of(u, og);
+        let w = 1.0 / (u.sigma * u.sigma);
+        let co = lay.co;
+        let solved = og.len() == 2;
+        for k in 0..n {
+            let Some((r, pu, mo)) = u.residual(k, &x[k].r, o) else {
+                continue;
+            };
+            let j = hat(pu);
+            let jm = hat(mo);
+            let jo: [V3; 2] = [apply(&jm, u.axes[0]), apply(&jm, u.axes[1])];
+            for a in 0..3 {
+                g[kd * k + a] += w * (0..3).map(|i| j[i][a] * r[i]).sum::<f64>();
+                for b in 0..=a {
+                    *h.at(kd * k + a, kd * k + b) +=
+                        w * (0..3).map(|i| j[i][a] * j[i][b]).sum::<f64>();
+                }
+            }
+            if solved {
+                for p in 0..2 {
+                    g[co + p] += w * crate::math::dot(jo[p], r);
+                    for q in 0..=p {
+                        *h.at(co + p, co + q) += w * crate::math::dot(jo[p], jo[q]);
+                    }
+                    for a in 0..3 {
+                        *h.at(co + p, kd * k + a) +=
+                            w * (0..3).map(|i| jo[p][i] * j[i][a]).sum::<f64>();
+                    }
+                }
+            }
+        }
+        if solved {
+            let wp = 1.0 / (u.prior_sigma * u.prior_sigma);
+            for p in 0..2 {
+                g[co + p] += wp * (og[p] - u.prior[p]);
+                *h.at(co + p, co + p) += wp;
+            }
+        }
+    } else if cfg.gravity > 0.0 {
         // Gravity: u = Rᵀ e_z against the odometry's. Turned by δ on the right, u becomes
         // u + hat(u) δ; the shift does not enter.
         let w = 1.0 / (cfg.gravity * cfg.gravity);
@@ -1253,12 +1388,13 @@ fn assemble(
             *h.at(cs + j, cs + j - 1) -= w;
         }
     }
-    if imu.is_none() {
+    if imu.is_none() && upt.is_none() {
         for a in 0..6 {
             *h.at(a, a) += 1e12;
         }
     } else {
-        // With gravity known to the IMU, keyframe 0 is held only in place and heading (a
+        // With gravity known to the IMU (its factors, or `--gravity-imu`), keyframe 0 is held
+        // only in place and heading (a
         // turn about the world's vertical, R₀ δ along e_z): its tilt is the odometry's
         // least settled (the filter's first frames), and holding it would bend the start.
         let r = x[0].r[2];
@@ -1597,6 +1733,225 @@ mod tests {
             "{}",
             tilt_cost(&odo, &turned, &held)
         );
+    }
+
+    /// An out-and-back path of 1 m steps (heading 0, then a half turn after `n / 2`) and its
+    /// odometry bent as a map is by a tilt wander: every step and rotation turned by a tilt
+    /// about the world's y that rises to `peak` (rad) and falls back. Returns the truth and the
+    /// odometry.
+    fn bent_walk(peak: f64, n: usize) -> (Vec<Pose>, Vec<Pose>) {
+        let mut truth = vec![Pose {
+            r: exp([0.01, -0.02, 0.0]),
+            t: [0.0; 3],
+        }];
+        for k in 1..n {
+            let yaw = if k <= n / 2 {
+                0.0
+            } else {
+                std::f64::consts::PI
+            };
+            let last = truth[k - 1];
+            let dir = [yaw.cos(), yaw.sin(), 0.0];
+            truth.push(Pose {
+                r: mul(&exp([0.0, 0.0, yaw]), &exp([0.01, -0.02, 0.0])),
+                t: crate::math::add(last.t, dir),
+            });
+        }
+        let tilt = |k: usize| {
+            exp([
+                0.0,
+                peak * (std::f64::consts::PI * k as f64 / (n - 1) as f64).sin(),
+                0.0,
+            ])
+        };
+        let mut odo = vec![truth[0]];
+        for k in 1..n {
+            let step = sub(truth[k].t, truth[k - 1].t);
+            odo.push(Pose {
+                r: mul(&tilt(k), &truth[k].r),
+                // The step in the frame of the pose it leaves, as the truth's.
+                t: crate::math::add(odo[k - 1].t, apply(&tilt(k - 1), step)),
+            });
+        }
+        (truth, odo)
+    }
+
+    /// Measured gravity at every keyframe of `truth`, seen through an IMU turned by `o` about
+    /// the x and y of the poses' frame.
+    fn up_from(truth: &[Pose], o: [f64; 2], sigma: f64, prior_sigma: f64) -> crate::imu::UpTargets {
+        let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let turn = exp([o[0], o[1], 0.0]);
+        crate::imu::UpTargets {
+            m: truth
+                .iter()
+                .map(|p| Some(apply(&transpose(&turn), up(&p.r))))
+                .collect(),
+            world: vec![[0.0, 0.0, 1.0]; truth.len()],
+            axes,
+            sigma,
+            prior: [0.0; 2],
+            prior_sigma,
+        }
+    }
+
+    /// The measured-gravity term's gradient and its pose-by-offset information, against
+    /// finite differences of the cost.
+    #[test]
+    fn gravity_imu_gradient_matches_the_cost() {
+        let (truth, odo) = bent_walk(4f64.to_radians(), 41);
+        let t: &'static crate::imu::UpTargets = Box::leak(Box::new(up_from(
+            &truth,
+            [0.012, -0.006],
+            0.2f64.to_radians(),
+            1f64.to_radians(),
+        )));
+        let cfg = GraphConfig {
+            up: Some(t),
+            ..GraphConfig::default()
+        };
+        let n = odo.len();
+        let og = [0.004, 0.002];
+        let lay = Layout::new(n, 0, 0, &cfg);
+        assert_eq!(lay.nv, 6 * n + 2);
+        let first = vec![0; lay.nv];
+        let grad = |x: &[Pose], og: &[f64]| {
+            assemble(
+                &odo,
+                x,
+                &[],
+                (&[], &[]),
+                og,
+                None,
+                &[],
+                &[],
+                &[],
+                &cfg,
+                &first,
+            )
+        };
+        let (mut h, g) = grad(&odo, &og);
+        let c = |x: &[Pose], og: &[f64]| tilt_cost_at(&odo, x, &cfg, og);
+        let e = 1e-7;
+        for k in [0usize, 7, 25, 40] {
+            for a in 0..3 {
+                let mut d = [0.0; 3];
+                d[a] = e;
+                let mut xp = odo.clone();
+                xp[k].r = mul(&xp[k].r, &exp(d));
+                let mut xm = odo.clone();
+                d[a] = -e;
+                xm[k].r = mul(&xm[k].r, &exp(d));
+                let num = (c(&xp, &og) - c(&xm, &og)) / (2.0 * e);
+                let ana = 2.0 * g[6 * k + a];
+                assert!(
+                    (num - ana).abs() < 1e-4 * (1.0 + ana.abs()),
+                    "pose {k} {a}: {num} against {ana}"
+                );
+            }
+        }
+        for p in 0..2 {
+            let (mut op, mut om) = (og, og);
+            op[p] += e;
+            om[p] -= e;
+            let num = (c(&odo, &op) - c(&odo, &om)) / (2.0 * e);
+            let ana = 2.0 * g[6 * n + p];
+            assert!(
+                (num - ana).abs() < 1e-4 * (1.0 + ana.abs()),
+                "offset {p}: {num} against {ana}"
+            );
+            // The pose-by-offset information as the change of the offset's gradient with the
+            // pose (Gauss-Newton: exact up to the residual's curvature, small here).
+            for k in [3usize, 30] {
+                for a in 0..3 {
+                    let mut d = [0.0; 3];
+                    d[a] = 1e-6;
+                    let mut xp = odo.clone();
+                    xp[k].r = mul(&xp[k].r, &exp(d));
+                    let (_, gp) = grad(&xp, &og);
+                    let num = (gp[6 * n + p] - g[6 * n + p]) / 1e-6;
+                    let ana = *h.at(6 * n + p, 6 * k + a);
+                    assert!(
+                        (num - ana).abs() < 1e-2 * (1.0 + ana.abs()),
+                        "offset {p} by pose {k} {a}: {num} against {ana}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A map bent by a 4° tilt wander, which the odometry's relative steps cannot see: the
+    /// measured gravity takes the tilt and the height back, finds the IMU's offset, and off it
+    /// changes nothing.
+    #[test]
+    fn gravity_imu_unbends_the_path() {
+        let (truth, odo) = bent_walk(4f64.to_radians(), 161);
+        let o_true = [0.65f64.to_radians(), -0.34f64.to_radians()];
+        let t: &'static crate::imu::UpTargets = Box::leak(Box::new(up_from(
+            &truth,
+            o_true,
+            0.2f64.to_radians(),
+            1f64.to_radians(),
+        )));
+        let edges = odometry_edges(&odo, &GraphConfig::default());
+        let tilt = |x: &[Pose]| {
+            x.iter()
+                .zip(&truth)
+                .map(|(p, q)| crate::math::norm(sub(up(&p.r), up(&q.r))).to_degrees())
+                .fold(0.0f64, f64::max)
+        };
+        let dz = |x: &[Pose]| {
+            x.iter()
+                .zip(&truth)
+                .map(|(p, q)| (p.t[2] - q.t[2]).abs())
+                .fold(0.0f64, f64::max)
+        };
+        let plain = solve(&odo, &edges, &GraphConfig::default());
+        assert!(tilt(&plain) > 3.5, "plain tilt {}", tilt(&plain));
+        assert!(dz(&plain) > 1.0, "plain height {}", dz(&plain));
+        let cfg = GraphConfig {
+            up: Some(t),
+            ..GraphConfig::default()
+        };
+        let x = solve(&odo, &edges, &cfg);
+        let u = last_up().unwrap();
+        // The ends, held by one edge each where the bend is steepest, keep a tenth of a degree.
+        assert!(tilt(&x) < 0.15, "tilt {}", tilt(&x));
+        let inner = (10..x.len() - 10)
+            .map(|k| crate::math::norm(sub(up(&x[k].r), up(&truth[k].r))).to_degrees())
+            .fold(0.0f64, f64::max);
+        assert!(inner < 0.02, "tilt inside {inner}");
+        assert!(dz(&x) < 0.03, "height {}", dz(&x));
+        for p in 0..2 {
+            assert!(
+                (u.o[p] - o_true[p]).abs() < 0.03f64.to_radians(),
+                "offset {:?} against {:?}",
+                u.o.map(f64::to_degrees),
+                o_true.map(f64::to_degrees)
+            );
+            assert!(
+                u.sd[p] > 0.0 && u.sd[p] < 0.2f64.to_radians(),
+                "sd {:?}",
+                u.sd
+            );
+        }
+        // Held at a wrong offset, the tilt follows the measurement's error.
+        let held = up_from(&truth, o_true, 0.2f64.to_radians(), 0.0);
+        let held: &'static crate::imu::UpTargets = Box::leak(Box::new(held));
+        let x = solve(
+            &odo,
+            &edges,
+            &GraphConfig {
+                up: Some(held),
+                ..GraphConfig::default()
+            },
+        );
+        assert!(tilt(&x) > 0.5, "held tilt {}", tilt(&x));
+        // Off: the solve is the plain one, bit for bit.
+        let off = solve(&odo, &edges, &GraphConfig::default());
+        for (a, b) in off.iter().zip(&plain) {
+            assert_eq!(a.t, b.t);
+            assert_eq!(a.r, b.r);
+        }
     }
 
     /// Out along a line and back with a drifting odometry and no redetection: trees seen on
