@@ -21,7 +21,7 @@ use lio_loop::{LoopConfig, Verdict, candidates, graph, kept_edges, run_jobs, sol
 
 const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--withhold T0:T1]... [--no-loops] [--threads N]
       [--min-inliers 800] [--min-agree 0.8] [--min-hold 0.03] [--max-rms 0.05] [--passes 2] [--min-travel 15]
-      [--reach 3] [--drift-max 8] [--target-stride 3] [--min-share 0.25] [--few-inliers 300]
+      [--reach 3] [--drift-max 8] [--target-stride 3] [--min-share 0.25] [--few-inliers 300] [--loop-sigma 0.03]
       [--trees QSM-STATS.csv --trunk-points FILE [--ground FILE] [--photos BEARINGS.tsv [--photo-sigma 0.4]] [--hold-out 4] [--min-dbh 0.07] [--merge 0.7]
        [--min-arc 90] [--trunk-inliers 40] [--sigma-ray 0.12] [--hold 0.3] [--pull 0.5]
        [--straight 0.03] [--straight-slices 3] [--anchor check|always|never] [--drift-factor 3]
@@ -137,6 +137,7 @@ fn parse_args() -> Result<Args, String> {
             "--target-stride" => cfg.target_stride = number(value()?)? as usize,
             "--min-share" => cfg.min_share = number(value()?)?,
             "--few-inliers" => cfg.few_inliers = number(value()?)? as usize,
+            "--loop-sigma" => cfg.loop_sigma = number(value()?)?,
             "--trees" => trees = Some(PathBuf::from(value()?)),
             "--trunk-points" => trunk_points = Some(PathBuf::from(value()?)),
             "--ground" => ground = Some(PathBuf::from(value()?)),
