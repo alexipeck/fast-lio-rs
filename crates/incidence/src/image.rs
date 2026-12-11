@@ -131,6 +131,22 @@ impl RangeImage {
 
     /// The geometry of every return of one sweep, in the order given.
     pub fn compute(&mut self, points: &[Return], cfg: &ImageConfig, out: &mut Vec<Geom>) {
+        let threads = if points.len() >= PARALLEL_FROM {
+            std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_THREADS))
+        } else {
+            1
+        };
+        self.compute_on(points, cfg, out, threads);
+    }
+
+    /// As [`RangeImage::compute`], on `threads` threads.
+    pub fn compute_on(
+        &mut self,
+        points: &[Return],
+        cfg: &ImageConfig,
+        out: &mut Vec<Geom>,
+        threads: usize,
+    ) {
         out.clear();
         out.resize(points.len(), Geom::default());
         let n_rings = points
@@ -167,117 +183,167 @@ impl RangeImage {
                 slot[i as usize] = j as u32;
             }
         }
-        let jump = |a: usize, b: usize| -> Option<bool> {
-            // Some(true): b is farther across a jump; Some(false): nearer; None: same surface.
-            let (ra, rb) = (range[a], range[b]);
-            let (pa, pb) = (&points[a].p, &points[b].p);
-            let dot = (pa[0] * pb[0] + pa[1] * pb[1] + pa[2] * pb[2]) / (ra * rb);
-            let beta = dot.clamp(-1.0, 1.0).acos();
-            let lim = (ra.min(rb) * beta * tan_jump).max(cfg.jump_min);
-            ((rb - ra).abs() > lim).then_some(rb > ra)
+        let ctx = Ctx {
+            points,
+            cfg,
+            rings: &self.rings[..n_rings],
+            slot: &slot,
+            range: &range,
+            az_step,
+            el_step,
+            tan_jump,
         };
-        for i in 0..points.len() {
-            let ri = range[i];
-            if ri <= 0.0 {
+        // Each return on its own: the same result on any number of threads.
+        if threads <= 1 {
+            for (i, g) in out.iter_mut().enumerate() {
+                ctx.point(i, g, &mut self.window);
+            }
+        } else {
+            let chunk = points.len().div_ceil(threads);
+            std::thread::scope(|sc| {
+                for (c, part) in out.chunks_mut(chunk).enumerate() {
+                    let ctx = &ctx;
+                    sc.spawn(move || {
+                        let mut window = Vec::new();
+                        for (k, g) in part.iter_mut().enumerate() {
+                            ctx.point(c * chunk + k, g, &mut window);
+                        }
+                    });
+                }
+            });
+        }
+    }
+}
+
+/// Sweeps of at least this many returns are worked on several threads, at most this many.
+const PARALLEL_FROM: usize = 8192;
+const MAX_THREADS: usize = 8;
+
+/// What every return's geometry is worked out from.
+struct Ctx<'a> {
+    points: &'a [Return],
+    cfg: &'a ImageConfig,
+    rings: &'a [Vec<(f32, u32)>],
+    slot: &'a [u32],
+    range: &'a [f32],
+    az_step: f32,
+    el_step: f32,
+    tan_jump: f32,
+}
+
+impl Ctx<'_> {
+    /// Some(true): b is farther across a depth jump from a; Some(false): nearer; None: the same surface.
+    fn jump(&self, a: usize, b: usize) -> Option<bool> {
+        let (ra, rb) = (self.range[a], self.range[b]);
+        let (pa, pb) = (&self.points[a].p, &self.points[b].p);
+        let dot = (pa[0] * pb[0] + pa[1] * pb[1] + pa[2] * pb[2]) / (ra * rb);
+        let beta = dot.clamp(-1.0, 1.0).acos();
+        let lim = (ra.min(rb) * beta * self.tan_jump).max(self.cfg.jump_min);
+        ((rb - ra).abs() > lim).then_some(rb > ra)
+    }
+
+    /// The geometry of return `i` (its range and NaN incidence already in `g`).
+    fn point(&self, i: usize, g: &mut Geom, window: &mut Vec<[f64; 3]>) {
+        let (points, cfg, range) = (self.points, self.cfg, self.range);
+        let (az_step, el_step) = (self.az_step, self.el_step);
+        let n_rings = self.rings.len();
+        let ri = range[i];
+        if ri <= 0.0 {
+            return;
+        }
+        let ring = usize::from(points[i].ring);
+        let list = &self.rings[ring];
+        let j = self.slot[i] as usize;
+        let az = list[j].0;
+        let cols = ((cfg.span / (ri * az_step)).ceil() as usize).clamp(1, cfg.max_cols);
+        let rings = ((cfg.span / (ri * el_step)).ceil() as usize).clamp(1, cfg.max_rings);
+        // A column further than this from the return's azimuth is not beside it.
+        let reach = (cols as f32 + 1.5) * az_step;
+        window.clear();
+        let pi = &points[i].p;
+        window.push([f64::from(pi[0]), f64::from(pi[1]), f64::from(pi[2])]);
+        let (mut ring_lo, mut ring_hi) = (ring, ring);
+        // Edge flags from the nearest neighbour each way: along the ring (left, right) and across
+        // it (down, up). Each is Some(farther?) at a jump.
+        let mut sides: [Option<Option<bool>>; 4] = [None; 4];
+        let lo = ring.saturating_sub(rings);
+        let hi = (ring + rings).min(n_rings - 1);
+        for rr in lo..=hi {
+            let l = &self.rings[rr];
+            if l.is_empty() {
                 continue;
             }
-            let ring = usize::from(points[i].ring);
-            let list = &self.rings[ring];
-            let j = slot[i] as usize;
-            let az = list[j].0;
-            let cols = ((cfg.span / (ri * az_step)).ceil() as usize).clamp(1, cfg.max_cols);
-            let rings = ((cfg.span / (ri * el_step)).ceil() as usize).clamp(1, cfg.max_rings);
-            // A column further than this from the return's azimuth is not beside it.
-            let reach = (cols as f32 + 1.5) * az_step;
-            self.window.clear();
-            let pi = &points[i].p;
-            self.window
-                .push([f64::from(pi[0]), f64::from(pi[1]), f64::from(pi[2])]);
-            let (mut ring_lo, mut ring_hi) = (ring, ring);
-            // Edge flags from the nearest neighbour each way: along the ring (left, right) and across
-            // it (down, up). Each is Some(farther?) at a jump.
-            let mut sides: [Option<Option<bool>>; 4] = [None; 4];
-            let lo = ring.saturating_sub(rings);
-            let hi = (ring + rings).min(n_rings - 1);
-            for rr in lo..=hi {
-                let l = &self.rings[rr];
-                if l.is_empty() {
+            let n = l.len();
+            // The column nearest in azimuth: the return itself in its own ring.
+            let k0 = if rr == ring {
+                j
+            } else {
+                let k = l.partition_point(|v| v.0 < az);
+                let (a, b) = ((k + n - 1) % n, k % n);
+                if az_diff(l[a].0, az) <= az_diff(l[b].0, az) {
+                    a
+                } else {
+                    b
+                }
+            };
+            for step in -(cols as isize)..=(cols as isize) {
+                if rr == ring && step == 0 {
                     continue;
                 }
-                let n = l.len();
-                // The column nearest in azimuth: the return itself in its own ring.
-                let k0 = if rr == ring {
-                    j
-                } else {
-                    let k = l.partition_point(|v| v.0 < az);
-                    let (a, b) = ((k + n - 1) % n, k % n);
-                    if az_diff(l[a].0, az) <= az_diff(l[b].0, az) {
-                        a
-                    } else {
-                        b
-                    }
+                if step.unsigned_abs() >= n {
+                    continue;
+                }
+                let k = (k0 as isize + step).rem_euclid(n as isize) as usize;
+                let q = l[k].1 as usize;
+                if az_diff(l[k].0, az) > reach {
+                    continue;
+                }
+                let jumped = self.jump(i, q);
+                // The nearest neighbours each way set the edge flags.
+                let side = match (rr as isize - ring as isize, step) {
+                    (0, -1) => Some(0),
+                    (0, 1) => Some(1),
+                    (-1, 0) => Some(2),
+                    (1, 0) => Some(3),
+                    _ => None,
                 };
-                for step in -(cols as isize)..=(cols as isize) {
-                    if rr == ring && step == 0 {
-                        continue;
-                    }
-                    if step.unsigned_abs() >= n {
-                        continue;
-                    }
-                    let k = (k0 as isize + step).rem_euclid(n as isize) as usize;
-                    let q = l[k].1 as usize;
-                    if az_diff(l[k].0, az) > reach {
-                        continue;
-                    }
-                    let jumped = jump(i, q);
-                    // The nearest neighbours each way set the edge flags.
-                    let side = match (rr as isize - ring as isize, step) {
-                        (0, -1) => Some(0),
-                        (0, 1) => Some(1),
-                        (-1, 0) => Some(2),
-                        (1, 0) => Some(3),
-                        _ => None,
-                    };
-                    if let Some(s) = side {
-                        sides[s] = Some(jumped);
-                    }
-                    if jumped.is_none() {
-                        let pq = &points[q].p;
-                        self.window
-                            .push([f64::from(pq[0]), f64::from(pq[1]), f64::from(pq[2])]);
-                        ring_lo = ring_lo.min(rr);
-                        ring_hi = ring_hi.max(rr);
-                    }
+                if let Some(s) = side {
+                    sides[s] = Some(jumped);
+                }
+                if jumped.is_none() {
+                    let pq = &points[q].p;
+                    window.push([f64::from(pq[0]), f64::from(pq[1]), f64::from(pq[2])]);
+                    ring_lo = ring_lo.min(rr);
+                    ring_hi = ring_hi.max(rr);
                 }
             }
-            let mut edge = 0u8;
-            for s in sides.iter().flatten().flatten() {
-                edge |= if *s { EDGE_NEAR } else { EDGE_FAR };
-            }
-            for (a, b) in [(0, 1), (2, 3)] {
-                if let (Some(Some(x)), Some(Some(y))) = (sides[a], sides[b])
-                    && x != y
-                {
-                    edge |= EDGE_MIXED;
-                }
-            }
-            out[i].edge = edge;
-            if self.window.len() < cfg.min_points || ring_lo == ring_hi {
-                continue;
-            }
-            let Some(nrm) = plane_normal(&self.window, cfg.min_planarity) else {
-                continue;
-            };
-            // Towards the sensor.
-            let d =
-                nrm[0] * f64::from(pi[0]) + nrm[1] * f64::from(pi[1]) + nrm[2] * f64::from(pi[2]);
-            let s = if d > 0.0 { -1.0 } else { 1.0 };
-            let nrm = nrm.map(|v| v * s);
-            let c = (-d * s / f64::from(ri)).clamp(0.0, 1.0);
-            out[i].normal = nrm.map(|v| v as f32);
-            out[i].incidence = c.acos().to_degrees() as f32;
-            out[i].source = Source::RangeImage;
         }
+        let mut edge = 0u8;
+        for s in sides.iter().flatten().flatten() {
+            edge |= if *s { EDGE_NEAR } else { EDGE_FAR };
+        }
+        for (a, b) in [(0, 1), (2, 3)] {
+            if let (Some(Some(x)), Some(Some(y))) = (sides[a], sides[b])
+                && x != y
+            {
+                edge |= EDGE_MIXED;
+            }
+        }
+        g.edge = edge;
+        if window.len() < cfg.min_points || ring_lo == ring_hi {
+            return;
+        }
+        let Some(nrm) = plane_normal(window, cfg.min_planarity) else {
+            return;
+        };
+        // Towards the sensor.
+        let d = nrm[0] * f64::from(pi[0]) + nrm[1] * f64::from(pi[1]) + nrm[2] * f64::from(pi[2]);
+        let s = if d > 0.0 { -1.0 } else { 1.0 };
+        let nrm = nrm.map(|v| v * s);
+        let c = (-d * s / f64::from(ri)).clamp(0.0, 1.0);
+        g.normal = nrm.map(|v| v as f32);
+        g.incidence = c.acos().to_degrees() as f32;
+        g.source = Source::RangeImage;
     }
 }
 
@@ -506,6 +572,34 @@ mod tests {
             .position(|p| p.ring == 1 && p.p[0].abs() < 1e-6)
             .unwrap();
         assert_ne!(g[mid].edge & EDGE_MIXED, 0, "{:?}", g[mid]);
+    }
+
+    #[test]
+    fn threads_give_the_same_result() {
+        let cfg = ImageConfig::jt128();
+        let (az, el) = (cfg.az_step_deg, cfg.el_step_deg);
+        let mut pts = Vec::new();
+        for r in 0..40u16 {
+            let e = (f32::from(r) * el - 10.0).to_radians();
+            for k in 0..900 {
+                let a = (k as f32 * az).to_radians();
+                // A wall at 6 m with a post in front of it.
+                let d = [a.sin() * e.cos(), a.cos() * e.cos(), e.sin()];
+                let t = if (k / 30) % 7 == 3 { 3.0 } else { 6.0 } / d[1].abs().max(0.2);
+                pts.push(Return {
+                    p: d.map(|v| v * t),
+                    ring: r,
+                });
+            }
+        }
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        RangeImage::new().compute_on(&pts, &cfg, &mut a, 1);
+        RangeImage::new().compute_on(&pts, &cfg, &mut b, 5);
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(&b) {
+            assert_eq!(x.incidence.to_bits(), y.incidence.to_bits());
+            assert_eq!((x.edge, x.source as u8), (y.edge, y.source as u8));
+        }
     }
 
     #[test]
