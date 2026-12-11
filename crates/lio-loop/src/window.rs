@@ -470,7 +470,7 @@ pub fn solve(
     // The measured windows fall in groups that trees seen in both tie together; how one group
     // stands to another is not seen. The first group's correction at the path's start is held
     // at zero: the line through its first two windows' middles carried back to the start, or
-    // its first window alone when the start is more than a window before it (a line carried
+    // its first window alone when the start is before that window's own start (a line carried
     // far back mostly carries the noise). Each later group's mean correction is held at zero.
     let mut group: Vec<usize> = (0..nw).collect();
     fn root(g: &mut [usize], mut i: usize) -> usize {
@@ -508,7 +508,7 @@ pub fn solve(
         }
         let a = list[0];
         gauges.push(match list.get(1) {
-            Some(&b) if wins[a].mid() - start <= wins[a].t1 - wins[a].t0 => {
+            Some(&b) if wins[a].mid() - start <= 0.5 * (wins[a].t1 - wins[a].t0) + 1e-6 => {
                 let u = (start - wins[a].mid()) / (wins[b].mid() - wins[a].mid());
                 vec![(a, 1.0 - u), (b, u)]
             }
