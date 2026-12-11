@@ -27,7 +27,7 @@ const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--withhold T0:T1]... 
        [--straight 0.03] [--straight-slices 3] [--anchor check|always|never] [--drift-factor 3]
        [--inject-drift DEG-PER-M]]
       [--terrain [--terrain-cell 6] [--terrain-range 20] [--terrain-rounds 2]] [--gravity DEG]
-      [--overlap [--overlap-cell 2] [--overlap-share 0.3] [--overlap-reach 20] [--overlap-near 0]
+      [--overlap [--overlap-cell 2] [--overlap-share 0.3] [--overlap-reach 20] [--overlap-near 0] [--overlap-ratio 1.5]
        [--overlap-passes 4] [--overlap-max 4000] [--overlap-agree 9] [--overlap-trunks 0]]
 DUMP holds keyframes.bin and frames.tum (lio-sch16t --keyframes). --withhold leaves out every
 redetection with either keyframe between T0 and T1 (s from the first frame), to score a place
@@ -61,8 +61,8 @@ world's up, not its heading) to the odometry's, which the IMU's gravity levels, 
 included: each keyframe's points within 30 m, placed at the start poses, counted in cells of
 --overlap-cell m; an older keyframe (every --target-stride-th, at least --min-travel m of travel
 back, its sensor within --overlap-reach m plus the drift allowed, and outside the revisit
-search's gate on another pass: the travel between them at least 1.5 times the distance between
-them, not the track just followed) is searched when --overlap-share of the smaller view's cells
+search's gate on another pass: the travel between them at least --overlap-ratio times the distance
+between them, not the track just followed) is searched when --overlap-share of the smaller view's cells
 is in both; the best of each run of neighbouring old
 keyframes, at most --overlap-passes a keyframe, at most --overlap-max searches in all (most
 shared kept). --overlap-near M also pairs keyframes M m or more of travel apart when the travel
@@ -176,6 +176,7 @@ fn parse_args() -> Result<Args, String> {
             "--overlap-share" => ocfg.min_share = number(value()?)?,
             "--overlap-reach" => ocfg.reach = number(value()?)?,
             "--overlap-near" => ocfg.near_travel = number(value()?)?,
+            "--overlap-ratio" => ocfg.near_ratio = number(value()?)?,
             "--overlap-passes" => ocfg.passes = number(value()?)? as usize,
             "--overlap-max" => ocfg.max_jobs = number(value()?)? as usize,
             "--overlap-agree" => ocfg.agree_pair = number(value()?)? as usize,
