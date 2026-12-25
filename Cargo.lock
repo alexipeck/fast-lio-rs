@@ -232,7 +232,7 @@ dependencies = [
 [[package]]
 name = "piper"
 version = "0.1.0"
-source = "git+https://github.com/alexipeck/piper.git?rev=ee3cb58e74e5b1e76bc748f2916200c7ae3cd202#ee3cb58e74e5b1e76bc748f2916200c7ae3cd202"
+source = "git+https://github.com/alexipeck/piper.git?rev=43ca94ba8ab9bee9da0dbab44a53d9523063c396#43ca94ba8ab9bee9da0dbab44a53d9523063c396"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -248,7 +248,7 @@ dependencies = [
 [[package]]
 name = "piper-macros"
 version = "0.1.0"
-source = "git+https://github.com/alexipeck/piper.git?rev=ee3cb58e74e5b1e76bc748f2916200c7ae3cd202#ee3cb58e74e5b1e76bc748f2916200c7ae3cd202"
+source = "git+https://github.com/alexipeck/piper.git?rev=43ca94ba8ab9bee9da0dbab44a53d9523063c396#43ca94ba8ab9bee9da0dbab44a53d9523063c396"
 dependencies = [
  "proc-macro2",
  "quote",
