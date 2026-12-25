@@ -23,4 +23,4 @@ workspace = true
 
 [dependencies]
 # The fits run as a Piper pipeline.
-piper = { git = "https://github.com/alexipeck/piper.git", rev = "43ca94ba8ab9bee9da0dbab44a53d9523063c396" }
+piper = { git = "https://github.com/alexipeck/piper.git", rev = "021ab231236fa1b6b1ec98021206e3189295d5bb" }
