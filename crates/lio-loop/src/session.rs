@@ -28,7 +28,7 @@ use std::collections::HashMap;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use crate::anchor::{self, Tree, TrunkFrame};
+use crate::anchor::{self, Tree, TrunkFrame, TrunkReturn};
 use crate::graph::{self, Edge};
 use crate::keyframe::{Keyframe, read_keyframes, read_tum};
 use crate::math::{Pose, V3, exp, norm, sub};
@@ -503,7 +503,9 @@ fn exists(p: PathBuf) -> Option<PathBuf> {
     p.exists().then_some(p)
 }
 
-/// Renumbers a session's trunk (or ground) returns to the merged frames and trees.
+/// Renumbers a session's trunk (or ground) returns to the merged frames and trees. Each
+/// return keeps its laser, strength and time: the time is counted from its own frame's, so
+/// moving the session's clock does not change it.
 fn renumber(
     frames: Vec<TrunkFrame>,
     frame0: u32,
@@ -511,9 +513,9 @@ fn renumber(
     out: &mut Vec<TrunkFrame>,
 ) {
     for (f, pts) in frames {
-        let pts: Vec<(u32, [f32; 3])> = pts
+        let pts: Vec<TrunkReturn> = pts
             .into_iter()
-            .filter_map(|(id, p)| ids.get(&id).map(|&n| (n, p)))
+            .filter_map(|r| ids.get(&r.tree).map(|&tree| TrunkReturn { tree, ..r }))
             .collect();
         if !pts.is_empty() {
             out.push((f + frame0, pts));
@@ -524,7 +526,7 @@ fn renumber(
 fn write_returns(path: &Path, frames: &[TrunkFrame]) -> io::Result<()> {
     let mut w = anchor::create_trunk_points(path)?;
     for (f, pts) in frames {
-        w.frame(*f, pts)?;
+        w.returns(*f, pts)?;
     }
     w.finish()
 }

@@ -29,6 +29,9 @@ pub struct RawPoint {
     pub dt: f64,
     pub range: f32,
     pub intensity: f32,
+    /// The laser that made the return, as the decoder numbers it (JT128: 0 to 127, the angle
+    /// file's channel less 1).
+    pub channel: u8,
 }
 
 /// The measurement ray of one point.
@@ -43,6 +46,9 @@ pub struct Ray {
     /// Measured range, metres; the point is `origin + range·direction`.
     pub range: f32,
     pub intensity: f32,
+    /// The laser that made the return ([`RawPoint::channel`]). It is carried with the ray so
+    /// that whatever is made from the rays can still say which laser a return came from.
+    pub channel: u8,
 }
 
 /// A rigid transform `x ↦ r·x + t`.
@@ -147,6 +153,7 @@ pub fn frame_rays(
                 direction: to_f32(&dir),
                 range: p.range,
                 intensity: p.intensity,
+                channel: p.channel,
             };
         });
 }
@@ -222,6 +229,7 @@ fn make_ray(lidar: &Rigid, p: &RawPoint, lidar_beg_time: f64) -> Ray {
         direction: to_f32(&dir),
         range: p.range,
         intensity: p.intensity,
+        channel: p.channel,
     }
 }
 
@@ -293,7 +301,8 @@ mod tests {
                     // From before the first pose to past the last.
                     dt: -0.002 + f64::from(j) * 0.000_022,
                     range: v.norm() as f32,
-                    intensity: 1.0,
+                    intensity: (j % 256) as f32,
+                    channel: (j % 128) as u8,
                 }
             })
             .collect();
@@ -327,6 +336,46 @@ mod tests {
                     "{ray:?} {want:?}"
                 );
             }
+            // The ray is its own point's: the same laser, strength, range and time.
+            assert_eq!(
+                (ray.channel, ray.intensity, ray.range, ray.t),
+                (p.channel, p.intensity, p.range, 100.0 + p.dt)
+            );
+        }
+    }
+
+    /// Before the IMU is initialised there is no timeline and every point uses the one state.
+    /// The rays still come back one a point, in the points' order, each with its point's laser,
+    /// strength and time.
+    #[test]
+    fn rays_keep_each_point_s_laser_strength_and_time() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let state = rng.state();
+        // Lasers out of order and one of them twice, as a real frame has them.
+        let lasers = [127u8, 0, 26, 88, 26, 1];
+        let points: Vec<RawPoint> = lasers
+            .iter()
+            .enumerate()
+            .map(|(j, &channel)| {
+                let v = rng.vec(20.0);
+                RawPoint {
+                    x: v[0] as f32,
+                    y: v[1] as f32,
+                    z: v[2] as f32,
+                    dt: j as f64 * 0.000_111,
+                    range: v.norm() as f32,
+                    intensity: 255.0 - j as f32,
+                    channel,
+                }
+            })
+            .collect();
+        let mut rays = Vec::new();
+        frame_rays(&points, 1_795_019_043.75, None, &state, &mut rays);
+        assert_eq!(rays.len(), points.len());
+        for (p, ray) in points.iter().zip(&rays) {
+            assert_eq!(ray.channel, p.channel);
+            assert_eq!(ray.intensity, p.intensity);
+            assert_eq!(ray.t, 1_795_019_043.75 + p.dt);
         }
     }
 }

@@ -44,7 +44,8 @@ the points are never changed.
 1. The first pass's cloud goes through a tree detector (Arbor's `qsm-stats.csv`: the trees with a
    measured stem). The trees only say which returns belong to which trunk.
 2. `lio-sch16t --corrected OUT/trajectory.tum --trees QSM-STATS.csv --trunk-points TRUNK.bin` reads
-   the recording again and keeps the returns within 0.6 m of each trunk.
+   the recording again and keeps the returns within 0.6 m of each trunk (the file is laid out
+   below).
 3. `lio-loop DUMP OUT2 --trees QSM-STATS.csv --trunk-points TRUNK.bin` finds each trunk in each
    keyframe's returns, in half-metre slices of height (a circle of the tree's radius: a vote for
    the centre, then a fit), and solves the pose graph again with each slice of each trunk a
@@ -95,6 +96,51 @@ trunks' returns).
 What it cannot do: it makes the map agree with itself, each trunk in one place. A slow bend of the
 whole path that every trunk shares is not seen by the trunks. A trunk is found only within 0.6 m
 of where the first pass mapped it, so drift beyond that needs the redetection step first.
+
+### The trunk-points file
+
+`TRUNK.bin` holds the returns near each trunk, frame by frame (`anchor::TrunkWriter` writes it,
+`anchor::read_trunk_points` reads it; a ground file is laid out the same). Each return says which
+tree it is near and where it lies, and also which laser made it, how strong it was and when it was
+taken, so that what is found on a trunk can be traced to a laser and to a time inside the frame.
+Everything is little-endian.
+
+| bytes | type | what |
+| --- | --- | --- |
+| 8 | | the magic, `LIOTRNK2` |
+| 8 | `u32`, `u32` | the guard: 4,294,967,295, then 0 |
+| then per frame: 4 | `u32` | the frame's number: its line in `frames.tum`, from 0 |
+| 4 | `u32` | the count of its returns |
+| 24 × count | | its returns |
+
+One return, 24 bytes:
+
+| at | type | what |
+| --- | --- | --- |
+| 0 | `u32` | treeID |
+| 4 | `f32×3` | the point in the sensor's frame at the frame's pose (m) |
+| 16 | `i32` | when it was taken: nanoseconds after the frame's time |
+| 20 | `u8` | the laser that made it (JT128: 0 to 127, the angle file's channel less 1) |
+| 21 | `u8` | its strength as the scanner reports it (JT128: the reflectivity byte, 0 to 255) |
+| 22 | `u8` | which of the last three are recorded: bit 0 the laser, bit 1 the strength, bit 2 the time |
+| 23 | `u8` | spare, written as 0 |
+
+- The frame's time is the time on its line of `frames.tum`, which is the frame's end. Most returns
+  were taken before it, so the number at byte 16 is mostly negative. A return's own time stamp is
+  the frame's time plus that number.
+- One of the three that is not recorded is written as 0, and byte 22 says so: a 0 there is not a
+  laser 0, a strength 0 or a time 0. A writer that is given only the tree and the point (the old
+  call, `TrunkWriter::frame`) records none of the three.
+- Frames with no returns are left out.
+
+This is the second layout. The first, `LIOTRNK1`, had no guard and 16-byte returns: the treeID and
+the point only. Files in it are still read, and their returns come back with none of the three. A
+reader written for the first layout cannot take a file of the second for its own: one that checks
+the magic refuses it, and one that skips the magic meets the guard, which to it is a frame numbered
+4,294,967,295 with no returns, a frame no path holds.
+
+`lio-loop` itself does not use the three yet. It lays the returns together by keyframe and tree and
+fits circles to their places; `fits.tsv` and `sections.tsv` are as before.
 
 ## Limits
 

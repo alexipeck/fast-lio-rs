@@ -40,8 +40,16 @@ const HESAI_SAMPLE_ANGLES: &str =
 
 const USAGE: &str = "\
 usage:
-  lio replay <capture.pcap> --angles <csv> [--firetimes <csv>] [options]
-  lio live --angles <csv> --max-seconds <s> [--bind <addr:port>] [--firetimes <csv>] [options]
+  lio replay <capture.pcap> --angles <csv> --firetimes <csv> [options]
+  lio live --angles <csv> --firetimes <csv> --max-seconds <s> [--bind <addr:port>] [options]
+
+calibration (both required):
+  --angles <csv>         the unit's own angle-correction file
+  --firetimes <csv>      the JT128 firing table (each laser's firing delay), from
+                         Hesai's SDK. Without it every return would get its
+                         packet's time, about 1.9 ms late, and its bearing would
+                         be up to 0.38 degrees off at 600 RPM, so lio does not
+                         run without it
 
 outputs:
   --rays <file>          binary ray stream (see lio::RayWriter)
@@ -103,7 +111,8 @@ struct Args {
     mode: String,
     capture: Option<String>,
     angles: String,
-    firetimes: Option<String>,
+    /// The firing table's file. Required, as the angle file is: see [`parse_args_from`].
+    firetimes: String,
     max_seconds: Option<f64>,
     bind: String,
     rays: Option<String>,
@@ -183,13 +192,21 @@ fn floats<const N: usize>(s: &str) -> Result<[f64; N], String> {
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut it = std::env::args().skip(1);
+    parse_args_from(BUILT_IN_ARGS, std::env::args().skip(1))
+}
+
+/// The arguments after the program's name (`it`), with the options built in at compile time
+/// (`built_in`) read first. Both calibration files are required. Without the firing table
+/// every return would take its packet's time (about 1.9 ms late) and lose the bearing its
+/// laser's firing delay adds, and nothing in the outputs would show it: so a run without it is
+/// refused.
+fn parse_args_from(built_in: &str, mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     let mode = it.next().ok_or("missing mode")?;
     let mut a = Args {
         mode: mode.clone(),
         capture: None,
         angles: String::new(),
-        firetimes: None,
+        firetimes: String::new(),
         max_seconds: None,
         bind: "0.0.0.0:2368".into(),
         rays: None,
@@ -209,7 +226,7 @@ fn parse_args() -> Result<Args, String> {
     } else if mode != "live" {
         return Err(format!("unknown mode {mode:?}"));
     }
-    let mut flags = BUILT_IN_ARGS.split_whitespace().map(String::from).chain(it);
+    let mut flags = built_in.split_whitespace().map(String::from).chain(it);
     while let Some(flag) = flags.next() {
         if flag == "--extrinsic-est" {
             a.lio.extrinsic_est_en = true;
@@ -221,7 +238,7 @@ fn parse_args() -> Result<Args, String> {
         let num = || v.parse::<f64>().map_err(|e| format!("{flag}: {e}"));
         match flag.as_str() {
             "--angles" => a.angles = v,
-            "--firetimes" => a.firetimes = Some(v),
+            "--firetimes" => a.firetimes = v,
             "--max-seconds" => a.max_seconds = Some(num()?),
             "--bind" => a.bind = v,
             "--rays" => a.rays = Some(v),
@@ -255,6 +272,13 @@ fn parse_args() -> Result<Args, String> {
     }
     if a.angles.is_empty() {
         return Err("--angles is required (the unit's angle-correction CSV)".into());
+    }
+    if a.firetimes.is_empty() {
+        return Err(
+            "--firetimes is required (the JT128 firing table, a CSV from Hesai's SDK): \
+             without it every return gets its packet's time and the wrong bearing"
+                .into(),
+        );
     }
     if a.mode == "live" && a.max_seconds.is_none() {
         return Err("live mode needs --max-seconds: the sensor must not be left running".into());
@@ -609,14 +633,11 @@ fn run(a: Args) -> Result<(), String> {
             a.angles
         );
     }
-    let firetimes = match &a.firetimes {
-        Some(p) => Some(
-            Firetimes::parse(&std::fs::read(p).map_err(|e| format!("{p}: {e}"))?)
-                .map_err(|e| e.to_string())?,
-        ),
-        None => None,
-    };
-    let mut decoder = Decoder::new(&angles, firetimes.as_ref(), a.decoder.clone());
+    let firetimes = Firetimes::parse(
+        &std::fs::read(&a.firetimes).map_err(|e| format!("{}: {e}", a.firetimes))?,
+    )
+    .map_err(|e| format!("{}: {e}", a.firetimes))?;
+    let mut decoder = Decoder::new(&angles, Some(&firetimes), a.decoder.clone());
     let mut estimator = Estimator::new(a.lio.clone());
     if let Some(p) = &a.dump_input {
         estimator.dump_input_to(Box::new(BufWriter::new(
@@ -769,5 +790,95 @@ fn main() -> ExitCode {
             }
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The command line as given, with no options built in.
+    fn parse(args: &[&str]) -> Result<Args, String> {
+        parse_args_from("", args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn the_firing_table_is_required() {
+        let without: [&[&str]; 3] = [
+            &["replay", "a.pcap", "--angles", "angles.csv"],
+            &["live", "--angles", "angles.csv", "--max-seconds", "10"],
+            // An empty name is no file.
+            &[
+                "replay",
+                "a.pcap",
+                "--angles",
+                "angles.csv",
+                "--firetimes",
+                "",
+            ],
+        ];
+        for args in without {
+            let e = parse(args).err().expect("no firing table was given");
+            assert!(e.contains("--firetimes is required"), "{e}");
+        }
+        let replay = [
+            "replay",
+            "a.pcap",
+            "--angles",
+            "angles.csv",
+            "--firetimes",
+            "fire.csv",
+        ];
+        assert_eq!(parse(&replay).unwrap().firetimes, "fire.csv");
+        let live = [
+            "live",
+            "--firetimes",
+            "fire.csv",
+            "--angles",
+            "angles.csv",
+            "--max-seconds",
+            "10",
+        ];
+        assert_eq!(parse(&live).unwrap().firetimes, "fire.csv");
+    }
+
+    /// The angle file is still asked for first, and live mode still needs its time limit.
+    #[test]
+    fn the_other_required_options_are_still_required() {
+        let e = parse(&["replay", "a.pcap", "--firetimes", "fire.csv"])
+            .err()
+            .unwrap();
+        assert!(e.contains("--angles is required"), "{e}");
+        let e = parse(&["live", "--angles", "a.csv", "--firetimes", "f.csv"])
+            .err()
+            .unwrap();
+        assert!(e.contains("--max-seconds"), "{e}");
+    }
+
+    /// A firing table built in with `LIO_DEFAULT_ARGS` counts, and the command line overrides
+    /// it.
+    #[test]
+    fn a_built_in_firing_table_counts() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let given = args(&["replay", "a.pcap", "--angles", "angles.csv"]);
+        let a = parse_args_from("--firetimes built.csv", given.into_iter()).unwrap();
+        assert_eq!(a.firetimes, "built.csv");
+        let given = args(&[
+            "replay",
+            "a.pcap",
+            "--angles",
+            "angles.csv",
+            "--firetimes",
+            "mine.csv",
+        ]);
+        let a = parse_args_from("--firetimes built.csv", given.into_iter()).unwrap();
+        assert_eq!(a.firetimes, "mine.csv");
+    }
+
+    #[test]
+    fn the_usage_gives_the_firing_table_as_required() {
+        assert!(USAGE.contains("lio replay <capture.pcap> --angles <csv> --firetimes <csv>"));
+        assert!(USAGE.contains("lio live --angles <csv> --firetimes <csv>"));
+        assert!(!USAGE.contains("[--firetimes"));
     }
 }

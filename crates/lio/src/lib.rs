@@ -49,6 +49,9 @@ pub struct Pipeline {
 }
 
 impl Pipeline {
+    /// `firetimes` is the JT128 firing table. With `None` the decoder gives every point its
+    /// packet's time and leaves the firing delay out of its bearing: the `lio` program refuses
+    /// to run that way, and `None` is here only for comparing with such a decode.
     pub fn new(
         angles: &AngleCorrection,
         firetimes: Option<&Firetimes>,
@@ -111,7 +114,8 @@ pub struct Processed {
 }
 
 impl Processed {
-    /// Computes one ray per raw point of the frame.
+    /// Computes one ray per raw point of the frame. Each ray keeps its point's time, strength
+    /// (`intensity`) and laser (`channel`); the decoder's confidence byte is not carried.
     pub fn rays(self) -> FrameResult {
         let Self { output, frame } = self;
         debug_assert_eq!(frame.t0, output.lidar_beg_time);
@@ -125,6 +129,7 @@ impl Processed {
                 dt: f64::from(p.dt_ms) / 1000.0,
                 range: p.range,
                 intensity: p.intensity,
+                channel: p.channel,
             })
             .collect();
         let mut rays = Vec::with_capacity(raw.len());
@@ -255,7 +260,8 @@ pub fn lidar_pose(o: &FrameOutput) -> ([f64; 3], [f64; 4]) {
 /// Binary ray stream, little-endian: the 8-byte magic `LIORAYS1`, then per
 /// frame a `u32` ray count, `f64` frame begin and end times and a `u8` frame
 /// kind, then that many 40-byte records of `f64 t`, `f32×3 origin`,
-/// `f32×3 direction`, `f32 range`, `f32 intensity`.
+/// `f32×3 direction`, `f32 range`, `f32 intensity`. The stream keeps each
+/// return's time and strength; it does not hold the laser ([`Ray::channel`]).
 pub struct RayWriter<W: Write> {
     w: W,
     stride: usize,
@@ -330,4 +336,62 @@ pub fn write_pcd(w: &mut impl Write, points: &[Point]) -> io::Result<()> {
         writeln!(w, "{} {} {} {}", p.x, p.y, p.z, p.intensity)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// From the decoder's frame to the rays: every ray is its decoder point's, in the decoder's
+    /// order, with that point's laser, strength and time. The frame is a first scan (no pose
+    /// yet), which is enough: the rays of every kind of frame are made from the same points.
+    #[test]
+    fn rays_carry_the_decoder_s_laser_strength_and_time() {
+        let t0 = 1_795_019_043.5;
+        // Lasers out of order and one of them twice, as a real frame has them.
+        let lasers = [5u8, 127, 0, 26, 26, 88];
+        let points: Vec<jt128::Point> = lasers
+            .iter()
+            .enumerate()
+            .map(|(j, &channel)| {
+                let (x, y, z) = (2.0 + j as f32, 3.0, -1.0f32);
+                jt128::Point {
+                    x,
+                    y,
+                    z,
+                    intensity: 200.0 - 7.0 * j as f32,
+                    dt_ms: 0.111 * j as f32,
+                    range: (x * x + y * y + z * z).sqrt(),
+                    confidence: 0,
+                    channel,
+                }
+            })
+            .collect();
+        let mut estimator = Estimator::new(jt128_config());
+        let mut out = Vec::new();
+        let frame = jt128::Frame {
+            t0,
+            points: points.clone(),
+        };
+        estimator.push_event(Event::Frame(frame), &mut out);
+        assert!(out.is_empty(), "no IMU sample covers the frame yet");
+        for k in 0..4 {
+            let imu = jt128::ImuSample {
+                t: t0 + 0.005 * f64::from(k),
+                acc: [0.0, 0.0, 1.0],
+                gyro: [0.0; 3],
+            };
+            estimator.push_event(Event::Imu(imu), &mut out);
+        }
+        assert_eq!(out.len(), 1);
+        let result = &out[0];
+        assert_eq!(result.output.kind, FrameKind::FirstScan);
+        assert_eq!(result.rays.len(), points.len());
+        for (p, ray) in points.iter().zip(&result.rays) {
+            assert_eq!(ray.channel, p.channel);
+            assert_eq!(ray.intensity, p.intensity);
+            assert_eq!(ray.range, p.range);
+            assert_eq!(ray.t, t0 + f64::from(p.dt_ms) / 1000.0);
+        }
+    }
 }

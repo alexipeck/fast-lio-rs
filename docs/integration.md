@@ -71,7 +71,8 @@ This is the unit's factory calibration: 128 channels, each with an elevation and
 
 These are the per-channel firing delays. They are the same for every JT128 unit.
 - **Source:** Hesai's SDK has it at `correction/firetime_correction/JT128_Firetime Correction File.csv`. This repo was checked at SDK commit `357ff14`.
-- **Optional, but give it:** without it, point times and azimuths lose the firing-delay correction. That is microseconds and hundredths of a degree.
+- **Required:** `lio replay` and `lio live` stop with an error that names `--firetimes` when it is missing. Without the table the decoder gives every point its packet's time, about 1.9 ms late, and leaves out the firing-delay term of the azimuth, which is up to 0.38° at 600 RPM (33 mm at 5 m) and differs from laser to laser.
+- **In the library** (§6.2) the table is still an `Option`: `Pipeline::new` and `Decoder::new` take `Some(&firetimes)`. Pass `None` only to compare with a decode made without the table.
 
 ## 4. Frames, axes and time
 
@@ -125,6 +126,7 @@ All rays and the path are in one world frame per run.
 | `direction` | f32 ×3 | The unit beam direction in the world frame |
 | `range` | f32 | The measured range, in metres, from that origin (from the optical centre with `--optical-centre 0`). The point is at `origin + range · direction` |
 | `intensity` | f32 | Hesai's reflectivity, 0–255 |
+| `channel` | u8 | The laser that made the return, 0–127 (the angle file's channel less 1). Embedded only (§6.2): the binary stream (§5.2) does not carry it |
 
 **How the pose at `t` is found:**
 - Each point's pose comes from the frame's IMU timeline, interpolated at the point's own time as FAST-LIO's motion compensation does it.
@@ -369,6 +371,7 @@ docker run --rm --network host -v /etc/lio:/cal:ro -v /run/lio:/out fast-lio-rs 
 
 | Flag | Default | Notes |
 |---|---|---|
+| `--angles <csv>`, `--firetimes <csv>` | none | Both required (§3.2, §3.3) |
 | `--bind <addr:port>` | `0.0.0.0:2368` | Live only |
 | `--max-seconds <s>` | none | Required for live |
 | `--rays`, `--ray-stride`, `--path`, `--frames-csv`, `--map` | off | §5 |

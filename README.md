@@ -51,7 +51,7 @@ target/release/lio live --max-seconds 60 --bind 0.0.0.0:2368 \
   --rays rays.bin --path path.tum
 ```
 
-`--angles` takes the unit's own angle-correction file, exactly as the sensor sends it (PTC command `0x05`). `lio` checks the SHA-256 on its last line, and warns if the file is Hesai's sample instead: the sample has another unit's azimuth zero, which turns the cloud about 170° and leaves the IMU and LiDAR axes misaligned. `--firetimes` takes the JT128 file from Hesai's SDK (`correction/firetime_correction/`).
+`--angles` takes the unit's own angle-correction file, exactly as the sensor sends it (PTC command `0x05`). `lio` checks the SHA-256 on its last line, and warns if the file is Hesai's sample instead: the sample has another unit's azimuth zero, which turns the cloud about 170° and leaves the IMU and LiDAR axes misaligned. `--firetimes` takes the JT128 file from Hesai's SDK (`correction/firetime_correction/`). Both files are required: `lio` stops with an error if either is missing. Without the firing table every point would take its packet's time (about 1.9 ms late) and lose the bearing its laser's firing delay adds (up to 0.38° at 600 RPM).
 
 The settings are FAST-LIO's Mid-360 configuration except three JT128 defaults, measured on the first capture. Each can be overridden with the flag in brackets (`lio` with no arguments lists them all):
 

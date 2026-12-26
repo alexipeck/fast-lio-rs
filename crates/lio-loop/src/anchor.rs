@@ -7,7 +7,8 @@
 //! 1. [`read_trees`]: the trees of the first pass's cloud (Arbor's `qsm-stats.csv`), those with
 //!    a measured stem. They are used only to say which returns belong to which trunk.
 //! 2. [`TrunkWriter`]: on a second run through the recording, the returns near each trunk, in
-//!    the sensor's frame of their frame.
+//!    the sensor's frame of their frame, each with the laser that made it, its strength and
+//!    its time ([`TrunkReturn`]).
 //! 3. [`group`]: those returns gathered by keyframe and tree, in the keyframe's frame.
 //! 4. [`radii`] and [`fits`]: in half-metre slices of height, a circle through each keyframe's
 //!    piece of the trunk. The radius is the tree's (the median over single sightings with a
@@ -186,35 +187,210 @@ pub const GROUND_OUT: f64 = 1.5;
 pub const GROUND_BELOW: f64 = 2.4;
 pub const GROUND_ABOVE: f64 = 0.6;
 
-pub const TRUNK_MAGIC: &[u8; 8] = b"LIOTRNK1";
+/// The magic of the trunk-points layout written now (the second: see [`TrunkWriter`]).
+pub const TRUNK_MAGIC: &[u8; 8] = b"LIOTRNK2";
+/// The magic of the first layout, which had the tree and the point only. Still read.
+pub const TRUNK_MAGIC_V1: &[u8; 8] = b"LIOTRNK1";
+/// A return's record in the layout written now, and in the first (bytes).
+pub const TRUNK_RECORD: usize = 24;
+pub const TRUNK_RECORD_V1: usize = 16;
+/// What follows the magic in the layout written now: to a reader of the first layout that
+/// does not check the magic, a frame numbered 4,294,967,295 with no returns.
+const TRUNK_GUARD: [u8; 8] = [0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0];
 
-/// The returns near trunks, little-endian: the magic, then per frame a `u32` frame number (its
-/// line in `frames.tum`), a `u32` count and that many (`u32` treeID, `f32×3` point in the
-/// sensor's frame at the frame's pose).
+/// Bits of a record's byte 22: which of the laser, the strength and the time it holds.
+const HAS_LASER: u8 = 1;
+const HAS_STRENGTH: u8 = 2;
+const HAS_TIME: u8 = 4;
+
+/// One return near a trunk (in a ground file: on the ground around one). Besides the tree and
+/// the place it says which laser made the return, how strong it was and when it was taken, so
+/// that what is found on a trunk can be traced to a laser and to a time inside the frame. Each
+/// of the three is `None` where it was not recorded: every return of a file in the first
+/// layout, and returns from a writer that was not given them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrunkReturn {
+    /// Arbor's treeID.
+    pub tree: u32,
+    /// The point in the sensor's frame at its frame's pose (m).
+    pub p: [f32; 3],
+    /// The laser that made the return, as the decoder numbers it (JT128: 0 to 127, the angle
+    /// file's channel less 1).
+    pub laser: Option<u8>,
+    /// How strong the return was, as the scanner reports it (JT128: the reflectivity byte, 0
+    /// to 255).
+    pub strength: Option<u8>,
+    /// When the return was taken: nanoseconds after its frame's time, which is the time on the
+    /// frame's line of `frames.tum`. That is the frame's end, so most returns are before it
+    /// and negative.
+    pub dt_ns: Option<i32>,
+}
+
+impl TrunkReturn {
+    /// A return of which only the tree and the place are known.
+    pub fn bare(tree: u32, p: [f32; 3]) -> Self {
+        Self {
+            tree,
+            p,
+            laser: None,
+            strength: None,
+            dt_ns: None,
+        }
+    }
+
+    /// A return with its laser, strength and time, as a ray holds them (`lio_core::rays::Ray`:
+    /// `channel`, `intensity`, `t`). `frame_t` is the time of the return's frame (s, the clock
+    /// of `t`). See [`TrunkReturn::strength_byte`] and [`TrunkReturn::offset_ns`] for what is
+    /// kept of the two numbers.
+    pub fn of(tree: u32, p: [f32; 3], laser: u8, strength: f32, t: f64, frame_t: f64) -> Self {
+        Self {
+            tree,
+            p,
+            laser: Some(laser),
+            strength: Self::strength_byte(strength),
+            dt_ns: Self::offset_ns(t, frame_t),
+        }
+    }
+
+    /// A strength as the byte a record holds: rounded to a whole number. None where it is not a
+    /// number from 0 to 255: a strength is never cut to fit.
+    pub fn strength_byte(strength: f32) -> Option<u8> {
+        let r = strength.round();
+        (0.0..=255.0).contains(&r).then_some(r as u8)
+    }
+
+    /// The time a record holds for a return taken at `t` in a frame whose time is `frame_t` (s,
+    /// one clock): the difference in whole nanoseconds. None where either is not a number or
+    /// they are further apart than a record can say (2.1 s). It is as fine as the two times:
+    /// times of day held as `f64` seconds since 1970 step by 238 ns.
+    pub fn offset_ns(t: f64, frame_t: f64) -> Option<i32> {
+        let ns = ((t - frame_t) * 1e9).round();
+        (ns.abs() <= f64::from(i32::MAX)).then_some(ns as i32)
+    }
+
+    /// The return's own time (s), given its frame's.
+    pub fn time(&self, frame_t: f64) -> Option<f64> {
+        self.dt_ns.map(|ns| frame_t + f64::from(ns) * 1e-9)
+    }
+
+    fn put(&self, buf: &mut Vec<u8>) {
+        buf.extend_from_slice(&self.tree.to_le_bytes());
+        for v in self.p {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        buf.extend_from_slice(&self.dt_ns.unwrap_or(0).to_le_bytes());
+        buf.push(self.laser.unwrap_or(0));
+        buf.push(self.strength.unwrap_or(0));
+        let bit = |recorded: bool, bit: u8| if recorded { bit } else { 0 };
+        buf.push(
+            bit(self.laser.is_some(), HAS_LASER)
+                | bit(self.strength.is_some(), HAS_STRENGTH)
+                | bit(self.dt_ns.is_some(), HAS_TIME),
+        );
+        buf.push(0);
+    }
+
+    /// From a record of the first layout ([`TRUNK_RECORD_V1`] bytes) or of the one written now
+    /// ([`TRUNK_RECORD`] bytes).
+    fn get(c: &[u8]) -> Self {
+        let mut r = Self::bare(
+            u32::from_le_bytes(c[0..4].try_into().unwrap()),
+            [4, 8, 12].map(|o| f32::from_le_bytes(c[o..o + 4].try_into().unwrap())),
+        );
+        if c.len() >= TRUNK_RECORD {
+            let has = c[22];
+            r.dt_ns =
+                (has & HAS_TIME != 0).then(|| i32::from_le_bytes(c[16..20].try_into().unwrap()));
+            r.laser = (has & HAS_LASER != 0).then_some(c[20]);
+            r.strength = (has & HAS_STRENGTH != 0).then_some(c[21]);
+        }
+        r
+    }
+}
+
+/// Writes the returns near trunks (`trunk.bin`; the ground around them is laid out the same).
+///
+/// The layout written now is the second, `LIOTRNK2`. Everything is little-endian.
+///
+/// | bytes | type | what |
+/// | --- | --- | --- |
+/// | 8 | | the magic, `LIOTRNK2` |
+/// | 8 | `u32`, `u32` | the guard: 4,294,967,295, then 0 |
+/// | then per frame: 4 | `u32` | the frame's number: its line in `frames.tum`, from 0 |
+/// | 4 | `u32` | the count of its returns |
+/// | 24 × count | | its returns |
+///
+/// One return, 24 bytes:
+///
+/// | at | type | what |
+/// | --- | --- | --- |
+/// | 0 | `u32` | treeID |
+/// | 4 | `f32×3` | the point in the sensor's frame at the frame's pose (m) |
+/// | 16 | `i32` | when it was taken (ns after the frame's time) |
+/// | 20 | `u8` | the laser that made it (JT128: 0 to 127) |
+/// | 21 | `u8` | its strength as the scanner reports it (JT128: reflectivity, 0 to 255) |
+/// | 22 | `u8` | which of the last three are recorded |
+/// | 23 | `u8` | spare, written as 0 |
+///
+/// - The frame's time is the time on its line of `frames.tum`: the frame's end. A return taken
+///   before it has a negative time.
+/// - Byte 22: bit 0 says the laser is recorded, bit 1 the strength, bit 2 the time. One that
+///   is not recorded is written as 0 and must not be read as a 0.
+/// - Frames with no returns are left out.
+///
+/// The first layout, `LIOTRNK1`, had no guard and 16-byte returns: the treeID and the point
+/// only. [`read_trunk_points`] reads both and tells them apart by the magic.
+///
+/// A reader written for the first layout would misread a file of this one, taking 16 bytes
+/// for a return that has 24. One that checks the magic refuses the file. One that skips the
+/// magic unchecked meets the guard first, which to it is a frame numbered 4,294,967,295 with
+/// no returns. No path holds that frame, so it stops there.
 pub struct TrunkWriter<W: Write> {
     w: W,
+    /// One frame's records, written in a single call.
+    buf: Vec<u8>,
 }
 
 impl<W: Write> TrunkWriter<W> {
     pub fn new(mut w: W) -> io::Result<Self> {
         w.write_all(TRUNK_MAGIC)?;
-        Ok(Self { w })
+        w.write_all(&TRUNK_GUARD)?;
+        Ok(Self { w, buf: Vec::new() })
     }
 
-    pub fn frame(&mut self, frame: u32, points: &[(u32, [f32; 3])]) -> io::Result<()> {
-        if points.is_empty() {
+    /// One frame's returns, the frame numbered by its line in `frames.tum`.
+    pub fn returns(&mut self, frame: u32, returns: &[TrunkReturn]) -> io::Result<()> {
+        if returns.is_empty() {
             return Ok(());
         }
-        self.w.write_all(&frame.to_le_bytes())?;
-        self.w.write_all(&(points.len() as u32).to_le_bytes())?;
-        let mut buf = Vec::with_capacity(points.len() * 16);
-        for (tree, p) in points {
-            buf.extend_from_slice(&tree.to_le_bytes());
-            for v in p {
-                buf.extend_from_slice(&v.to_le_bytes());
-            }
+        let invalid = |m: &str| io::Error::new(io::ErrorKind::InvalidInput, m.to_string());
+        if frame == u32::MAX {
+            return Err(invalid("frame 4,294,967,295 is the trunk-points guard"));
         }
-        self.w.write_all(&buf)
+        let count = u32::try_from(returns.len())
+            .map_err(|_| invalid("more returns in a frame than a trunk-points file can count"))?;
+        self.buf.clear();
+        self.buf.reserve(8 + returns.len() * TRUNK_RECORD);
+        self.buf.extend_from_slice(&frame.to_le_bytes());
+        self.buf.extend_from_slice(&count.to_le_bytes());
+        for r in returns {
+            r.put(&mut self.buf);
+        }
+        self.w.write_all(&self.buf)
+    }
+
+    /// One frame's returns with the tree and the place only: what the first layout held. Kept
+    /// so that callers written for it still build; their returns go out with no laser, strength
+    /// or time recorded.
+    #[deprecated(
+        note = "records no laser, strength or time: build `TrunkReturn`s and call `returns`"
+    )]
+    pub fn frame(&mut self, frame: u32, points: &[(u32, [f32; 3])]) -> io::Result<()> {
+        let bare: Vec<TrunkReturn> = points
+            .iter()
+            .map(|&(tree, p)| TrunkReturn::bare(tree, p))
+            .collect();
+        self.returns(frame, &bare)
     }
 
     pub fn finish(mut self) -> io::Result<()> {
@@ -226,41 +402,83 @@ pub fn create_trunk_points(path: &Path) -> io::Result<TrunkWriter<BufWriter<File
     TrunkWriter::new(BufWriter::with_capacity(1 << 20, File::create(path)?))
 }
 
-/// One frame's returns near trunks: (treeID, point in the sensor's frame).
-pub type TrunkFrame = (u32, Vec<(u32, [f32; 3])>);
+/// One frame's returns near trunks: the frame's number (its line in `frames.tum`) and the
+/// returns.
+pub type TrunkFrame = (u32, Vec<TrunkReturn>);
 
 pub fn read_trunk_points(path: &Path) -> io::Result<Vec<TrunkFrame>> {
-    let mut r = BufReader::with_capacity(1 << 20, File::open(path)?);
-    let mut magic = [0u8; 8];
-    r.read_exact(&mut magic)?;
-    if &magic != TRUNK_MAGIC {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "not a trunk-points file",
-        ));
-    }
-    let mut out = Vec::new();
-    loop {
-        let mut head = [0u8; 8];
-        match r.read_exact(&mut head) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+    read_trunk_from(BufReader::with_capacity(1 << 20, File::open(path)?))
+}
+
+/// Fills `buf` from `r`. False at a clean end (nothing left to read); an error where the
+/// stream ends part of the way through `buf`.
+fn fill_or_end(r: &mut impl Read, buf: &mut [u8]) -> io::Result<bool> {
+    let mut have = 0;
+    while have < buf.len() {
+        match r.read(&mut buf[have..]) {
+            Ok(0) if have == 0 => return Ok(false),
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the trunk-points file ends inside a frame's header",
+                ));
+            }
+            Ok(n) => have += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
+    }
+    Ok(true)
+}
+
+/// Reads a trunk-points stream in either layout (see [`TrunkWriter`]). Returns of the first
+/// layout come back with no laser, strength or time. A file that is neither, a later layout
+/// this reader does not know, and a file that ends part of the way through a frame are errors.
+pub fn read_trunk_from(mut r: impl Read) -> io::Result<Vec<TrunkFrame>> {
+    let bad = |m: String| io::Error::new(io::ErrorKind::InvalidData, m);
+    let mut magic = [0u8; 8];
+    r.read_exact(&mut magic)?;
+    let record = if &magic == TRUNK_MAGIC {
+        let mut guard = [0u8; 8];
+        r.read_exact(&mut guard)?;
+        if guard != TRUNK_GUARD {
+            return Err(bad(
+                "a trunk-points file (LIOTRNK2) without its guard: damaged".into(),
+            ));
+        }
+        TRUNK_RECORD
+    } else if &magic == TRUNK_MAGIC_V1 {
+        TRUNK_RECORD_V1
+    } else if magic.starts_with(b"LIOTRNK") {
+        return Err(bad(format!(
+            "a trunk-points file of a layout this reader does not know ({}): it reads LIOTRNK1 and LIOTRNK2",
+            String::from_utf8_lossy(&magic)
+        )));
+    } else {
+        return Err(bad("not a trunk-points file".into()));
+    };
+    let mut out = Vec::new();
+    let mut raw = Vec::new();
+    let mut head = [0u8; 8];
+    while fill_or_end(&mut r, &mut head)? {
         let frame = u32::from_le_bytes(head[0..4].try_into().unwrap());
         let n = u32::from_le_bytes(head[4..8].try_into().unwrap()) as usize;
-        let mut raw = vec![0u8; n * 16];
-        r.read_exact(&mut raw)?;
-        let points = raw
-            .chunks_exact(16)
-            .map(|c| {
-                (
-                    u32::from_le_bytes(c[0..4].try_into().unwrap()),
-                    [4, 8, 12].map(|o| f32::from_le_bytes(c[o..o + 4].try_into().unwrap())),
-                )
-            })
-            .collect();
-        out.push((frame, points));
+        // Read as far as the count says and no further, without trusting the count for the
+        // memory: a damaged count cannot ask for more than the file holds.
+        let want = n as u64 * record as u64;
+        raw.clear();
+        r.by_ref().take(want).read_to_end(&mut raw)?;
+        if raw.len() as u64 != want {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "the trunk-points file ends inside frame {frame}: {} of {want} bytes",
+                    raw.len()
+                ),
+            ));
+        }
+        let returns = raw.chunks_exact(record).map(TrunkReturn::get).collect();
+        out.push((frame, returns));
     }
     Ok(out)
 }
@@ -275,7 +493,8 @@ pub struct Group {
 }
 
 /// Gathers the trunk returns by keyframe and tree. A frame goes to the keyframe nearest in
-/// time, carried there by the odometry between the two.
+/// time, carried there by the odometry between the two. Only the places go into a group: a
+/// return's laser, strength and time stay behind in `trunk` ([`TrunkReturn`]).
 pub fn group(
     kfs: &[Keyframe],
     frames: &[(f64, Pose)],
@@ -296,7 +515,7 @@ pub fn group(
             k -= 1;
         }
         let carry = kfs[k].pose.inv().mul(pose);
-        for (id, p) in points {
+        for TrunkReturn { tree: id, p, .. } in points {
             let Some(&tree) = by_id.get(id) else { continue };
             let q = carry.apply([f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]);
             map.entry((k, tree))
@@ -2207,6 +2426,333 @@ mod tests {
         assert_eq!(index.ground([1.9, 1.0, 0.1]), Some(1));
         assert_eq!(index.ground([0.2, 0.0, 0.0]), None);
         assert_eq!(index.ground([0.0, -0.8, 1.0]), None);
+    }
+
+    /// Three frames of returns as a writer is given them: every return with its laser,
+    /// strength and time, save one with none of the three and one with the laser alone.
+    fn some_frames() -> Vec<TrunkFrame> {
+        let full = |tree, p, laser, strength, dt_ns| TrunkReturn {
+            tree,
+            p,
+            laser: Some(laser),
+            strength: Some(strength),
+            dt_ns: Some(dt_ns),
+        };
+        vec![
+            (
+                0,
+                vec![
+                    full(7, [1.5, -2.25, 0.125], 0, 255, -99_894_180),
+                    full(7, [1.5, -2.5, 0.25], 127, 0, 105_820),
+                    full(900_123, [-8.0, 0.5, 3.0], 26, 31, -1),
+                ],
+            ),
+            (
+                3,
+                vec![
+                    TrunkReturn::bare(7, [0.0, 4.0, -1.0]),
+                    TrunkReturn {
+                        laser: Some(88),
+                        ..TrunkReturn::bare(9, [2.0, 2.0, 2.0])
+                    },
+                ],
+            ),
+            (70_000, vec![full(9, [3.0, 1.0, 0.5], 64, 200, i32::MIN)]),
+        ]
+    }
+
+    fn written(frames: &[TrunkFrame]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut w = TrunkWriter::new(&mut bytes).unwrap();
+        for (f, r) in frames {
+            w.returns(*f, r).unwrap();
+        }
+        w.finish().unwrap();
+        bytes
+    }
+
+    #[test]
+    fn trunk_returns_come_back_as_written() {
+        let frames = some_frames();
+        let bytes = written(&frames);
+        let returns: usize = frames.iter().map(|f| f.1.len()).sum();
+        assert_eq!(bytes.len(), 16 + 8 * frames.len() + TRUNK_RECORD * returns);
+        let back = read_trunk_from(&bytes[..]).unwrap();
+        assert_eq!(back, frames);
+        // The three that the first layout did not hold, spelled out.
+        let r = &back[0].1;
+        assert_eq!(r[0].laser, Some(0));
+        assert_eq!(r[1].laser, Some(127));
+        assert_eq!(r[2].laser, Some(26));
+        assert_eq!(r[0].strength, Some(255));
+        assert_eq!(r[1].strength, Some(0));
+        assert_eq!(r[2].strength, Some(31));
+        assert_eq!(r[0].dt_ns, Some(-99_894_180));
+        assert_eq!(r[1].dt_ns, Some(105_820));
+        assert_eq!(r[2].dt_ns, Some(-1));
+        // A laser, a strength and a time of 0 that are recorded are not taken for missing
+        // ones, nor missing ones for 0.
+        let three = |r: &TrunkReturn| (r.laser, r.strength, r.dt_ns);
+        assert_eq!(three(&back[1].1[0]), (None, None, None));
+        assert_eq!(three(&back[1].1[1]), (Some(88), None, None));
+        assert_eq!(back[2].1[0].dt_ns, Some(i32::MIN));
+        // A return's own time from its frame's.
+        let t = r[0].time(1_795_019_043.75).unwrap();
+        assert!((t - (1_795_019_043.75 - 0.099_894_180)).abs() < 3e-7, "{t}");
+        assert_eq!(back[1].1[0].time(1_795_019_043.75), None);
+    }
+
+    /// The bytes of a file with one frame of one return, as the layout's description has them.
+    /// The Python readers are written to the same description.
+    #[test]
+    fn the_trunk_layout_is_as_described() {
+        let one = TrunkReturn {
+            tree: 0x0102_0304,
+            p: [1.0, -2.0, 0.5],
+            laser: Some(26),
+            strength: Some(200),
+            dt_ns: Some(-2),
+        };
+        let bytes = written(&[(5, vec![one])]);
+        #[rustfmt::skip]
+        let want: [u8; 48] = [
+            b'L', b'I', b'O', b'T', b'R', b'N', b'K', b'2',
+            0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, // the guard
+            5, 0, 0, 0, // frame 5
+            1, 0, 0, 0, // one return
+            0x04, 0x03, 0x02, 0x01, // treeID
+            0x00, 0x00, 0x80, 0x3F, // x = 1.0
+            0x00, 0x00, 0x00, 0xC0, // y = -2.0
+            0x00, 0x00, 0x00, 0x3F, // z = 0.5
+            0xFE, 0xFF, 0xFF, 0xFF, // 2 ns before the frame's time
+            26,  // the laser
+            200, // the strength
+            7,   // all three recorded
+            0,   // spare
+        ];
+        assert_eq!(bytes, want);
+        // With nothing recorded the three are written as 0 and byte 22 says so.
+        let bytes = written(&[(5, vec![TrunkReturn::bare(1, [0.0; 3])])]);
+        let mut bare = [0u8; TRUNK_RECORD];
+        bare[0] = 1;
+        assert_eq!(bytes[24..], bare);
+    }
+
+    /// One frame of the first layout: its number, then each return's tree and point.
+    type FirstFrame = (u32, Vec<(u32, [f32; 3])>);
+
+    /// A file in the first layout (16-byte returns, no guard), written out by hand.
+    fn first_layout(frames: &[FirstFrame]) -> Vec<u8> {
+        let mut bytes = TRUNK_MAGIC_V1.to_vec();
+        for (f, points) in frames {
+            bytes.extend_from_slice(&f.to_le_bytes());
+            bytes.extend_from_slice(&(points.len() as u32).to_le_bytes());
+            for (tree, p) in points {
+                bytes.extend_from_slice(&tree.to_le_bytes());
+                for v in p {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn the_first_trunk_layout_is_still_read() {
+        let old = vec![
+            (2, vec![(7, [1.5, -2.25, 0.125]), (8, [0.0, 4.0, -1.0])]),
+            (9, vec![(7, [3.0, 1.0, 0.5])]),
+        ];
+        let back = read_trunk_from(&first_layout(&old)[..]).unwrap();
+        let want: Vec<TrunkFrame> = old
+            .iter()
+            .map(|(f, points)| {
+                let returns = points.iter().map(|&(t, p)| TrunkReturn::bare(t, p));
+                (*f, returns.collect())
+            })
+            .collect();
+        assert_eq!(back, want);
+        // Read and written again (as a merge of sessions does) it is in the layout written
+        // now, with nothing recorded that the old file did not hold.
+        let again = read_trunk_from(&written(&back)[..]).unwrap();
+        assert_eq!(again, want);
+    }
+
+    /// The writer for callers of the first layout still takes (tree, point) pairs: they go out
+    /// in the layout written now, with no laser, strength or time recorded.
+    #[test]
+    #[allow(deprecated)]
+    fn the_old_call_writes_returns_with_nothing_recorded() {
+        let mut bytes = Vec::new();
+        let mut w = TrunkWriter::new(&mut bytes).unwrap();
+        w.frame(4, &[(7, [1.0, 2.0, 3.0]), (8, [4.0, 5.0, 6.0])])
+            .unwrap();
+        w.frame(5, &[]).unwrap();
+        w.finish().unwrap();
+        let back = read_trunk_from(&bytes[..]).unwrap();
+        assert_eq!(
+            back,
+            vec![(
+                4,
+                vec![
+                    TrunkReturn::bare(7, [1.0, 2.0, 3.0]),
+                    TrunkReturn::bare(8, [4.0, 5.0, 6.0])
+                ]
+            )]
+        );
+    }
+
+    #[test]
+    fn what_is_not_a_whole_trunk_file_is_refused() {
+        let kind = |bytes: &[u8]| read_trunk_from(bytes).unwrap_err().kind();
+        let text = |bytes: &[u8]| read_trunk_from(bytes).unwrap_err().to_string();
+        let good = written(&some_frames());
+        assert!(read_trunk_from(&good[..]).is_ok());
+        // Another file, and a layout from a later writer.
+        assert_eq!(
+            kind(b"LIOKEYF1\0\0\0\0\0\0\0\0"),
+            io::ErrorKind::InvalidData
+        );
+        let mut later = good.clone();
+        later[7] = b'3';
+        assert_eq!(kind(&later), io::ErrorKind::InvalidData);
+        assert!(text(&later).contains("LIOTRNK3"), "{}", text(&later));
+        // A damaged guard.
+        let mut damaged = good.clone();
+        damaged[12] = 1;
+        assert_eq!(kind(&damaged), io::ErrorKind::InvalidData);
+        // Cut short: inside the guard, inside a frame's header and inside its returns.
+        for cut in [12, 20, good.len() - 1, good.len() - TRUNK_RECORD] {
+            assert_eq!(kind(&good[..cut]), io::ErrorKind::UnexpectedEof, "{cut}");
+        }
+        // A count far beyond what the file holds is an error, not a request for memory.
+        let mut greedy = good.clone();
+        greedy[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(kind(&greedy), io::ErrorKind::UnexpectedEof);
+        // An empty file of either layout is a file with no frames.
+        assert_eq!(read_trunk_from(&good[..16]).unwrap(), vec![]);
+        assert_eq!(read_trunk_from(&TRUNK_MAGIC_V1[..]).unwrap(), vec![]);
+    }
+
+    /// What a reader written for the first layout sees in a file of this one. One that checks
+    /// the magic finds another. One that skips it reads a frame number and a count next: the
+    /// guard, a frame no path holds, with no returns to read.
+    #[test]
+    fn a_reader_of_the_first_layout_cannot_take_the_new_one_for_its_own() {
+        let bytes = written(&some_frames());
+        assert_ne!(&bytes[..8], TRUNK_MAGIC_V1);
+        let frame = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let count = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+        assert_eq!((frame, count), (u32::MAX, 0));
+        // The guard's frame number cannot be written as a frame.
+        let mut w = TrunkWriter::new(Vec::new()).unwrap();
+        let one = [TrunkReturn::bare(1, [0.0; 3])];
+        assert!(w.returns(u32::MAX, &one).is_err());
+        assert!(w.returns(u32::MAX - 1, &one).is_ok());
+    }
+
+    #[test]
+    fn a_return_from_a_ray_s_numbers() {
+        // A JT128 ray: laser 26, reflectivity 200, taken 2.5 ms before its frame's end.
+        let (frame_t, t) = (1_795_019_043.855_567, 1_795_019_043.853_067);
+        let r = TrunkReturn::of(7, [1.0, 2.0, 3.0], 26, 200.0, t, frame_t);
+        assert_eq!((r.tree, r.p), (7, [1.0, 2.0, 3.0]));
+        assert_eq!((r.laser, r.strength), (Some(26), Some(200)));
+        // As fine as the two times: at this time of day an `f64` steps by 238 ns.
+        let dt = r.dt_ns.unwrap();
+        assert!((dt + 2_500_000).abs() <= 240, "{dt}");
+        // Small times, as a recording with no time of day has them, are exact.
+        assert_eq!(TrunkReturn::offset_ns(12.25, 12.5), Some(-250_000_000));
+        assert_eq!(TrunkReturn::offset_ns(12.5, 12.5), Some(0));
+        assert_eq!(TrunkReturn::offset_ns(12.500_105_82, 12.5), Some(105_820));
+        // Too far apart to say, or not a number: not recorded.
+        assert_eq!(TrunkReturn::offset_ns(15.0, 12.5), None);
+        assert_eq!(TrunkReturn::offset_ns(f64::NAN, 12.5), None);
+        assert_eq!(TrunkReturn::offset_ns(12.5, f64::INFINITY), None);
+        // A strength is rounded, never cut to fit.
+        assert_eq!(TrunkReturn::strength_byte(0.0), Some(0));
+        assert_eq!(TrunkReturn::strength_byte(254.6), Some(255));
+        assert_eq!(TrunkReturn::strength_byte(255.6), None);
+        assert_eq!(TrunkReturn::strength_byte(-1.0), None);
+        assert_eq!(TrunkReturn::strength_byte(f32::NAN), None);
+    }
+
+    /// The groups hold the returns' places as before, whether or not the returns say more.
+    #[test]
+    fn groups_are_the_same_with_and_without_the_new_fields() {
+        let kf = |id: u32, t: f64, x: f64| Keyframe {
+            id,
+            t,
+            travel: x,
+            pose: Pose {
+                r: crate::math::I3,
+                t: [x, 0.0, 0.0],
+            },
+            points: Vec::new(),
+        };
+        let kfs = [kf(0, 0.0, 0.0), kf(1, 1.0, 1.0)];
+        let frames: Vec<(f64, Pose)> = (0..11)
+            .map(|i| {
+                let x = f64::from(i) * 0.1;
+                (x, kf(0, x, x).pose)
+            })
+            .collect();
+        let trees = [
+            Tree {
+                id: 7,
+                x: 3.0,
+                y: 1.0,
+                z: 1.3,
+                dbh: 0.3,
+            },
+            Tree {
+                id: 9,
+                x: 5.0,
+                y: -1.0,
+                z: 1.3,
+                dbh: 0.2,
+            },
+        ];
+        let tagged: Vec<TrunkFrame> = vec![
+            (
+                2,
+                vec![
+                    TrunkReturn::of(7, [2.8, 1.0, 1.0], 26, 200.0, 0.15, 0.2),
+                    TrunkReturn::of(9, [4.8, -1.0, 1.2], 88, 31.0, 0.17, 0.2),
+                ],
+            ),
+            (
+                9,
+                vec![
+                    TrunkReturn::of(7, [2.1, 1.0, 1.1], 27, 190.0, 0.85, 0.9),
+                    // A tree that is not in the table is left out.
+                    TrunkReturn::of(8, [1.0, 1.0, 1.0], 5, 1.0, 0.86, 0.9),
+                ],
+            ),
+        ];
+        let bare: Vec<TrunkFrame> = tagged
+            .iter()
+            .map(|(f, r)| {
+                (
+                    *f,
+                    r.iter().map(|r| TrunkReturn::bare(r.tree, r.p)).collect(),
+                )
+            })
+            .collect();
+        let (a, b) = (
+            group(&kfs, &frames, &tagged, &trees),
+            group(&kfs, &frames, &bare, &trees),
+        );
+        let key = |g: &[Group]| -> Vec<(usize, usize, Vec<[f32; 3]>)> {
+            g.iter().map(|g| (g.k, g.tree, g.points.clone())).collect()
+        };
+        assert_eq!(key(&a), key(&b));
+        // Frame 2 goes to keyframe 0 and frame 9 to keyframe 1, each carried by the odometry.
+        assert_eq!(a.len(), 3);
+        assert_eq!((a[0].k, a[0].tree), (0, 0));
+        assert!((a[0].points[0][0] - 3.0).abs() < 1e-6);
+        assert_eq!((a[2].k, a[2].tree), (1, 0));
+        assert!((a[2].points[0][0] - 2.0).abs() < 1e-6);
     }
 
     use crate::math::{add, apply, cross, exp, mul, norm, scale, sub, transpose};
