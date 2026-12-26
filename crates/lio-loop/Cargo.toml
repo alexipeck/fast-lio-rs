@@ -22,5 +22,5 @@ path = "src/bin/imu-check.rs"
 workspace = true
 
 [dependencies]
-# The fits run as a Piper pipeline.
-piper = { git = "https://github.com/alexipeck/piper.git", rev = "78d9f06ca9e0b5ed08f035538262bcf61f5f02b5" }
+# The fits run as a Pipefitter pipeline.
+pipefitter = "0.1"

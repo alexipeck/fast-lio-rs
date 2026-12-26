@@ -18,7 +18,7 @@ So a place seen before is looked for only near where it should be, over shift an
 | Accept (`accept`) | A fit is kept when enough points agree (800, or 300 if they are a quarter of a small keyframe), 80 % of those with an old surface nearby agree, no direction slides, and a neighbouring keyframe found the same correction by itself (within 0.2 m and 1°) |
 | Pose graph (`graph`) | The odometry between neighbouring keyframes, the kept redetections weighted by the fit's own information, and each keyframe's roll and pitch held to the odometry's. Solved by Gauss-Newton on a skyline Cholesky factor; a redetection that disagrees with the rest after the first solve is dropped and the graph solved again |
 
-The fits run as a Piper pipeline (one node on every core). Everything else is a pure function of
+The fits run as a Pipefitter pipeline (one node on every core). Everything else is a pure function of
 the keyframes, and results are sorted before use, so a run gives the same output every time.
 
 ## Running it
@@ -104,4 +104,3 @@ of where the first pass mapped it, so drift beyond that needs the redetection st
   place was last seen (8 m at most).
 - The factor is stored by rows without reordering: fine for a thousand keyframes, slow for many
   thousands.
-- Dependencies: Piper is taken from its Git repository, which `deny.toml` does not list.

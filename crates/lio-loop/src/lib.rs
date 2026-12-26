@@ -17,7 +17,7 @@
 //! [`anchor`] is a second pass with the trees found in the first pass's cloud: each trunk is a
 //! landmark that all its sightings must agree on.
 //!
-//! The fits run on Piper (one scalable node); everything else is a pure function of the
+//! The fits run on Pipefitter (one scalable node); everything else is a pure function of the
 //! keyframes, so a run gives the same result every time.
 
 pub mod anchor;
@@ -37,7 +37,7 @@ use std::sync::{Arc, OnceLock};
 
 use keyframe::Keyframe;
 use math::{Pose, mul, norm, sub, transpose};
-use piper::{Node, NodeContext, PipelineGraphBuilder, Piper, PiperConfig, anchor};
+use pipefitter::{Node, NodeContext, PipelineGraphBuilder, Pipefitter, PipefitterConfig, anchor};
 use register::{Match, RegisterConfig, Target, Window, register};
 
 #[derive(Clone, Copy, Debug)]
@@ -207,7 +207,7 @@ impl Node for RegisterNode {
     }
 }
 
-/// Runs the searches on a Piper pipeline; the results come back in the jobs' order.
+/// Runs the searches on a Pipefitter pipeline; the results come back in the jobs' order.
 pub fn run_jobs(
     kfs: Arc<Vec<Keyframe>>,
     jobs: &[Job],
@@ -228,10 +228,10 @@ pub fn run_jobs(
     let mut builder = PipelineGraphBuilder::<Job, String>::new();
     let input = builder.input();
     let out = builder.add_node(input, anchor(RegisterNode(shared)).fixed_threads(threads));
-    let piper =
-        Piper::start(PiperConfig::default(), builder.finish(out)).map_err(|e| e.to_string())?;
-    let sender = piper.sender();
-    let receiver = piper.receiver();
+    let pipefitter =
+        Pipefitter::start(PipefitterConfig::default(), builder.finish(out)).map_err(|e| e.to_string())?;
+    let sender = pipefitter.sender();
+    let receiver = pipefitter.receiver();
     let feed = jobs.to_vec();
     let feeder = std::thread::spawn(move || {
         for job in feed {
@@ -248,8 +248,8 @@ pub fn run_jobs(
         }
     }
     feeder.join().map_err(|_| "feeder panicked".to_string())?;
-    piper.shutdown();
-    piper.join().map_err(|e| e.to_string())?;
+    pipefitter.shutdown();
+    pipefitter.join().map_err(|e| e.to_string())?;
     got.sort_by_key(|m| (m.i, m.j));
     Ok(got)
 }
