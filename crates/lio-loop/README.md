@@ -64,7 +64,10 @@ over each trunk in the solve are compared: how far apart two passes put it acros
 sight (median over the pairs), against how much one pass's sightings scatter. Above 3 times the
 scatter (`--drift-factor`) the path is solved; at or below it, or with fewer than 10 pairs, it is
 left exactly as the redetection step gave it. `--anchor always` solves regardless and `--anchor
-never` only reports. The reason: on a path with no drift left the solve moves the path by the
+never` only reports. When the path is left, the printout's closing line says which it was: the
+trunks show too little drift to act on (with the ratio and the threshold), or, as a `WARNING`,
+there were too few pairs of passes to judge by (with the count and the need): a drifted path may
+then have been left alone. The reason for the check: on a path with no drift left the solve moves the path by the
 sightings' own scatter and the trunks kept out of it end no closer (flight-1: 0.032 m to 0.040 m).
 The factor is placed from flight-1 with heading drift put in at six levels: at 3.2 times the solve
 breaks even at the median and gains at 90 %, at 5.8 times it halves the median gap. One flight,

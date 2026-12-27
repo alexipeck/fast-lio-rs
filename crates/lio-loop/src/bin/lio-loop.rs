@@ -709,28 +709,90 @@ fn report(label: &str, fits: &[Fit], kfs: &[Keyframe], poses: &[Pose], cfg: &Anc
     );
 }
 
-/// What the trunks say of a path's drift, and what the pass does about it.
-fn drift_line(label: &str, d: &anchor::Drift, cfg: &AnchorConfig) {
+/// Why the tree-anchor pass leaves a path as it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Left {
+    /// `--anchor never`.
+    Asked,
+    /// Too few pairs of passes over a trunk: nothing can be said of the path.
+    TooFewPairs,
+    /// No trunk sighted three times in one pass, so no scatter to hold the gap against.
+    NoScatter,
+    /// Judged, and the trunks show too little drift to act on.
+    LittleDrift,
+}
+
+/// Why a path with this check is left as it is, where the solve did not run ([`anchor::drift`]
+/// holds the rule; this only names the part of it that spoke).
+fn why_left(d: &anchor::Drift, cfg: &AnchorConfig) -> Left {
+    if cfg.gate == anchor::Gate::Never {
+        Left::Asked
+    } else if d.pairs < cfg.gate_pairs {
+        Left::TooFewPairs
+    } else if !d.noise.is_finite() {
+        Left::NoScatter
+    } else {
+        Left::LittleDrift
+    }
+}
+
+/// The last word of a tree-anchor pass that did not move the path: that it did not, and why. A
+/// path that could not be judged is a warning, since it may have drifted.
+fn left_line(d: &anchor::Drift, cfg: &AnchorConfig) -> String {
+    match why_left(d, cfg) {
+        Left::Asked => {
+            "tree-anchor pass: it did not move the path, as asked (--anchor never)".to_string()
+        }
+        Left::TooFewPairs => format!(
+            "WARNING, tree-anchor pass: it did not move the path, because it could not judge it. {} of passes over the same trunk {} found, and {} are needed. The path may have drifted all the same (--anchor always acts anyway)",
+            match d.pairs {
+                0 => "No pair".to_string(),
+                1 => "Only 1 pair".to_string(),
+                n => format!("Only {n} pairs"),
+            },
+            if d.pairs < 2 { "was" } else { "were" },
+            cfg.gate_pairs
+        ),
+        Left::NoScatter => "WARNING, tree-anchor pass: it did not move the path, because it could not judge it. No trunk was sighted three times in one pass, so there is no scatter to hold the gap between passes against. The path may have drifted all the same (--anchor always acts anyway)".to_string(),
+        Left::LittleDrift => format!(
+            "tree-anchor pass: it did not move the path, because the trunks show too little drift to act on. Two passes put a trunk {:.3} m apart, {:.2} times the {:.3} m that one pass scatters, and the pass acts only above {} times. Nothing went wrong (--anchor always acts anyway)",
+            d.gap,
+            d.gap / d.noise,
+            d.noise,
+            cfg.gate_factor
+        ),
+    }
+}
+
+/// What the trunks say of a path's drift, and what the pass does about it. `solved`: the solve
+/// ran, which without `d.run` it does for the height alone.
+fn drift_line(label: &str, d: &anchor::Drift, cfg: &AnchorConfig, solved: bool) {
     let far = d.far.map_or(String::new(), |(m, n)| {
         format!(
             "; {m:.3} m over the {n} pairs more than {:.0} s apart",
             cfg.gate_far
         )
     });
+    let what = if solved {
+        "solved all the same, as the passes disagree in height"
+    } else {
+        "left as it is"
+    };
     let verdict = match (cfg.gate, d.run) {
         (anchor::Gate::Always, _) => "solved whatever that says (--anchor always)".to_string(),
-        (anchor::Gate::Never, _) => "not solved (--anchor never)".to_string(),
         (_, true) => format!("over {} times the scatter: solved", cfg.gate_factor),
-        (_, false) if d.pairs < cfg.gate_pairs => {
-            format!(
-                "fewer than {} pairs to judge by: left as it is",
-                cfg.gate_pairs
-            )
-        }
-        (_, false) => format!(
-            "within {} times the scatter: left as it is",
-            cfg.gate_factor
-        ),
+        (_, false) => match why_left(d, cfg) {
+            Left::Asked => "not solved (--anchor never)".to_string(),
+            Left::TooFewPairs => {
+                format!("fewer than {} pairs, not judged: {what}", cfg.gate_pairs)
+            }
+            Left::NoScatter => format!("no scatter to judge by: {what}"),
+            Left::LittleDrift => format!(
+                "{:.2} times the scatter, not over {}: {what}",
+                d.gap / d.noise,
+                cfg.gate_factor
+            ),
+        },
     };
     eprintln!(
         "drift check, {label}: two passes put a trunk {:.3} m apart across the line of sight (median, {} pairs){far}; a pass scatters {:.3} m; {verdict}",
@@ -1393,7 +1455,9 @@ fn anchor_pass(
         "the sightings' offset along the line of sight, taken out of every sighting: {:+.3} m {:+.4} m per metre of range",
         sol.offset[0], sol.offset[1]
     );
-    drift_line("the path", &sol.drift, &cfg);
+    // Every solve makes a round, so no rounds: the path is as it came.
+    let solved = !sol.rounds.is_empty();
+    drift_line("the path", &sol.drift, &cfg, solved);
     eprintln!("the trees in the solve:");
     report("before", &pick(&sol.before, false), kfs, start, &cfg);
     report("after ", &pick(&sol.after, false), kfs, &sol.poses, &cfg);
@@ -1459,6 +1523,7 @@ fn anchor_pass(
             "the drifted path",
             &anchor::drift(&sol.before, kfs, &drifted, &used, &weighed),
             &cfg,
+            false,
         );
         let (pulled, marks, rounds) = anchor::settle(
             &drifted,
@@ -1526,19 +1591,29 @@ fn anchor_pass(
         .map(|(p, q)| (q.t[2] - p.t[2]).abs())
         .collect();
     let rounds: Vec<String> = sol.rounds.iter().map(|m| format!("{m:.4}")).collect();
-    eprintln!(
-        "{} landmarks from {} sightings ({} on a straight trunk), trusted to {:.3} m and {:.3} m at best; rounds moved a keyframe at most {} m; against the start a keyframe moved {:.3} m across at the median, {:.3} m at most, and {:.3} m in height at most; {:.1} s",
-        sol.landmarks,
-        sol.before.len(),
-        sol.before.iter().filter(|f| f.straight).count(),
-        sol.sigma,
-        sol.sigma_loose,
-        rounds.join(", "),
-        quantile(&mut across.clone(), 0.5),
-        quantile(&mut across, 1.0),
-        quantile(&mut up, 1.0),
-        began.elapsed().as_secs_f64()
-    );
+    if solved {
+        eprintln!(
+            "{} landmarks from {} sightings ({} on a straight trunk), trusted to {:.3} m and {:.3} m at best; rounds moved a keyframe at most {} m; against the start a keyframe moved {:.3} m across at the median, {:.3} m at most, and {:.3} m in height at most; {:.1} s",
+            sol.landmarks,
+            sol.before.len(),
+            sol.before.iter().filter(|f| f.straight).count(),
+            sol.sigma,
+            sol.sigma_loose,
+            rounds.join(", "),
+            quantile(&mut across.clone(), 0.5),
+            quantile(&mut across, 1.0),
+            quantile(&mut up, 1.0),
+            began.elapsed().as_secs_f64()
+        );
+    } else {
+        eprintln!(
+            "{}; {} sightings read, {} on a straight trunk; {:.1} s",
+            left_line(&sol.drift, &cfg),
+            sol.before.len(),
+            sol.before.iter().filter(|f| f.straight).count(),
+            began.elapsed().as_secs_f64()
+        );
+    }
 
     anchor::write_fits(
         &a.out.join("fits.tsv"),
@@ -2552,5 +2627,133 @@ fn main() {
     if let Err(e) = run(&a) {
         eprintln!("lio-loop: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A straight trunk's sightings from `passes` passes a minute apart, each `gap` m further
+    /// along x than the one before, seen along y; within a pass they scatter by `noise` m.
+    fn path(trees: usize, passes: usize, gap: f64, noise: f64) -> (Vec<Keyframe>, Vec<Fit>) {
+        const SEEN: usize = 4;
+        let kfs: Vec<Keyframe> = (0..passes * SEEN)
+            .map(|k| Keyframe {
+                id: k as u32,
+                t: (k / SEEN) as f64 * 60.0 + (k % SEEN) as f64,
+                travel: k as f64,
+                pose: Pose::IDENTITY,
+                points: Vec::new(),
+            })
+            .collect();
+        let fits = (0..trees)
+            .flat_map(|tree| {
+                (0..passes * SEEN).map(move |k| {
+                    let side = if k % 2 == 0 { noise } else { -noise };
+                    Fit {
+                        tree,
+                        slice: 2,
+                        k,
+                        q: [(k / SEEN) as f64 * gap + side, 5.0, 1.0],
+                        view: [0.0, 1.0],
+                        range: 5.0,
+                        straight: true,
+                        w: [[1.0, 0.0], [0.0, 1.0]],
+                        inliers: 100,
+                        arc: 2.0,
+                        rms: 0.01,
+                        photo: false,
+                        cal: None,
+                    }
+                })
+            })
+            .collect();
+        (kfs, fits)
+    }
+
+    /// What the drift check itself finds on such a path, and the pass's last word on it.
+    fn check(trees: usize, passes: usize, gap: f64, cfg: &AnchorConfig) -> (anchor::Drift, String) {
+        let (kfs, fits) = path(trees, passes, gap, 0.01);
+        let poses: Vec<Pose> = kfs.iter().map(|k| k.pose).collect();
+        let d = anchor::drift(&fits, &kfs, &poses, &|_| true, cfg);
+        (d, left_line(&d, cfg))
+    }
+
+    #[test]
+    fn too_little_drift_says_the_ratio_and_the_threshold() {
+        let cfg = AnchorConfig::default();
+        // Twelve trunks, two passes 0.017 m apart, a scatter of 0.010 m.
+        let (d, line) = check(12, 2, 0.017, &cfg);
+        assert!(!d.run && d.pairs == 12, "{d:?}");
+        assert_eq!(why_left(&d, &cfg), Left::LittleDrift);
+        assert!(
+            line.starts_with("tree-anchor pass: it did not move the path"),
+            "{line}"
+        );
+        assert!(line.contains("too little drift to act on"), "{line}");
+        assert!(
+            line.contains("0.017 m apart, 1.70 times the 0.010 m"),
+            "{line}"
+        );
+        assert!(line.contains("only above 3 times"), "{line}");
+        assert!(
+            !line.contains("WARNING") && !line.contains("landmarks"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn too_few_pairs_warn_with_the_count_and_the_need() {
+        let cfg = AnchorConfig::default();
+        // Six trunks, two passes half a metre apart: well over the threshold, but not judged.
+        let (d, line) = check(6, 2, 0.5, &cfg);
+        assert!(!d.run && d.pairs == 6 && d.gap > 3.0 * d.noise, "{d:?}");
+        assert_eq!(why_left(&d, &cfg), Left::TooFewPairs);
+        assert!(
+            line.starts_with("WARNING, tree-anchor pass: it did not move the path"),
+            "{line}"
+        );
+        assert!(line.contains("could not judge it. Only 6 pairs"), "{line}");
+        assert!(line.contains("were found, and 10 are needed"), "{line}");
+        assert!(line.contains("may have drifted"), "{line}");
+        assert!(!line.contains("too little drift"), "{line}");
+        // One pass alone: no pair at all.
+        let (d, line) = check(6, 1, 0.0, &cfg);
+        assert_eq!(d.pairs, 0);
+        assert!(
+            line.contains("No pair of passes over the same trunk was found"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn never_says_it_was_asked() {
+        let cfg = AnchorConfig {
+            gate: anchor::Gate::Never,
+            ..AnchorConfig::default()
+        };
+        for trees in [6, 12] {
+            let (d, line) = check(trees, 2, 0.5, &cfg);
+            assert!(!d.run);
+            assert_eq!(why_left(&d, &cfg), Left::Asked);
+            assert!(line.contains("as asked (--anchor never)"), "{line}");
+            assert!(!line.contains("WARNING"), "{line}");
+        }
+    }
+
+    #[test]
+    fn no_scatter_is_a_warning_too() {
+        let cfg = AnchorConfig::default();
+        let d = anchor::Drift {
+            gap: 0.4,
+            pairs: 12,
+            far: None,
+            noise: f64::INFINITY,
+            run: false,
+        };
+        let line = left_line(&d, &cfg);
+        assert!(line.starts_with("WARNING"), "{line}");
+        assert!(line.contains("no scatter"), "{line}");
     }
 }
