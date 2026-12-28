@@ -63,8 +63,8 @@ read from the sightings on a straight trunk.
 over each trunk in the solve are compared: how far apart two passes put it across the line of
 sight (median over the pairs), against how much one pass's sightings scatter. Above 3 times the
 scatter (`--drift-factor`) the path is solved; at or below it, or with fewer than 10 pairs, it is
-left exactly as the redetection step gave it. `--anchor always` solves regardless and `--anchor
-never` only reports. When the path is left, the printout's closing line says which it was: the
+left exactly as the redetection step gave it. `--anchor always` solves regardless, `--anchor
+never` only reports, and `--anchor trial` decides in another way (below). When the path is left, the printout's closing line says which it was: the
 trunks show too little drift to act on (with the ratio and the threshold), or, as a `WARNING`,
 there were too few pairs of passes to judge by (with the count and the need): a drifted path may
 then have been left alone. The reason for the check: on a path with no drift left the solve moves the path by the
@@ -72,6 +72,25 @@ sightings' own scatter and the trunks kept out of it end no closer (flight-1: 0.
 The factor is placed from flight-1 with heading drift put in at six levels: at 3.2 times the solve
 breaks even at the median and gains at 90 %, at 5.8 times it halves the median gap. One flight,
 35 pairs; a recording with drift of its own has not been through it.
+
+**The trial.** `--anchor trial` does not ask the drift check. It solves as `always` does, then lets the
+trees held out of the solve (`--hold-out`) judge the move, since they had no part in it:
+
+- *What is compared:* how far apart two passes put a held-out trunk, across the line of sight, on the
+  path as it came and on the moved one (median over the same pairs of passes).
+- *More than chance:* the held-out trees are drawn again 10,000 times, as many as there are, some more
+  than once, each with all its pairs. The move is kept only if the 95 % interval of the change lies wholly
+  under zero. The draws start from a fixed seed, so the same input gives the same answer.
+- *Kept:* the output is that of `always`, file for file: the path that was judged, solved with three
+  quarters of the trees. It is not solved again with all of them, as nothing would have judged that path.
+- *Not kept:* the output is that of `never`, file for file.
+- *Too few to judge by:* under 10 held-out trees seen on two passes, nothing is solved, the path is left
+  and the closing line is a `WARNING`. With so few the interval is too narrow to be trusted.
+
+The closing line gives the gap before and after, the interval and the count of trees. A trial takes as long
+as `always`. It judges sideways only: what `--ground` or `--terrain` do to the heights is kept or dropped
+with the rest. The rule was made after seeing results on the recordings it has been run on so far, and has
+not been tried on one it had not seen.
 
 What the pass does with the sightings:
 

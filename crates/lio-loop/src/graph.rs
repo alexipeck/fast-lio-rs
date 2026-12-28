@@ -348,6 +348,34 @@ pub fn take_last_scale() -> Option<ScaleSolve> {
     LAST_SCALE.with(|c| c.borrow_mut().take())
 }
 
+/// What the solves so far have left behind besides the poses they returned: the scale and the
+/// IMU offset of the last one on this thread, and the state of the IMU chain. Taken before a
+/// solve that may be undone.
+pub struct Traces {
+    scale: Option<ScaleSolve>,
+    up: Option<UpSolve>,
+    imu: Option<(&'static crate::imu::ImuChain, crate::imu::Memory)>,
+}
+
+pub fn traces(cfg: &GraphConfig) -> Traces {
+    Traces {
+        scale: last_scale(),
+        up: last_up(),
+        imu: cfg.imu.map(|c| (c, c.memory())),
+    }
+}
+
+impl Traces {
+    /// As if no solve had run since they were taken.
+    pub fn put_back(self) {
+        LAST_SCALE.with(|c| *c.borrow_mut() = self.scale);
+        LAST_UP.with(|c| c.set(self.up));
+        if let Some((chain, m)) = self.imu {
+            chain.recall(m);
+        }
+    }
+}
+
 impl Default for GraphConfig {
     fn default() -> Self {
         Self {

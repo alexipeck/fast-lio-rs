@@ -17,7 +17,7 @@
 //!    sightings ([`crate::graph::Landmark`]). Trunks hold a keyframe across and in heading; they
 //!    say nothing about height.
 //! 6. [`score`]: how far apart the passes over a trunk put its centre, also for trees kept out
-//!    of the solve.
+//!    of the solve; and [`trial`]: whether those trees say the solve helped.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -583,6 +583,10 @@ pub struct AnchorConfig {
     pub gate_factor: f64,
     /// judged from at least this many pairs of passes.
     pub gate_pairs: usize,
+    /// [`Gate::Trial`] judges a move by at least this many trees kept out of the solve and seen
+    /// on two passes. With fewer, the interval [`trial`] reads is too narrow to be trusted: on
+    /// made-up trees that agree no better, 10 let up to 3.9 in 100 through and 4 let 8.
+    pub trial_trees: usize,
     /// Pairs of passes further apart in time than this (s) are also reported on their own.
     pub gate_far: f64,
     /// Each return in a sighting's circle fit weighted by cos^k θ, θ its ray's incidence on the
@@ -598,6 +602,9 @@ pub enum Gate {
     Check,
     Always,
     Never,
+    /// Always, but the result is kept only if the trees kept out of the solve agree better for
+    /// it ([`trial`]); with too few of them to judge by, not at all.
+    Trial,
 }
 
 impl Default for AnchorConfig {
@@ -628,6 +635,7 @@ impl Default for AnchorConfig {
             gate: Gate::Check,
             gate_factor: 3.0,
             gate_pairs: 10,
+            trial_trees: 10,
             gate_far: 150.0,
             incidence_weight: 0.0,
         }
@@ -1517,7 +1525,7 @@ pub fn drift(
     let gap = median(&mut all).unwrap_or(0.0);
     let noise = median(&mut s.across).unwrap_or(f64::INFINITY);
     let run = match cfg.gate {
-        Gate::Always => true,
+        Gate::Always | Gate::Trial => true,
         Gate::Never => false,
         Gate::Check => all.len() >= cfg.gate_pairs && gap > cfg.gate_factor * noise,
     };
@@ -1528,6 +1536,147 @@ pub fn drift(
         noise,
         run,
     }
+}
+
+/// What the trees kept out of a solve say of the move it made ([`trial`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Trial {
+    /// The trees kept out of the solve that were seen on two passes, and their pairs of passes.
+    pub trees: usize,
+    pub pairs: usize,
+    /// How far apart two passes put such a trunk across the line of sight (m, median over the
+    /// pairs), on the path as it came and on the moved one.
+    pub before: f64,
+    pub after: f64,
+    /// The 95 % interval of the change from the one to the other (m). None: too few trees.
+    pub interval: Option<(f64, f64)>,
+    /// Whether the move is to be kept: the whole interval lies under zero.
+    pub keep: bool,
+}
+
+/// Redraws of the trees behind [`Trial::interval`], and the seed they start from.
+const TRIAL_DRAWS: usize = 10_000;
+const TRIAL_SEED: u64 = 27;
+
+/// SplitMix64: whole numbers only, so the same seed gives the same draws on every machine.
+struct Draws(u64);
+
+impl Draws {
+    /// One of `0..n`.
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        ((u128::from(z) * n as u128) >> 64) as usize
+    }
+}
+
+/// The pairs of passes over the trees kept out of the solve (those for which `used` does not
+/// hold), read as [`drift`] reads the others: from the sightings on a straight trunk where there
+/// are any.
+fn kept_out(
+    sightings: &[Fit],
+    kfs: &[Keyframe],
+    poses: &[Pose],
+    used: &dyn Fn(usize) -> bool,
+    cfg: &AnchorConfig,
+) -> Vec<Pair> {
+    let any_straight = sightings.iter().any(|f| f.straight);
+    let own: Vec<Fit> = sightings
+        .iter()
+        .filter(|f| !used(f.tree) && (f.straight || !any_straight))
+        .copied()
+        .collect();
+    score(&own, kfs, poses, cfg).pairs
+}
+
+/// How many trees the pairs are of ([`score`] gives a tree's pairs one after another).
+fn trees_in(pairs: &[Pair]) -> usize {
+    pairs.chunk_by(|a, b| a.tree == b.tree).count()
+}
+
+/// Whether the trees kept out of a solve say that it helped: they had no part in it, so a move
+/// that only fits the trunks in the solve to each other does not bring their passes together.
+///
+/// The change is the median gap between two passes over such a trunk, across the line of sight,
+/// at `poses` less the same at `start`. Chance is told apart by drawing the trees again,
+/// [`TRIAL_DRAWS`] times: as many as there are, some more than once, each with all its pairs
+/// (one bad trunk spoils every pair it has, so the pairs are not independent). The move is to be
+/// kept when 97.5 % of the draws show the gap smaller. The draws start from a fixed seed: the
+/// same sightings and poses always give the same answer.
+pub fn trial(
+    sightings: &[Fit],
+    kfs: &[Keyframe],
+    start: &[Pose],
+    poses: &[Pose],
+    used: &dyn Fn(usize) -> bool,
+    cfg: &AnchorConfig,
+) -> Trial {
+    // The passes are told by time alone, so both have the same pairs in the same order.
+    let (was, now) = (
+        kept_out(sightings, kfs, start, used, cfg),
+        kept_out(sightings, kfs, poses, used, cfg),
+    );
+    let trees = trees_in(&was);
+    // Each pair's gap and which of the trees it is of, smallest first.
+    let sorted = |pairs: &[Pair]| -> Vec<(f64, usize)> {
+        let mut v: Vec<(f64, usize)> = pairs
+            .chunk_by(|a, b| a.tree == b.tree)
+            .enumerate()
+            .flat_map(|(tree, own)| own.iter().map(move |p| (p.across(), tree)))
+            .collect();
+        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        v
+    };
+    let (was, now) = (sorted(&was), sorted(&now));
+    let mid = |v: &[(f64, usize)]| v.get(v.len() / 2).map_or(f64::NAN, |g| g.0);
+    let mut out = Trial {
+        trees,
+        pairs: was.len(),
+        before: mid(&was),
+        after: mid(&now),
+        interval: None,
+        keep: false,
+    };
+    if trees < cfg.trial_trees.max(1) {
+        return out;
+    }
+    // The median where each tree counts `times` over: the smallest gap with half of the drawn
+    // pairs at or under it.
+    let drawn = |v: &[(f64, usize)], times: &[usize]| -> f64 {
+        let all: usize = v.iter().map(|(_, tree)| times[*tree]).sum();
+        let mut under = 0;
+        for (gap, tree) in v {
+            under += times[*tree];
+            if 2 * under >= all {
+                return *gap;
+            }
+        }
+        f64::NAN
+    };
+    let mut draws = Draws(TRIAL_SEED);
+    let mut times = vec![0usize; trees];
+    let mut change: Vec<f64> = (0..TRIAL_DRAWS)
+        .map(|_| {
+            times.fill(0);
+            for _ in 0..trees {
+                times[draws.below(trees)] += 1;
+            }
+            drawn(&now, &times) - drawn(&was, &times)
+        })
+        .collect();
+    change.sort_by(f64::total_cmp);
+    let at = |q: f64| {
+        let x = q * (change.len() - 1) as f64;
+        let (i, u) = (x.floor() as usize, x.fract());
+        change[i] + u * (change[(i + 1).min(change.len() - 1)] - change[i])
+    };
+    let (lo, hi) = (at(0.025), at(0.975));
+    out.interval = Some((lo, hi));
+    out.keep = hi < 0.0;
+    out
 }
 
 pub struct Solution {
@@ -1554,10 +1703,28 @@ pub struct Solution {
     /// the constellation edges), and how many of `rounds` were coarse.
     pub wide: Option<crate::wide::Plan>,
     pub coarse: usize,
+    /// With [`Gate::Trial`]: what the solve left behind elsewhere, as it was before.
+    traces: Option<graph::Traces>,
+}
+
+impl Solution {
+    /// Undoes the solve and whatever solves followed it: what is left is what the pass gives
+    /// with [`Gate::Never`]. For a trial whose move is not kept.
+    pub fn put_back(&mut self, start: &[Pose], theta0: &[[f64; CAL]]) {
+        self.poses = start.to_vec();
+        self.landmarks = 0;
+        self.rounds = Vec::new();
+        self.calib = theta0.to_vec();
+        self.calib_cov = None;
+        self.coarse = 0;
+        if let Some(t) = self.traces.take() {
+            t.put_back();
+        }
+    }
 }
 
 /// The tree-anchor pass: finds every sighting at the poses `start`, then (where [`drift`] says
-/// the path needs it) solves the graph of
+/// the path needs it, or for a [`trial`] the caller is to make of the result) solves the graph of
 /// `edges` with the trunks of the trees for which `used` holds as landmarks, and again from
 /// the result (choosing each trunk's sightings afresh) until the keyframes settle.
 pub fn solve(
@@ -1653,9 +1820,13 @@ pub fn solve_wide(
     let drift = drift(&before, kfs, start, used, cfg);
     let all = [before.as_slice(), photos].concat();
     let plan = wide.as_ref().map(|(make, _)| make(&all, cfg));
+    // A trial with too few trees to judge the move by is not solved. One that is may be undone.
+    let trial = cfg.gate == Gate::Trial;
+    let judged = !trial || trees_in(&kept_out(&before, kfs, start, used, cfg)) >= cfg.trial_trees;
+    let traces = trial.then(|| graph::traces(graph_cfg));
     let mut coarse = 0;
     let (poses, count, rounds, calib, calib_cov) =
-        if drift.run || (height_drift && cfg.gate != Gate::Never) {
+        if judged && (drift.run || (height_drift && cfg.gate != Gate::Never)) {
             // Photo bearings join the trunks' landmarks in the solve only: the drift check and
             // the scores stay the LiDAR's. With --wide and a pattern match, its settle (the lens
             // calibration then stays as given).
@@ -1703,6 +1874,7 @@ pub fn solve_wide(
         calib_cov,
         wide: plan,
         coarse,
+        traces,
     }
 }
 

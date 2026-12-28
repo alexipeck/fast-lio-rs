@@ -30,7 +30,7 @@ const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--odometry PATH.tum] 
       [--trees QSM-STATS.csv --trunk-points FILE [--ground FILE] [--photos BEARINGS.tsv [--photo-sigma 0.4]
         [--photo-calib [--calib-prior 1,0,0.1,0]]] [--hold-out 4] [--min-dbh 0.07] [--merge 0.7]
        [--min-arc 90] [--trunk-inliers 40] [--sigma-ray 0.12] [--incidence-weight 0] [--hold 0.3] [--pull 0.5]
-       [--straight 0.03] [--straight-slices 3] [--anchor check|always|never] [--drift-factor 3]
+       [--straight 0.03] [--straight-slices 3] [--anchor check|always|never|trial] [--drift-factor 3]
        [--inject-drift DEG-PER-M]]
       [--terrain [--terrain-cell 6] [--terrain-range 20] [--terrain-rounds 2]] [--gravity DEG]
       [--session DUMP [--session-trees CSV] [--session-offset X,Y,Z,DEG]]... [--session-window 2] [--session-turn 3]
@@ -73,7 +73,12 @@ Every --hold-out-th tree is fitted and scored but kept out of the solve (0: none
 also holds base.tum (the path before the pass), fits.tsv, pairs.tsv and sections.tsv.
 The solve runs only where the path shows drift: where two passes put a trunk further apart,
 across the line of sight, than --drift-factor times the scatter within a pass (--anchor check).
---anchor always solves whatever the trunks say, never only reports.
+--anchor always solves whatever the trunks say, never only reports. --anchor trial solves as always
+does, then asks the trees held out: the path is moved only if two passes put them closer together, across
+the line of sight, by more than chance (the 95 % interval of the change, the trees drawn again 10000 times
+from a fixed seed, lies under zero). OUT is then as with always, else as with never, file for file. It needs
+10 trees held out and seen on two passes, else the path is left with a warning. It judges sideways only: what
+--ground or --terrain do to the heights is kept or dropped with the rest.
 --inject-drift is a test of the pass: the heading of the path before it is turned by that much
 (about the vertical) for every metre travelled and the redetections are dropped, then the trunks (sighted as before) are
 left to pull it back; the report says how far the drifted and the pulled-back paths lie
@@ -365,7 +370,12 @@ fn parse_args() -> Result<Args, String> {
                     "check" => anchor::Gate::Check,
                     "always" => anchor::Gate::Always,
                     "never" => anchor::Gate::Never,
-                    v => return Err(format!("--anchor takes check, always or never, not {v}")),
+                    "trial" => anchor::Gate::Trial,
+                    v => {
+                        return Err(format!(
+                            "--anchor takes check, always, never or trial, not {v}"
+                        ));
+                    }
                 }
             }
             "--drift-factor" => anchor.gate_factor = number(value()?)?,
@@ -520,6 +530,12 @@ fn parse_args() -> Result<Args, String> {
         <[String; 2]>::try_from(positional).map_err(|_| "need DUMP and OUT".to_string())?;
     if trees.is_some() != trunk_points.is_some() {
         return Err("--trees and --trunk-points go together".into());
+    }
+    if anchor.gate == anchor::Gate::Trial && (trees.is_none() || hold_out < 2) {
+        return Err(
+            "--anchor trial judges by the trees held out of the solve: it needs --trees, and --hold-out 2 or more"
+                .into(),
+        );
     }
     if (imu_walk || imu_fixed.is_some()) && !imu_on {
         return Err("--imu-bias and --imu-bias-fixed need --imu-factors".into());
@@ -755,12 +771,48 @@ fn left_line(d: &anchor::Drift, cfg: &AnchorConfig) -> String {
         ),
         Left::NoScatter => "WARNING, tree-anchor pass: it did not move the path, because it could not judge it. No trunk was sighted three times in one pass, so there is no scatter to hold the gap between passes against. The path may have drifted all the same (--anchor always acts anyway)".to_string(),
         Left::LittleDrift => format!(
-            "tree-anchor pass: it did not move the path, because the trunks show too little drift to act on. Two passes put a trunk {:.3} m apart, {:.2} times the {:.3} m that one pass scatters, and the pass acts only above {} times. Nothing went wrong (--anchor always acts anyway)",
+            "tree-anchor pass: it did not move the path, because the trunks show too little drift to act on. Two passes put a trunk {:.3} m apart, {:.2} times the {:.3} m that one pass scatters, and the pass acts only above {} times. This does not prove the path free of drift: the check sees neither a smaller drift nor a trunk that the table holds as two trees (--anchor always acts anyway)",
             d.gap,
             d.gap / d.noise,
             d.noise,
             cfg.gate_factor
         ),
+    }
+}
+
+/// The last word of a trial (`--anchor trial`): whether the path was moved, and the trees held out
+/// that settled it. As in [`left_line`], a path that could not be judged is a warning.
+fn trial_line(t: &anchor::Trial, cfg: &AnchorConfig) -> String {
+    let Some((lo, hi)) = t.interval else {
+        return format!(
+            "WARNING, tree-anchor pass: it did not move the path, because it could not judge a move. {} kept out of the solve {} seen on two passes, and {} are needed. The path may have drifted all the same (--anchor always acts anyway)",
+            match t.trees {
+                0 => "No tree".to_string(),
+                1 => "Only 1 tree".to_string(),
+                n => format!("Only {n} trees"),
+            },
+            if t.trees < 2 { "was" } else { "were" },
+            cfg.trial_trees
+        );
+    };
+    let figures = format!(
+        "Two passes put such a trunk {:.4} m apart before and {:.4} m after: a change of {:+.1} mm (95 % interval {:+.1} to {:+.1} mm; {} trees, {} pairs of passes)",
+        t.before,
+        t.after,
+        1e3 * (t.after - t.before),
+        1e3 * lo,
+        1e3 * hi,
+        t.trees,
+        t.pairs
+    );
+    if t.keep {
+        format!(
+            "tree-anchor pass: it moved the path, because the trees kept out of the solve agree better on the moved path by more than chance. {figures}"
+        )
+    } else {
+        format!(
+            "tree-anchor pass: it tried a move and put the path back, because the trees kept out of the solve do not agree better on the moved path by more than chance. {figures}, and the whole interval must be under 0 (--anchor always moves it anyway)"
+        )
     }
 }
 
@@ -780,6 +832,9 @@ fn drift_line(label: &str, d: &anchor::Drift, cfg: &AnchorConfig, solved: bool) 
     };
     let verdict = match (cfg.gate, d.run) {
         (anchor::Gate::Always, _) => "solved whatever that says (--anchor always)".to_string(),
+        (anchor::Gate::Trial, _) => {
+            "not judged by that, but by the trees held out (--anchor trial)".to_string()
+        }
         (_, true) => format!("over {} times the scatter: solved", cfg.gate_factor),
         (_, false) => match why_left(d, cfg) {
             Left::Asked => "not solved (--anchor never)".to_string(),
@@ -877,7 +932,8 @@ fn terrain_pass(a: &Args, kfs: &[Keyframe], start: &[Pose], edges: &[graph::Edge
     terrain_summary(a, kfs, &first);
     let solve = match a.anchor.gate {
         anchor::Gate::Always => true,
-        anchor::Gate::Never => false,
+        // A trial needs trees to judge by, and is refused without them (`parse_args`).
+        anchor::Gate::Never | anchor::Gate::Trial => false,
         anchor::Gate::Check => first.check.run,
     };
     if !solve {
@@ -1265,16 +1321,16 @@ fn anchor_pass(
     // windows' corrections put it.
     let t0 = frames.first().map_or(0.0, |f| f.0);
     let mut graph_cfg = a.cfg.graph;
+    let window0 = Window0 {
+        kfs,
+        groups: &groups,
+        trees: &trees,
+        radius: &radius,
+        cfg: &cfg,
+        t0,
+    };
     if let Some(w) = &a.window {
-        let w0 = Window0 {
-            kfs,
-            groups: &groups,
-            trees: &trees,
-            radius: &radius,
-            cfg: &cfg,
-            t0,
-        };
-        let pr = window_round(a, w, &w0, start, 0, "at the start")?;
+        let pr = window_round(a, w, &window0, start, 0, "at the start")?;
         graph_cfg.window = Some(Box::leak(Box::new(pr)));
     }
     // The scale of the pass's own solve only, not the loop solve's before it.
@@ -1358,19 +1414,16 @@ fn anchor_pass(
                 sol.poses = poses;
             }
         }
-        terrain_line("after", &terrain_at(a, kfs, &sol.poses, Some(sigma)).check);
+        let label = if cfg.gate == anchor::Gate::Trial && !sol.rounds.is_empty() {
+            "on the path tried"
+        } else {
+            "after"
+        };
+        terrain_line(label, &terrain_at(a, kfs, &sol.poses, Some(sigma)).check);
     }
     // --window-rounds: the windows measured again at the solved poses, and the trunks' settle run
     // again from there; then what the windows say of the path the pass arrived at.
     if let Some(w) = &a.window {
-        let w0 = Window0 {
-            kfs,
-            groups: &groups,
-            trees: &trees,
-            radius: &radius,
-            cfg: &cfg,
-            t0,
-        };
         if w.rounds > 1 && a.wide.is_some() {
             eprintln!("window: --window-rounds does not go with --wide; one round");
         } else if !sol.rounds.is_empty() {
@@ -1386,7 +1439,7 @@ fn anchor_pass(
                 let pr = window_round(
                     a,
                     w,
-                    &w0,
+                    &window0,
                     &sol.poses,
                     round,
                     &format!("round {}", round + 1),
@@ -1407,7 +1460,21 @@ fn anchor_pass(
                 sol.poses = s.poses;
             }
         }
-        window_round(a, w, &w0, &sol.poses, w.rounds, "after")?;
+    }
+    // --anchor trial: the trees held out judge the path the pass arrived at. If they do not agree
+    // better there, the solve is undone, and all that follows is as with --anchor never.
+    let trial = (cfg.gate == anchor::Gate::Trial)
+        .then(|| anchor::trial(&sol.before, kfs, start, &sol.poses, &used, &cfg));
+    if trial.is_some_and(|t| !t.keep) {
+        let undo_windows = !sol.rounds.is_empty();
+        sol.put_back(start, &theta0);
+        if let (Some(w), true) = (&a.window, undo_windows) {
+            // The windows' files hold the rounds of the solve: begun again.
+            window_round(a, w, &window0, start, 0, "at the start, again")?;
+        }
+    }
+    if let Some(w) = &a.window {
+        window_round(a, w, &window0, &sol.poses, w.rounds, "after")?;
     }
     if a.cfg.graph.scale.is_some() {
         match graph::take_last_scale() {
@@ -1605,10 +1672,15 @@ fn anchor_pass(
             quantile(&mut up, 1.0),
             began.elapsed().as_secs_f64()
         );
+        if let Some(t) = &trial {
+            eprintln!("{}", trial_line(t, &cfg));
+        }
     } else {
         eprintln!(
             "{}; {} sightings read, {} on a straight trunk; {:.1} s",
-            left_line(&sol.drift, &cfg),
+            trial
+                .as_ref()
+                .map_or_else(|| left_line(&sol.drift, &cfg), |t| trial_line(t, &cfg)),
             sol.before.len(),
             sol.before.iter().filter(|f| f.straight).count(),
             began.elapsed().as_secs_f64()
@@ -2698,6 +2770,10 @@ mod tests {
         );
         assert!(line.contains("only above 3 times"), "{line}");
         assert!(
+            line.contains("does not prove the path free of drift"),
+            "{line}"
+        );
+        assert!(
             !line.contains("WARNING") && !line.contains("landmarks"),
             "{line}"
         );
@@ -2755,5 +2831,102 @@ mod tests {
         let line = left_line(&d, &cfg);
         assert!(line.starts_with("WARNING"), "{line}");
         assert!(line.contains("no scatter"), "{line}");
+    }
+
+    /// A trial on such a path: two passes over `trees` trunks, every fourth held out. The second
+    /// pass puts held-out trunk `j` `gap(j)` m off, and the move takes 0.05 m off that. The
+    /// trunks in the solve lie right as they are, and the move spoils them.
+    fn tried(trees: usize, gap: impl Fn(usize) -> f64) -> (anchor::Trial, String) {
+        let cfg = AnchorConfig {
+            gate: anchor::Gate::Trial,
+            ..AnchorConfig::default()
+        };
+        let used = |t: usize| t % 4 != 3;
+        let (kfs, mut fits) = path(trees, 2, 0.0, 0.01);
+        for f in fits.iter_mut().filter(|f| f.k >= 4 && !used(f.tree)) {
+            f.q[0] += gap(f.tree / 4);
+        }
+        let start: Vec<Pose> = kfs.iter().map(|k| k.pose).collect();
+        let mut moved = start.clone();
+        for p in &mut moved[4..] {
+            p.t[0] -= 0.05;
+        }
+        let t = anchor::trial(&fits, &kfs, &start, &moved, &used, &cfg);
+        (t, trial_line(&t, &cfg))
+    }
+
+    fn near(a: Option<(f64, f64)>, lo: f64, hi: f64) -> bool {
+        a.is_some_and(|a| (a.0 - lo).abs() < 1e-9 && (a.1 - hi).abs() < 1e-9)
+    }
+
+    #[test]
+    fn a_trial_keeps_what_the_trees_held_out_gain_by() {
+        let (t, line) = tried(48, |_| 0.10);
+        assert!(t.keep && t.trees == 12 && t.pairs == 12, "{t:?}");
+        assert!(near(t.interval, -0.05, -0.05), "{t:?}");
+        assert!(
+            line.starts_with("tree-anchor pass: it moved the path"),
+            "{line}"
+        );
+        assert!(
+            line.contains("0.1000 m apart before and 0.0500 m after: a change of -50.0 mm (95 % interval -50.0 to -50.0 mm; 12 trees, 12 pairs"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_trial_puts_back_what_may_be_chance() {
+        // Seven of twelve gain, five lose: the median gains, but other trees might not have.
+        let (t, line) = tried(48, |j| if j < 7 { 0.10 } else { 0.02 });
+        assert!(!t.keep && t.after < t.before, "{t:?}");
+        assert!(near(t.interval, -0.05, 0.01), "{t:?}");
+        assert!(
+            line.starts_with("tree-anchor pass: it tried a move and put the path back"),
+            "{line}"
+        );
+        assert!(
+            line.contains("a change of -50.0 mm (95 % interval -50.0 to +10.0 mm"),
+            "{line}"
+        );
+        assert!(!line.contains("WARNING"), "{line}");
+        // A move that changes nothing is no better either.
+        let (kfs, fits) = path(48, 2, 0.10, 0.01);
+        let start: Vec<Pose> = kfs.iter().map(|k| k.pose).collect();
+        let cfg = AnchorConfig::default();
+        let t = anchor::trial(&fits, &kfs, &start, &start, &|t| t % 4 != 3, &cfg);
+        assert!(!t.keep && t.interval == Some((0.0, 0.0)), "{t:?}");
+    }
+
+    #[test]
+    fn a_trial_with_too_few_trees_warns_with_the_count_and_the_need() {
+        // Every tree gains, but nine are too few to say so.
+        let (t, line) = tried(36, |_| 0.10);
+        assert!(!t.keep && t.interval.is_none() && t.trees == 9, "{t:?}");
+        assert!(
+            line.starts_with("WARNING, tree-anchor pass: it did not move the path"),
+            "{line}"
+        );
+        assert!(
+            line.contains(
+                "Only 9 trees kept out of the solve were seen on two passes, and 10 are needed"
+            ),
+            "{line}"
+        );
+        assert!(line.contains("may have drifted"), "{line}");
+        let (_, line) = tried(3, |_| 0.10);
+        assert!(
+            line.contains("No tree kept out of the solve was seen"),
+            "{line}"
+        );
+    }
+
+    /// The interval is that of a second writing of the rule, in Python, from the same seed.
+    #[test]
+    fn a_trial_draws_the_same_trees_every_time() {
+        let gap = |j: usize| 0.02 + 0.0001 * ((j * j * 391 + j * 57) % 997) as f64;
+        let (t, line) = tried(160, gap);
+        assert_eq!(t.trees, 40);
+        assert!(near(t.interval, -0.0471, -0.0251), "{t:?}");
+        assert_eq!((t, line), tried(160, gap));
     }
 }
