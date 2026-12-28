@@ -418,6 +418,12 @@ pub struct ImuState {
     pub tilt: [f64; 2],
 }
 
+/// An [`ImuChain`]'s unknowns and integrated steps at one moment ([`ImuChain::memory`]).
+pub struct Memory {
+    state: ImuState,
+    preint: Vec<Preint>,
+}
+
 /// The IMU between a run's keyframes, for the graph ([`GraphConfig::imu`]).
 pub struct ImuChain {
     pub cfg: ImuConfig,
@@ -519,6 +525,19 @@ impl ImuChain {
 
     pub fn set_state(&self, s: ImuState) {
         *self.state.lock().unwrap() = s;
+    }
+
+    /// All that a solve changes in the chain, to go back to with [`ImuChain::recall`].
+    pub fn memory(&self) -> Memory {
+        Memory {
+            state: self.state(),
+            preint: self.preint.lock().unwrap().clone(),
+        }
+    }
+
+    pub fn recall(&self, m: Memory) {
+        self.set_state(m.state);
+        *self.preint.lock().unwrap() = m.preint;
     }
 
     fn bias_of(&self, s: &ImuState, k: usize) -> [f64; 6] {
@@ -1178,5 +1197,41 @@ mod tests {
         };
         assert!(heading(&plain) > 0.04, "{}", heading(&plain));
         assert!(heading(&with) < 0.01, "{}", heading(&with));
+    }
+
+    /// A solve that is undone ([`crate::graph::traces`]) leaves no mark on the chain, nor on what is
+    /// told of the last solve.
+    #[test]
+    fn a_solve_undone_leaves_no_mark() {
+        let r = run([0.01, -0.02, 0.005, 0.05, -0.03, 0.02], [0.0, 0.0, -9.81]);
+        let data = ImuData {
+            samples: r.samples.clone(),
+            lever: [0.0; 3],
+            acc_unit: 1.0,
+        };
+        let times: Vec<f64> = r.poses.iter().map(|p| p.0).collect();
+        let x: Vec<Pose> = r.poses.iter().map(|p| p.1).collect();
+        let chain: &'static ImuChain = Box::leak(Box::new(ImuChain::new(
+            ImuConfig::default(),
+            data,
+            times,
+            &r.poses,
+        )));
+        let cfg = GraphConfig {
+            imu: Some(chain),
+            scale: Some(crate::graph::ScaleConfig::default()),
+            ..GraphConfig::default()
+        };
+        let edges = crate::graph::odometry_edges(&x, &cfg);
+        let seen = || {
+            let (state, preint) = (chain.state(), chain.preint.lock().unwrap().clone());
+            format!("{state:?} {preint:?} {:?}", crate::graph::last_scale())
+        };
+        let before = seen();
+        let traces = crate::graph::traces(&cfg);
+        crate::graph::solve_with(&x, &x, &edges, &[], &[], &cfg);
+        assert_ne!(seen(), before, "the solve found no bias, or no scale");
+        traces.put_back();
+        assert_eq!(seen(), before);
     }
 }

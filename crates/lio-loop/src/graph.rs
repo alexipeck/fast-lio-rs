@@ -348,6 +348,34 @@ pub fn take_last_scale() -> Option<ScaleSolve> {
     LAST_SCALE.with(|c| c.borrow_mut().take())
 }
 
+/// What the solves so far have left behind besides the poses they returned: the scale and the
+/// IMU offset of the last one on this thread, and the state of the IMU chain. Taken before a
+/// solve that may be undone.
+pub struct Traces {
+    scale: Option<ScaleSolve>,
+    up: Option<UpSolve>,
+    imu: Option<(&'static crate::imu::ImuChain, crate::imu::Memory)>,
+}
+
+pub fn traces(cfg: &GraphConfig) -> Traces {
+    Traces {
+        scale: last_scale(),
+        up: last_up(),
+        imu: cfg.imu.map(|c| (c, c.memory())),
+    }
+}
+
+impl Traces {
+    /// As if no solve had run since they were taken.
+    pub fn put_back(self) {
+        LAST_SCALE.with(|c| *c.borrow_mut() = self.scale);
+        LAST_UP.with(|c| c.set(self.up));
+        if let Some((chain, m)) = self.imu {
+            chain.recall(m);
+        }
+    }
+}
+
 impl Default for GraphConfig {
     fn default() -> Self {
         Self {
@@ -2043,6 +2071,36 @@ mod tests {
             assert_eq!(a.t, b.t);
             assert_eq!(a.r, b.r);
         }
+    }
+
+    /// A solve that is undone ([`traces`]) leaves the IMU offset told of the last solve
+    /// (`--gravity-imu`) as the solve before it found it.
+    #[test]
+    fn a_solve_undone_leaves_the_gravity_offset_of_the_one_before() {
+        let (truth, odo) = bent_walk(4f64.to_radians(), 41);
+        let targets = |o: [f64; 2]| -> &'static crate::imu::UpTargets {
+            Box::leak(Box::new(up_from(
+                &truth,
+                o,
+                0.2f64.to_radians(),
+                1f64.to_radians(),
+            )))
+        };
+        let cfg = |o| GraphConfig {
+            up: Some(targets(o)),
+            ..GraphConfig::default()
+        };
+        let edges = odometry_edges(&odo, &GraphConfig::default());
+        let seen = || format!("{:?}", last_up());
+        let first = cfg([0.011, -0.006]);
+        solve(&odo, &edges, &first);
+        let before = seen();
+        assert_ne!(before, "None", "the first solve found no offset");
+        let traces = traces(&first);
+        solve(&odo, &edges, &cfg([-0.004, 0.009]));
+        assert_ne!(seen(), before, "the second solve found the same offset");
+        traces.put_back();
+        assert_eq!(seen(), before);
     }
 
     /// Out along a line and back with a drifting odometry and no redetection: trees seen on
