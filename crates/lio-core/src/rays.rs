@@ -27,11 +27,15 @@ pub struct RawPoint {
     pub z: f32,
     /// Seconds since the frame's `lidar_beg_time`.
     pub dt: f64,
+    /// The length of (x, y, z), so counted from the LiDAR frame's origin: on the JT128 the axis
+    /// origin, not the optical centre the scanner's own reading counts from.
     pub range: f32,
     pub intensity: f32,
     /// The laser that made the return, as the decoder numbers it (JT128: 0 to 127, the angle
     /// file's channel less 1).
     pub channel: u8,
+    /// Which of its shot's returns it is, as the caller marks it: carried to the ray, not read.
+    pub echo: u8,
 }
 
 /// The measurement ray of one point.
@@ -43,12 +47,14 @@ pub struct Ray {
     pub origin: [f32; 3],
     /// Unit beam direction in the world frame.
     pub direction: [f32; 3],
-    /// Measured range, metres; the point is `origin + range·direction`.
+    /// Metres from `origin` ([`RawPoint::range`]); the point is `origin + range·direction`.
     pub range: f32,
     pub intensity: f32,
     /// The laser that made the return ([`RawPoint::channel`]). It is carried with the ray so
     /// that whatever is made from the rays can still say which laser a return came from.
     pub channel: u8,
+    /// [`RawPoint::echo`].
+    pub echo: u8,
 }
 
 /// A rigid transform `x ↦ r·x + t`.
@@ -154,6 +160,7 @@ pub fn frame_rays(
                 range: p.range,
                 intensity: p.intensity,
                 channel: p.channel,
+                echo: p.echo,
             };
         });
 }
@@ -230,6 +237,7 @@ fn make_ray(lidar: &Rigid, p: &RawPoint, lidar_beg_time: f64) -> Ray {
         range: p.range,
         intensity: p.intensity,
         channel: p.channel,
+        echo: p.echo,
     }
 }
 
@@ -303,6 +311,7 @@ mod tests {
                     range: v.norm() as f32,
                     intensity: (j % 256) as f32,
                     channel: (j % 128) as u8,
+                    echo: (j % 7) as u8,
                 }
             })
             .collect();
@@ -338,8 +347,8 @@ mod tests {
             }
             // The ray is its own point's: the same laser, strength, range and time.
             assert_eq!(
-                (ray.channel, ray.intensity, ray.range, ray.t),
-                (p.channel, p.intensity, p.range, 100.0 + p.dt)
+                (ray.channel, ray.echo, ray.intensity, ray.range, ray.t),
+                (p.channel, p.echo, p.intensity, p.range, 100.0 + p.dt)
             );
         }
     }
@@ -366,6 +375,7 @@ mod tests {
                     range: v.norm() as f32,
                     intensity: 255.0 - j as f32,
                     channel,
+                    echo: j as u8,
                 }
             })
             .collect();
@@ -373,7 +383,7 @@ mod tests {
         frame_rays(&points, 1_795_019_043.75, None, &state, &mut rays);
         assert_eq!(rays.len(), points.len());
         for (p, ray) in points.iter().zip(&rays) {
-            assert_eq!(ray.channel, p.channel);
+            assert_eq!((ray.channel, ray.echo), (p.channel, p.echo));
             assert_eq!(ray.intensity, p.intensity);
             assert_eq!(ray.t, 1_795_019_043.75 + p.dt);
         }

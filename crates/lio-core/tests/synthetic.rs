@@ -164,6 +164,7 @@ fn scan(t0: f64, rng: &mut u64) -> (Vec<RawPoint>, Vec<Truth>) {
                 range: r as f32,
                 intensity: 100.0,
                 channel: ch as u8,
+                echo: 0,
             });
             truth.push(Truth {
                 origin: p,

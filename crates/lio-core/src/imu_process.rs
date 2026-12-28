@@ -58,8 +58,12 @@ pub struct Timeline {
     pub lidar_beg_time: f64,
     pub poses: Vec<TimelinePose>,
     pub end_state: State,
-    /// Where the first pose really is: the previous frame's end, in seconds since
-    /// `lidar_beg_time` (FAST-LIO labels it 0; it is a few µs earlier).
+    /// Where the first pose really is, in seconds since `lidar_beg_time`: the previous frame's
+    /// end, or for the first frame after the initialisation the last IMU sample before it.
+    /// FAST-LIO labels it 0. Where the frames meet it is earlier by the pause between one
+    /// turn's last shot and the next turn's first (80 µs on a JT128), and by milliseconds where
+    /// the previous frame's last degrees held no kept return: see
+    /// [`ImuProcess::set_first_pose_time`].
     pub start_offset: f64,
     /// The frame's end (`end_state`'s time), in seconds since `lidar_beg_time`.
     pub end_offset: f64,
@@ -103,6 +107,7 @@ pub struct ImuProcess {
     integration: Integration,
     /// The first IMU sample after the frame's end, if the buffer holds one (sub-steps only).
     next_imu: Option<ImuMeasurement>,
+    first_pose_time: bool,
 }
 
 impl ImuProcess {
@@ -137,6 +142,37 @@ impl ImuProcess {
             last_lidar_end_time: 0.0,
             integration: Integration::default(),
             next_imu: None,
+            first_pose_time: false,
+        }
+    }
+
+    /// Not FAST-LIO when on (default off): every point is moved by the pose of its own time.
+    ///
+    /// A frame's timeline begins with the state at the previous frame's end. That end is the
+    /// time of the frame's last kept point, so it comes early where the last degrees of the turn
+    /// held only sky or returns within `blind`. FAST-LIO labels the state with this frame's
+    /// start all the same. Unless an IMU sample falls between the two, every point up to the
+    /// first sample is then moved by a pose that is too old by the difference: by less than one
+    /// IMU interval. On, the state keeps its own time, and [`compensate_each`] replaces
+    /// [`compensate`].
+    pub fn set_first_pose_time(&mut self, on: bool) {
+        self.first_pose_time = on;
+    }
+
+    /// The first pose's time and the label it gets, in seconds since `beg`.
+    fn first_pose(&self, beg: f64) -> (f64, f64) {
+        // Before the first propagated frame there is no previous end: the state is the last
+        // IMU sample's.
+        let start = self.last_lidar_end_time.max(self.last_imu.t) - beg;
+        (start, if self.first_pose_time { start } else { 0.0 })
+    }
+
+    /// Moves the frame's points into its end, as set.
+    fn compensate(&self, pcl: &mut [Point], poses: &[TimelinePose], end: &State) {
+        if self.first_pose_time {
+            compensate_each(pcl, poses, end);
+        } else {
+            compensate(pcl, poses, end);
         }
     }
 
@@ -199,10 +235,10 @@ impl ImuProcess {
         let mut pcl_out = meas.lidar.clone();
         pcl_out.sort_by(|a, b| a.curvature.total_cmp(&b.curvature));
 
-        let start_offset = self.last_lidar_end_time - pcl_beg_time;
+        let (start_offset, label) = self.first_pose(pcl_beg_time);
         let mut imu_state = kf.x;
         let mut poses = vec![TimelinePose {
-            offset_time: 0.0,
+            offset_time: label,
             acc: self.acc_s_last,
             gyr: self.angvel_last,
             vel: imu_state.vel,
@@ -260,7 +296,7 @@ impl ImuProcess {
         self.last_imu = *meas.imu.last().unwrap();
         self.last_lidar_end_time = pcl_end_time;
 
-        compensate(&mut pcl_out, &poses, &imu_state);
+        self.compensate(&mut pcl_out, &poses, &imu_state);
         (
             pcl_out,
             Timeline {
@@ -296,10 +332,10 @@ impl ImuProcess {
         let mut pcl_out = meas.lidar.clone();
         pcl_out.sort_by(|a, b| a.curvature.total_cmp(&b.curvature));
 
-        let start_offset = self.last_lidar_end_time - pcl_beg_time;
+        let (start_offset, label) = self.first_pose(pcl_beg_time);
         let imu_state = kf.x;
         let mut poses = vec![TimelinePose {
-            offset_time: 0.0,
+            offset_time: label,
             acc: self.acc_s_last,
             gyr: self.angvel_last,
             vel: imu_state.vel,
@@ -358,7 +394,7 @@ impl ImuProcess {
         self.last_imu = *meas.imu.last().unwrap();
         self.last_lidar_end_time = pcl_end_time;
 
-        compensate(&mut pcl_out, &poses, &imu_state);
+        self.compensate(&mut pcl_out, &poses, &imu_state);
         (
             pcl_out,
             Timeline {
@@ -555,6 +591,23 @@ pub fn compensate(pcl: &mut [Point], poses: &[TimelinePose], end: &State) {
     for k in first_again {
         compensate_point(&mut pcl[0], &poses[k - 1], &poses[k], end);
     }
+}
+
+/// Not FAST-LIO: each point compensated once, by the segment its own time falls in. A point
+/// before the first pose or after the last is carried on from the nearest segment, as
+/// [`crate::rays::frame_rays`] does it. The poses must be in order of time, which they are when
+/// the first has its own ([`ImuProcess::set_first_pose_time`]).
+pub fn compensate_each(pcl: &mut [Point], poses: &[TimelinePose], end: &State) {
+    if poses.is_empty() {
+        return;
+    }
+    pcl.par_iter_mut().for_each(|p| {
+        let t = f64::from(p.curvature) / 1000.0;
+        let k = poses.partition_point(|q| q.offset_time < t);
+        let head = k.saturating_sub(1).min(poses.len().saturating_sub(2));
+        let tail = (head + 1).min(poses.len() - 1);
+        compensate_point(p, &poses[head], &poses[tail], end);
+    });
 }
 
 /// Moves one point, measured during the segment from `head` to `tail`, into
@@ -759,6 +812,127 @@ mod tests {
         assert!((euler - 0.0123).abs() < 0.001, "euler {euler}");
         assert!((sub10 * 10.0 - euler).abs() < 0.001, "10 sub-steps {sub10}");
         assert!(mid < 1e-4, "midpoint {mid}");
+    }
+
+    /// A scanner turning at a steady rate and moving at a steady speed, so its true pose at any
+    /// time is known. The turn before ended 2 ms early, as over open sky, and no IMU sample falls
+    /// between. Every shot of the next turn must land where the true pose of its own time puts
+    /// it, in the de-skewed frame and in the rays. With FAST-LIO's label the shots up to the
+    /// first IMU sample miss.
+    #[test]
+    fn every_shot_gets_the_pose_of_its_own_time() {
+        use crate::rays::{RawPoint, frame_rays};
+        let omega = Vec3::new(0.3, -0.2, 1.2);
+        let speed = Vec3::new(0.8, 0.4, -0.1);
+        let g = Vec3::new(0.0, 0.0, -1.0);
+        let (beg, end) = (10.0, 10.0998);
+        let previous_end = beg - 0.002;
+        let lever = Vec3::new(0.05, -0.02, 0.1);
+        let truth = |t: f64| {
+            (
+                so3::exp(&omega, t - previous_end),
+                speed * (t - previous_end),
+            )
+        };
+        // Largest miss (m) of the de-skewed points and of the rays' points before the turn's
+        // first IMU sample, and after it.
+        let run = |integration: Integration, own: bool| -> [f64; 4] {
+            let mut imu = ImuProcess::new(lever, Mat3::identity(), 0.1, 0.1, 1e-4, 1e-4);
+            imu.set_integration(integration);
+            imu.set_first_pose_time(own);
+            imu.imu_need_init = false;
+            let mut kf = Esekf::default();
+            kf.x.grav = crate::s2::S2::new(&g);
+            kf.x.vel = speed;
+            kf.x.offset_t_l_i = lever;
+            let f = kf.x.grav.vec * -1.0;
+            // Sampled every 5 ms: 9.9975, 10.0025, ...
+            let reading = |t: f64| ImuMeasurement {
+                t,
+                acc: truth(t).0.conjugate().rotate(&f) / G_M_S2,
+                gyro: omega,
+            };
+            imu.last_lidar_end_time = previous_end;
+            imu.last_imu = reading(9.9975);
+            imu.angvel_last = omega;
+            // Points 4 m off in the world, one every 0.1 ms.
+            let shots: Vec<(f64, Vec3)> = (0..1000)
+                .map(|j| {
+                    let a = f64::from(j) * 0.37;
+                    (
+                        f64::from(j) * 0.0998e-3,
+                        Vec3::new(4.0 * a.cos(), 4.0 * a.sin(), 0.5),
+                    )
+                })
+                .collect();
+            let seen = |dt: f64, w: &Vec3| -> Vec3 {
+                let (r, p) = truth(beg + dt);
+                r.conjugate().rotate(&(*w - p)) - lever
+            };
+            let meas = MeasureGroup {
+                lidar_beg_time: beg,
+                lidar_end_time: end,
+                lidar: shots
+                    .iter()
+                    .map(|(dt, w)| {
+                        let v = seen(*dt, w);
+                        Point {
+                            curvature: (dt * 1000.0) as f32,
+                            ..Point::new(v[0] as f32, v[1] as f32, v[2] as f32)
+                        }
+                    })
+                    .collect(),
+                imu: (1..=20)
+                    .map(|k| reading(9.9975 + f64::from(k) * 0.005))
+                    .collect(),
+            };
+            imu.set_next_imu(Some(reading(10.1025)));
+            let (moved, tl) = imu.undistort(&meas, &mut kf);
+            assert!((tl.start_offset + 0.002).abs() < 1e-9);
+            let raw: Vec<RawPoint> = meas
+                .lidar
+                .iter()
+                .zip(&shots)
+                .map(|(p, (dt, _))| RawPoint {
+                    x: p.x,
+                    y: p.y,
+                    z: p.z,
+                    dt: *dt,
+                    range: (p.x * p.x + p.y * p.y + p.z * p.z).sqrt(),
+                    intensity: 0.0,
+                    channel: 0,
+                    echo: 0,
+                })
+                .collect();
+            let mut rays = Vec::new();
+            frame_rays(&raw, beg, Some(&tl), &tl.end_state, &mut rays);
+            let mut miss = [0.0f64; 4];
+            for ((dt, w), (m, ray)) in shots.iter().zip(moved.iter().zip(&rays)) {
+                let want = seen(end - beg, w);
+                let d = Vec3::new(f64::from(m.x), f64::from(m.y), f64::from(m.z)) - want;
+                let on_ray = Vec3::from_array(
+                    [0, 1, 2].map(|k| f64::from(ray.origin[k] + ray.range * ray.direction[k])),
+                ) - *w;
+                let late = if *dt < 0.0025 { 0 } else { 2 };
+                miss[late] = miss[late].max(d.norm());
+                miss[late + 1] = miss[late + 1].max(on_ray.norm());
+            }
+            miss
+        };
+        let fine = Integration {
+            substeps: 4,
+            midpoint: true,
+        };
+        // The integration's own error, by forward Euler, is under 1 mm here.
+        for integration in [Integration::default(), fine] {
+            let own = run(integration, true);
+            assert!(own.iter().all(|m| *m < 1e-3), "{integration:?}: {own:?}");
+        }
+        // FAST-LIO's label: only the points before the first IMU sample are off. (In sub-steps
+        // a pose between the previous end and this start, with its true time, serves them.)
+        let old = run(Integration::default(), false);
+        assert!(old[0] > 5e-3 && old[1] > 5e-3, "{old:?}");
+        assert!(old[2] < 1e-3 && old[3] < 1e-3, "{old:?}");
     }
 
     #[test]
