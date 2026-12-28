@@ -27,6 +27,8 @@ A ROS-free Rust implementation of [FAST-LIO](https://github.com/hku-mars/FAST_LI
 | `crates/jt128` | JT128 packets → `Frame` and `ImuSample` |
 | `crates/lio-core` | The FAST-LIO algorithm; no sensor or I/O code |
 | `crates/lio` | The `lio` binary: config, replay and live modes, outputs |
+| `crates/lio-loop` | The step after `lio`: finds places passed before and pulls the path straight ([README](crates/lio-loop/README.md)) |
+| `crates/incidence` | Each return's angle to the surface it hit, from the sensor's own range image, and corrections and weights from it |
 | `fixtures/` | Docker-built C++ harnesses that run FAST-LIO's own code to produce golden test data. Development only |
 
 ## Usage
