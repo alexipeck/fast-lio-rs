@@ -71,7 +71,13 @@ then have been left alone. The reason for the check: on a path with no drift lef
 sightings' own scatter and the trunks kept out of it end no closer (flight-1: 0.032 m to 0.040 m).
 The factor is placed from flight-1 with heading drift put in at six levels: at 3.2 times the solve
 breaks even at the median and gains at 90 %, at 5.8 times it halves the median gap. One flight,
-35 pairs; a recording with drift of its own has not been through it.
+35 pairs.
+
+**On a recording with drift of its own the factor of 3 does not carry over** (a handheld walk through forest with a second scanner, 27 Dec 2026). As
+walked, with little drift, the check reads 0.9 and rightly leaves the path. With cold starts put in, the path drifts by up to
+25 cm, and the check reads only 1.9 and still leaves it. A review on 28 Dec found that the pass needs mending before the
+factor is worth changing: forced on that path, it brought two passes at one spot only from 31 to 26 mm of each other and made
+moves over 10 to 150 s worse, and the offset along the line of sight that it takes out (below) also takes in real drift.
 
 **The trial.** `--anchor trial` does not ask the drift check. It solves as `always` does, then lets the
 trees held out of the solve (`--hold-out`) judge the move, since they had no part in it:
