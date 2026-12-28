@@ -2073,6 +2073,36 @@ mod tests {
         }
     }
 
+    /// A solve that is undone ([`traces`]) leaves the IMU offset told of the last solve
+    /// (`--gravity-imu`) as the solve before it found it.
+    #[test]
+    fn a_solve_undone_leaves_the_gravity_offset_of_the_one_before() {
+        let (truth, odo) = bent_walk(4f64.to_radians(), 41);
+        let targets = |o: [f64; 2]| -> &'static crate::imu::UpTargets {
+            Box::leak(Box::new(up_from(
+                &truth,
+                o,
+                0.2f64.to_radians(),
+                1f64.to_radians(),
+            )))
+        };
+        let cfg = |o| GraphConfig {
+            up: Some(targets(o)),
+            ..GraphConfig::default()
+        };
+        let edges = odometry_edges(&odo, &GraphConfig::default());
+        let seen = || format!("{:?}", last_up());
+        let first = cfg([0.011, -0.006]);
+        solve(&odo, &edges, &first);
+        let before = seen();
+        assert_ne!(before, "None", "the first solve found no offset");
+        let traces = traces(&first);
+        solve(&odo, &edges, &cfg([-0.004, 0.009]));
+        assert_ne!(seen(), before, "the second solve found the same offset");
+        traces.put_back();
+        assert_eq!(seen(), before);
+    }
+
     /// Out along a line and back with a drifting odometry and no redetection: trees seen on
     /// both legs bring the way back onto the way out.
     #[test]
