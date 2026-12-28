@@ -583,10 +583,14 @@ pub struct AnchorConfig {
     pub gate_factor: f64,
     /// judged from at least this many pairs of passes.
     pub gate_pairs: usize,
-    /// [`Gate::Trial`] judges a move by at least this many trees kept out of the solve and seen
-    /// on two passes. With fewer, the interval [`trial`] reads is too narrow to be trusted: on
-    /// made-up trees that agree no better, 10 let up to 3.9 in 100 through and 4 let 8.
-    pub trial_trees: usize,
+    /// [`Gate::Trial`] draws the trees kept out of the solve again by squares of the map this
+    /// wide (m): neighbouring trees go wrong together, so single trees are not independent.
+    pub trial_patch: f64,
+    /// It judges a move by at least this many such squares that hold a tree kept out of the
+    /// solve and seen on two passes. With fewer, the interval [`trial`] reads is too narrow to
+    /// be trusted: on made-up units that agree no better, 10 let up to 3.9 in 100 through and 4
+    /// let 8.
+    pub trial_patches: usize,
     /// Pairs of passes further apart in time than this (s) are also reported on their own.
     pub gate_far: f64,
     /// Each return in a sighting's circle fit weighted by cos^k θ, θ its ray's incidence on the
@@ -635,7 +639,8 @@ impl Default for AnchorConfig {
             gate: Gate::Check,
             gate_factor: 3.0,
             gate_pairs: 10,
-            trial_trees: 10,
+            trial_patch: 10.0,
+            trial_patches: 10,
             gate_far: 150.0,
             incidence_weight: 0.0,
         }
@@ -1369,6 +1374,8 @@ pub struct Score {
     pub within: Vec<f64>,
     /// The same across each sighting's line of sight only (m).
     pub across: Vec<f64>,
+    /// The tree each of those passes is over.
+    pub of: Vec<usize>,
     pub pairs: Vec<Pair>,
 }
 
@@ -1378,7 +1385,7 @@ pub fn score(fits: &[Fit], kfs: &[Keyframe], poses: &[Pose], cfg: &AnchorConfig)
     for f in fits {
         by.entry((f.tree, f.slice)).or_default().push(f);
     }
-    let (mut within, mut across, mut pairs) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut within, mut across, mut of, mut pairs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for ((tree, slice), mut list) in by {
         list.sort_by_key(|f| f.k);
         let mut passes: Vec<Vec<&Fit>> = Vec::new();
@@ -1409,6 +1416,7 @@ pub fn score(fits: &[Fit], kfs: &[Keyframe], poses: &[Pose], cfg: &AnchorConfig)
                     .map(|(v, f)| ((v[0] - m[0]) * -f.view[1] + (v[1] - m[1]) * f.view[0]).powi(2))
                     .sum();
                 across.push((ss / n).sqrt());
+                of.push(tree);
             }
             let v = [
                 p.iter().map(|f| f.view[0]).sum::<f64>() / n,
@@ -1438,6 +1446,7 @@ pub fn score(fits: &[Fit], kfs: &[Keyframe], poses: &[Pose], cfg: &AnchorConfig)
     Score {
         within,
         across,
+        of,
         pairs,
     }
 }
@@ -1538,23 +1547,48 @@ pub fn drift(
     }
 }
 
+/// What a [`trial`] makes of a move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// Too few patches to judge by: the path is left, and nothing was solved.
+    Unjudged,
+    /// The passes over a trunk come together, and a pass is not rougher: the move is kept.
+    Kept,
+    /// The passes do not come together by more than chance.
+    NotBetter,
+    /// They do, but a single pass is rougher by more than chance.
+    Rougher,
+}
+
 /// What the trees kept out of a solve say of the move it made ([`trial`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Trial {
-    /// The trees kept out of the solve that were seen on two passes, and their pairs of passes.
+    /// The trees kept out of the solve that were seen on two passes, the patches that hold one,
+    /// and their pairs of passes.
     pub trees: usize,
+    pub patches: usize,
     pub pairs: usize,
     /// How far apart two passes put such a trunk across the line of sight (m, median over the
     /// pairs), on the path as it came and on the moved one.
     pub before: f64,
     pub after: f64,
-    /// The 95 % interval of the change from the one to the other (m). None: too few trees.
+    /// The 95 % interval of the change from the one to the other (m). None: too few patches.
     pub interval: Option<(f64, f64)>,
-    /// Whether the move is to be kept: the whole interval lies under zero.
+    /// The passes of three or more sightings over trees kept out of the solve.
+    pub passes: usize,
+    /// What such a pass scatters across the line of sight (m, median over the passes), on the
+    /// path as it came and on the moved one.
+    pub scatter: (f64, f64),
+    /// The change of that pass by pass (m, median over the passes), and its 95 % interval.
+    /// None: too few patches, or no such pass.
+    pub rougher: f64,
+    pub rougher_interval: Option<(f64, f64)>,
+    pub verdict: Verdict,
+    /// Whether the move is to be kept ([`Verdict::Kept`]).
     pub keep: bool,
 }
 
-/// Redraws of the trees behind [`Trial::interval`], and the seed they start from.
+/// Redraws of the patches behind [`Trial::interval`], and the seed they start from.
 const TRIAL_DRAWS: usize = 10_000;
 const TRIAL_SEED: u64 = 27;
 
@@ -1573,23 +1607,39 @@ impl Draws {
     }
 }
 
-/// The pairs of passes over the trees kept out of the solve (those for which `used` does not
-/// hold), read as [`drift`] reads the others: from the sightings on a straight trunk where there
-/// are any.
+/// The passes over the trees kept out of the solve (those for which `used` does not hold) and
+/// the pairs of them, read as [`drift`] reads the others: from the sightings on a straight trunk
+/// where there are any.
 fn kept_out(
     sightings: &[Fit],
     kfs: &[Keyframe],
     poses: &[Pose],
     used: &dyn Fn(usize) -> bool,
     cfg: &AnchorConfig,
-) -> Vec<Pair> {
+) -> Score {
     let any_straight = sightings.iter().any(|f| f.straight);
     let own: Vec<Fit> = sightings
         .iter()
         .filter(|f| !used(f.tree) && (f.straight || !any_straight))
         .copied()
         .collect();
-    score(&own, kfs, poses, cfg).pairs
+    score(&own, kfs, poses, cfg)
+}
+
+/// The square of the map a tree stands in ([`AnchorConfig::trial_patch`]).
+fn patch(tree: &Tree, cfg: &AnchorConfig) -> (i64, i64) {
+    (
+        (tree.x / cfg.trial_patch).floor() as i64,
+        (tree.y / cfg.trial_patch).floor() as i64,
+    )
+}
+
+/// How many patches hold a tree with one of the pairs.
+fn patches_in(pairs: &[Pair], trees: &[Tree], cfg: &AnchorConfig) -> usize {
+    let mut cells: Vec<(i64, i64)> = pairs.iter().map(|p| patch(&trees[p.tree], cfg)).collect();
+    cells.sort_unstable();
+    cells.dedup();
+    cells.len()
 }
 
 /// How many trees the pairs are of ([`score`] gives a tree's pairs one after another).
@@ -1600,82 +1650,129 @@ fn trees_in(pairs: &[Pair]) -> usize {
 /// Whether the trees kept out of a solve say that it helped: they had no part in it, so a move
 /// that only fits the trunks in the solve to each other does not bring their passes together.
 ///
-/// The change is the median gap between two passes over such a trunk, across the line of sight,
-/// at `poses` less the same at `start`. Chance is told apart by drawing the trees again,
-/// [`TRIAL_DRAWS`] times: as many as there are, some more than once, each with all its pairs
-/// (one bad trunk spoils every pair it has, so the pairs are not independent). The move is to be
-/// kept when 97.5 % of the draws show the gap smaller. The draws start from a fixed seed: the
-/// same sightings and poses always give the same answer.
+/// Two things are read, at `poses` against `start`. The gap: how far apart two passes put such a
+/// trunk across the line of sight (the median over the pairs of passes, after less before). The
+/// scatter: how rough one pass of three or more sightings draws it (after less before for each
+/// pass, and the median of that). The move is to be kept when the passes come together by more
+/// than chance, and a single pass is not rougher by more than chance.
+///
+/// Chance is told apart by drawing the trees again, [`TRIAL_DRAWS`] times. They are drawn by
+/// patches of the map ([`AnchorConfig::trial_patch`]), as many as there are, some more than
+/// once, each with all its trees, pairs and passes: neighbouring trees go wrong together, and
+/// one bad trunk spoils every pair it has, so neither trees nor pairs are independent. The gap
+/// is smaller by more than chance when 97.5 % of the draws show it smaller, and a pass rougher
+/// when 97.5 % show it rougher. The draws start from a fixed seed: the same sightings and poses
+/// always give the same answer.
 pub fn trial(
     sightings: &[Fit],
+    trees: &[Tree],
     kfs: &[Keyframe],
     start: &[Pose],
     poses: &[Pose],
     used: &dyn Fn(usize) -> bool,
     cfg: &AnchorConfig,
 ) -> Trial {
-    // The passes are told by time alone, so both have the same pairs in the same order.
+    // The passes are told by time alone, so both have the same pairs and passes in the same
+    // order.
     let (was, now) = (
         kept_out(sightings, kfs, start, used, cfg),
         kept_out(sightings, kfs, poses, used, cfg),
     );
-    let trees = trees_in(&was);
-    // Each pair's gap and which of the trees it is of, smallest first.
-    let sorted = |pairs: &[Pair]| -> Vec<(f64, usize)> {
-        let mut v: Vec<(f64, usize)> = pairs
-            .chunk_by(|a, b| a.tree == b.tree)
-            .enumerate()
-            .flat_map(|(tree, own)| own.iter().map(move |p| (p.across(), tree)))
-            .collect();
+    // The patches that count, in the order of their squares: those of a tree with a pair, or
+    // with a pass of three sightings.
+    let mut cells: Vec<(i64, i64)> = (was.pairs.iter().map(|p| p.tree))
+        .chain(was.of.iter().copied())
+        .map(|tree| patch(&trees[tree], cfg))
+        .collect();
+    cells.sort_unstable();
+    cells.dedup();
+    let of = |tree: usize| cells.binary_search(&patch(&trees[tree], cfg)).unwrap_or(0);
+    // Each value and which of the patches it is of, smallest first.
+    let sorted = |mut v: Vec<(f64, usize)>| {
         v.sort_by(|a, b| a.0.total_cmp(&b.0));
         v
     };
-    let (was, now) = (sorted(&was), sorted(&now));
+    let gaps = |s: &Score| sorted(s.pairs.iter().map(|p| (p.across(), of(p.tree))).collect());
+    let (gap_was, gap_now) = (gaps(&was), gaps(&now));
+    let scatters = |v: &[f64]| sorted(v.iter().zip(&was.of).map(|(a, t)| (*a, of(*t))).collect());
+    debug_assert!(now.across.len() == was.across.len() && now.pairs.len() == was.pairs.len());
+    let change: Vec<f64> = (now.across.iter().zip(&was.across))
+        .map(|(a, b)| a - b)
+        .collect();
+    let rough = scatters(&change);
     let mid = |v: &[(f64, usize)]| v.get(v.len() / 2).map_or(f64::NAN, |g| g.0);
-    let mut out = Trial {
-        trees,
-        pairs: was.len(),
-        before: mid(&was),
-        after: mid(&now),
-        interval: None,
-        keep: false,
-    };
-    if trees < cfg.trial_trees.max(1) {
-        return out;
-    }
-    // The median where each tree counts `times` over: the smallest gap with half of the drawn
-    // pairs at or under it.
-    let drawn = |v: &[(f64, usize)], times: &[usize]| -> f64 {
-        let all: usize = v.iter().map(|(_, tree)| times[*tree]).sum();
+    // The median where each patch counts `times` over: the smallest value with half of what
+    // was drawn at or under it. None: nothing was drawn.
+    let drawn = |v: &[(f64, usize)], times: &[usize]| -> Option<f64> {
+        let all: usize = v.iter().map(|(_, patch)| times[*patch]).sum();
         let mut under = 0;
-        for (gap, tree) in v {
-            under += times[*tree];
-            if 2 * under >= all {
-                return *gap;
+        for (value, patch) in v {
+            under += times[*patch];
+            if under > 0 && 2 * under >= all {
+                return Some(*value);
             }
         }
-        f64::NAN
+        None
     };
+    let mut times = vec![1usize; cells.len()];
+    let patches = patches_in(&was.pairs, trees, cfg);
+    let mut out = Trial {
+        trees: trees_in(&was.pairs),
+        patches,
+        pairs: gap_was.len(),
+        before: mid(&gap_was),
+        after: mid(&gap_now),
+        interval: None,
+        passes: rough.len(),
+        scatter: (mid(&scatters(&was.across)), mid(&scatters(&now.across))),
+        rougher: drawn(&rough, &times).unwrap_or(f64::NAN),
+        rougher_interval: None,
+        verdict: Verdict::Unjudged,
+        keep: false,
+    };
+    if patches < cfg.trial_patches.max(1) {
+        return out;
+    }
     let mut draws = Draws(TRIAL_SEED);
-    let mut times = vec![0usize; trees];
-    let mut change: Vec<f64> = (0..TRIAL_DRAWS)
-        .map(|_| {
-            times.fill(0);
-            for _ in 0..trees {
-                times[draws.below(trees)] += 1;
+    let (mut gap, mut pass) = (Vec::new(), Vec::new());
+    for _ in 0..TRIAL_DRAWS {
+        times.fill(0);
+        for _ in 0..cells.len() {
+            times[draws.below(cells.len())] += 1;
+        }
+        // A draw without a pair speaks against the move; one without a pass shows no change.
+        gap.push(match (drawn(&gap_now, &times), drawn(&gap_was, &times)) {
+            (Some(now), Some(was)) => now - was,
+            _ => f64::INFINITY,
+        });
+        pass.push(drawn(&rough, &times).unwrap_or(0.0));
+    }
+    let interval = |v: &mut Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        let at = |q: f64| {
+            let x = q * (v.len() - 1) as f64;
+            let (i, u) = (x.floor() as usize, x.fract());
+            let (a, b) = (v[i], v[(i + 1).min(v.len() - 1)]);
+            // Two draws without a pair are both without end, and so is what lies between them.
+            if u == 0.0 || a == b {
+                a
+            } else {
+                a + u * (b - a)
             }
-            drawn(&now, &times) - drawn(&was, &times)
-        })
-        .collect();
-    change.sort_by(f64::total_cmp);
-    let at = |q: f64| {
-        let x = q * (change.len() - 1) as f64;
-        let (i, u) = (x.floor() as usize, x.fract());
-        change[i] + u * (change[(i + 1).min(change.len() - 1)] - change[i])
+        };
+        (at(0.025), at(0.975))
     };
-    let (lo, hi) = (at(0.025), at(0.975));
-    out.interval = Some((lo, hi));
-    out.keep = hi < 0.0;
+    let together = interval(&mut gap);
+    out.interval = Some(together);
+    if !rough.is_empty() {
+        out.rougher_interval = Some(interval(&mut pass));
+    }
+    out.verdict = match out.rougher_interval {
+        _ if together.1 >= 0.0 => Verdict::NotBetter,
+        Some((lo, _)) if lo > 0.0 => Verdict::Rougher,
+        _ => Verdict::Kept,
+    };
+    out.keep = out.verdict == Verdict::Kept;
     out
 }
 
@@ -1820,9 +1917,12 @@ pub fn solve_wide(
     let drift = drift(&before, kfs, start, used, cfg);
     let all = [before.as_slice(), photos].concat();
     let plan = wide.as_ref().map(|(make, _)| make(&all, cfg));
-    // A trial with too few trees to judge the move by is not solved. One that is may be undone.
+    // A trial with too few patches of trees to judge the move by is not solved. One that is may
+    // be undone.
     let trial = cfg.gate == Gate::Trial;
-    let judged = !trial || trees_in(&kept_out(&before, kfs, start, used, cfg)) >= cfg.trial_trees;
+    let judged = !trial
+        || patches_in(&kept_out(&before, kfs, start, used, cfg).pairs, trees, cfg)
+            >= cfg.trial_patches;
     let traces = trial.then(|| graph::traces(graph_cfg));
     let mut coarse = 0;
     let (poses, count, rounds, calib, calib_cov) =

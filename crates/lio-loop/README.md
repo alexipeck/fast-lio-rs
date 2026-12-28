@@ -82,21 +82,32 @@ moves over 10 to 150 s worse, and the offset along the line of sight that it tak
 **The trial.** `--anchor trial` does not ask the drift check. It solves as `always` does, then lets the
 trees held out of the solve (`--hold-out`) judge the move, since they had no part in it:
 
-- *What is compared:* how far apart two passes put a held-out trunk, across the line of sight, on the
-  path as it came and on the moved one (median over the same pairs of passes).
-- *More than chance:* the held-out trees are drawn again 10,000 times, as many as there are, some more
-  than once, each with all its pairs. The move is kept only if the 95 % interval of the change lies wholly
-  under zero. The draws start from a fixed seed, so the same input gives the same answer.
-- *Kept:* the output is that of `always`, file for file: the path that was judged, solved with three
+- *What is compared:* two things, on the path as it came and on the moved one, both across the line of
+  sight. The gap: how far apart two passes put a held-out trunk (median over the same pairs of passes).
+  The scatter: how rough one pass of three or more sightings draws it (the change of each pass, and the
+  median of those changes).
+- *More than chance:* the held-out trees are drawn again 10,000 times. They are drawn by patches: 10 m
+  squares of the map, as many as hold such a tree, some more than once, each with all its trees, pairs and
+  passes. Neighbouring trees go wrong together, so trees drawn one by one would give too narrow an
+  interval. The draws start from a fixed seed, so the same input gives the same answer.
+- *Kept:* only if the 95 % interval of the gap's change lies wholly under zero (the passes come
+  together), and that of the scatter's change does not lie wholly over zero (one pass is not rougher).
+  The output is then that of `always`, file for file: the path that was judged, solved with three
   quarters of the trees. It is not solved again with all of them, as nothing would have judged that path.
-- *Not kept:* the output is that of `never`, file for file.
-- *Too few to judge by:* under 10 held-out trees seen on two passes, nothing is solved, the path is left
-  and the closing line is a `WARNING`. With so few the interval is too narrow to be trusted.
+- *Not kept:* the output is that of `never`, file for file. The closing line says which of the two
+  conditions the move did not meet; where it met neither, it names the gap.
+- *Too few to judge by:* under 10 patches that hold a held-out tree seen on two passes, nothing is
+  solved, the path is left and the closing line is a `WARNING`. With so few the interval is too narrow to
+  be trusted. Ten patches want a site of some size: a plot of 30 by 30 m cannot have them.
 
-The closing line gives the gap before and after, the interval and the count of trees. A trial takes as long
-as `always`. It judges sideways only: what `--ground` or `--terrain` do to the heights is kept or dropped
-with the rest. The rule was made after seeing results on the recordings it has been run on so far, and has
-not been tried on one it had not seen.
+The closing line gives the gap and the scatter before and after, both intervals, and the counts of trees,
+patches, pairs and passes. A trial takes as long as `always`. It judges sideways only: what `--ground` or
+`--terrain` do to the heights is kept or dropped with the rest.
+
+*Changed on 28 Dec 2026.* The trial of the day before drew single trees, asked for 10 of them, and looked
+at the gap alone. It can now refuse a move because single passes got rougher, its intervals are a little
+wider, it needs 10 patches where it needed 10 trees (so some recordings it judged before now get the
+`WARNING`), and its closing line has more in it. `check`, `always` and `never` are as they were.
 
 What the pass does with the sightings:
 

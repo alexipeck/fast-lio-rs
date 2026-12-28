@@ -1,4 +1,4 @@
-//! `--anchor trial`, run as the program is run, on made-up recordings. For each of its three
+//! `--anchor trial`, run as the program is run, on made-up recordings. For each of its four
 //! outcomes: the last word of the pass, and every output file against those of `--anchor always`
 //! and `--anchor never`.
 
@@ -13,22 +13,34 @@ use lio_loop::keyframe::{Keyframe, create_keyframes, write_tum};
 use lio_loop::math::Pose;
 
 /// Keyframes in a pass, 3 m apart. The second pass runs beside the same trees 100 s later.
-const PASS: usize = 13;
+const PASS: usize = 21;
 /// The program's own choice of the trees it holds out (the table is sorted thickest first).
 fn held(tree: usize) -> bool {
     tree % 4 == 3
 }
 
-/// A recording of `trees` trunks in two rows, 4 m to the left and right of a straight path. On
-/// the path as it came, the second pass puts trunk `i` `off(i)` m to the left of where the first
-/// does. Written to a folder of its own, which is returned.
+/// A recording of `trees` trunks in two rows, 4 m to the left and right of a straight path, 2.5 m
+/// apart: every fourth is held out, so each one held out has a patch of 10 m of its own. On the
+/// path as it came, the second pass puts trunk `i` `off(i)` m to the left of where the first does.
+/// Written to a folder of its own, which is returned.
 fn recording(name: &str, trees: usize, off: impl Fn(usize) -> f64) -> PathBuf {
+    shaken(name, trees, off, |_, _| 0.0)
+}
+
+/// The same, where keyframe `k` of either pass also puts trunk `i` `along(i, k)` m further along
+/// the path.
+fn shaken(
+    name: &str,
+    trees: usize,
+    off: impl Fn(usize) -> f64,
+    along: impl Fn(usize, usize) -> f64,
+) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("trial-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let place = |i: usize| {
         [
-            1.5 * (i % 24) as f64,
+            2.5 * (i % 24) as f64,
             if i < 24 { 4.0 } else { -4.0 },
             0.18 - 0.0005 * i as f64,
         ]
@@ -64,9 +76,15 @@ fn recording(name: &str, trees: usize, off: impl Fn(usize) -> f64) -> PathBuf {
             if (x - pose.t[0]).abs() > 6.0 {
                 continue;
             }
-            // Each sighting is a few millimetres off by itself.
-            let own = 0.006 * (12.9898 * k as f64 + 78.233 * i as f64).sin();
-            let c = [x + own, y + if pass == 1 { off(i) } else { 0.0 }];
+            // Each keyframe is a few millimetres off by itself, for every trunk alike: a fault of
+            // the path, which a solve can mend. (With every sighting off by itself the solve
+            // makes each pass about 1 mm rougher, and the trial rightly by its rule puts back
+            // even a move that brings the passes together by 90 mm.)
+            let own = 0.006 * (12.9898 * k as f64).sin();
+            let c = [
+                x + own + along(i, k),
+                y + if pass == 1 { off(i) } else { 0.0 },
+            ];
             // The face towards the sensor, 150 degrees of it, at two heights in each half metre.
             let to = (pose.t[1] - c[1]).atan2(pose.t[0] - c[0]);
             for height in 0..12 {
@@ -151,7 +169,16 @@ fn a_move_the_held_out_trees_gain_by_is_kept_as_always_makes_it() {
     for more in SETS {
         let (trial, always) = (run(&dir, "trial", more), run(&dir, "always", more));
         assert!(word(&trial).contains("it moved the path"), "{}", trial.1);
-        assert!(word(&trial).contains("12 trees"), "{}", word(&trial));
+        assert!(
+            word(&trial).contains("is not rougher by more than chance"),
+            "{}",
+            word(&trial)
+        );
+        assert!(
+            word(&trial).contains("Judged by 12 trees seen twice in 12 patches of 10 m"),
+            "{}",
+            word(&trial)
+        );
         assert_eq!(differ(&trial, &always), Vec::<String>::new());
         assert_ne!(trial.0["trajectory.tum"], trial.0["base.tum"]);
         assert_eq!(trial.0.contains_key("scale.tsv"), !more.is_empty());
@@ -170,6 +197,11 @@ fn a_move_they_do_not_gain_by_is_put_back_as_never_leaves_it() {
     for more in SETS {
         let (trial, never) = (run(&dir, "trial", more), run(&dir, "never", more));
         assert!(word(&trial).contains("put the path back"), "{}", trial.1);
+        assert!(
+            word(&trial).contains("do not agree better"),
+            "{}",
+            word(&trial)
+        );
         assert!(!word(&trial).contains("WARNING"), "{}", word(&trial));
         assert_eq!(differ(&trial, &never), Vec::<String>::new());
         assert_eq!(trial.0["trajectory.tum"], trial.0["base.tum"]);
@@ -180,15 +212,49 @@ fn a_move_they_do_not_gain_by_is_put_back_as_never_leaves_it() {
 }
 
 #[test]
-fn with_too_few_trees_held_out_the_path_is_left_with_a_warning() {
-    // The path has drifted as in the first test, but only nine trees are held out.
+fn a_move_that_makes_one_pass_rougher_is_put_back_as_never_leaves_it() {
+    // The whole second pass lies 0.10 m off, as in the first test. But the trunks in the solve
+    // are also seen 0.03 m along the path one way and the other from keyframe to keyframe, in
+    // both passes. The solve shakes the path to suit them. The trunks held out then meet between
+    // the passes, and each pass over one of them is rougher than it was.
+    let dir = shaken(
+        "rougher",
+        48,
+        |_| 0.10,
+        |i, k| match (held(i), k % 2) {
+            (true, _) => 0.0,
+            (false, 0) => 0.03,
+            (false, _) => -0.03,
+        },
+    );
+    for more in SETS {
+        let (trial, never) = (run(&dir, "trial", more), run(&dir, "never", more));
+        let last = word(&trial);
+        assert!(last.contains("put the path back"), "{}", trial.1);
+        assert!(
+            last.contains("is rougher on the moved path by more than chance, though two passes agree better"),
+            "{last}"
+        );
+        assert!(last.contains("and the interval must reach 0"), "{last}");
+        assert!(!last.contains("WARNING"), "{last}");
+        assert_eq!(differ(&trial, &never), Vec::<String>::new());
+        assert_eq!(trial.0["trajectory.tum"], trial.0["base.tum"]);
+        // There was a move to put back.
+        let always = run(&dir, "always", more);
+        assert!(differ(&trial, &always).contains(&"trajectory.tum".to_string()));
+    }
+}
+
+#[test]
+fn with_too_few_patches_of_trees_held_out_the_path_is_left_with_a_warning() {
+    // The path has drifted as in the first test, but the trees held out stand in nine patches.
     let dir = recording("few", 36, |_| 0.10);
     for more in SETS {
         let (trial, never) = (run(&dir, "trial", more), run(&dir, "never", more));
         let last = word(&trial);
         assert!(last.starts_with("WARNING, tree-anchor pass"), "{last}");
         assert!(
-            last.contains("Only 9 trees") && last.contains("10 are needed"),
+            last.contains("Only 9 patches of 10 m hold") && last.contains("10 are needed"),
             "{last}"
         );
         assert_eq!(differ(&trial, &never), Vec::<String>::new());

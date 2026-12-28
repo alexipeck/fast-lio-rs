@@ -75,10 +75,12 @@ The solve runs only where the path shows drift: where two passes put a trunk fur
 across the line of sight, than --drift-factor times the scatter within a pass (--anchor check).
 --anchor always solves whatever the trunks say, never only reports. --anchor trial solves as always
 does, then asks the trees held out: the path is moved only if two passes put them closer together, across
-the line of sight, by more than chance (the 95 % interval of the change, the trees drawn again 10000 times
-from a fixed seed, lies under zero). OUT is then as with always, else as with never, file for file. It needs
-10 trees held out and seen on two passes, else the path is left with a warning. It judges sideways only: what
---ground or --terrain do to the heights is kept or dropped with the rest.
+the line of sight, by more than chance, and one pass over such a trunk is not rougher by more than chance
+(the 95 % interval of each change, the trees drawn again 10000 times from a fixed seed by patches of 10 m:
+under zero for the first, not over zero for the second). OUT is then as with always, else as with never,
+file for file. It needs 10 patches of 10 m that hold a tree held out and seen on two passes, else the path
+is left with a warning. It judges sideways only: what --ground or --terrain do to the heights is kept or
+dropped with the rest.
 --inject-drift is a test of the pass: the heading of the path before it is turned by that much
 (about the vertical) for every metre travelled and the redetections are dropped, then the trunks (sighted as before) are
 left to pull it back; the report says how far the drifted and the pulled-back paths lie
@@ -780,39 +782,58 @@ fn left_line(d: &anchor::Drift, cfg: &AnchorConfig) -> String {
     }
 }
 
-/// The last word of a trial (`--anchor trial`): whether the path was moved, and the trees held out
-/// that settled it. As in [`left_line`], a path that could not be judged is a warning.
+/// The last word of a trial (`--anchor trial`): whether the path was moved, and what the trees
+/// held out showed that settled it. As in [`left_line`], a path that could not be judged is a
+/// warning.
 fn trial_line(t: &anchor::Trial, cfg: &AnchorConfig) -> String {
     let Some((lo, hi)) = t.interval else {
         return format!(
-            "WARNING, tree-anchor pass: it did not move the path, because it could not judge a move. {} kept out of the solve {} seen on two passes, and {} are needed. The path may have drifted all the same (--anchor always acts anyway)",
-            match t.trees {
-                0 => "No tree".to_string(),
-                1 => "Only 1 tree".to_string(),
-                n => format!("Only {n} trees"),
+            "WARNING, tree-anchor pass: it did not move the path, because it could not judge a move. {} of {:.0} m {} a tree kept out of the solve that was seen on two passes, and {} are needed. The path may have drifted all the same (--anchor always acts anyway)",
+            match t.patches {
+                0 => "No patch".to_string(),
+                1 => "Only 1 patch".to_string(),
+                n => format!("Only {n} patches"),
             },
-            if t.trees < 2 { "was" } else { "were" },
-            cfg.trial_trees
+            cfg.trial_patch,
+            if t.patches < 2 { "holds" } else { "hold" },
+            cfg.trial_patches
         );
     };
-    let figures = format!(
-        "Two passes put such a trunk {:.4} m apart before and {:.4} m after: a change of {:+.1} mm (95 % interval {:+.1} to {:+.1} mm; {} trees, {} pairs of passes)",
+    let gap = format!(
+        "Two passes put such a trunk {:.4} m apart before and {:.4} m after: a change of {:+.1} mm (95 % interval {:+.1} to {:+.1} mm)",
         t.before,
         t.after,
         1e3 * (t.after - t.before),
         1e3 * lo,
-        1e3 * hi,
-        t.trees,
-        t.pairs
+        1e3 * hi
     );
-    if t.keep {
-        format!(
-            "tree-anchor pass: it moved the path, because the trees kept out of the solve agree better on the moved path by more than chance. {figures}"
-        )
-    } else {
-        format!(
-            "tree-anchor pass: it tried a move and put the path back, because the trees kept out of the solve do not agree better on the moved path by more than chance. {figures}, and the whole interval must be under 0 (--anchor always moves it anyway)"
-        )
+    let scatter = t.rougher_interval.map_or_else(
+        || "No pass over such a trunk has three sightings, so none can be rougher".to_string(),
+        |(lo, hi)| {
+            format!(
+                "One pass scatters {:.4} m before and {:.4} m after: pass by pass a change of {:+.2} mm (95 % interval {:+.2} to {:+.2} mm)",
+                t.scatter.0,
+                t.scatter.1,
+                1e3 * t.rougher,
+                1e3 * lo,
+                1e3 * hi
+            )
+        },
+    );
+    let by = format!(
+        "Judged by {} trees seen twice in {} patches of {:.0} m ({} pairs of passes) and {} passes",
+        t.trees, t.patches, cfg.trial_patch, t.pairs, t.passes
+    );
+    match t.verdict {
+        anchor::Verdict::Kept => format!(
+            "tree-anchor pass: it moved the path, because the trees kept out of the solve agree better on the moved path by more than chance, and one pass over such a trunk is not rougher by more than chance. {gap}. {scatter}. {by}"
+        ),
+        anchor::Verdict::Rougher => format!(
+            "tree-anchor pass: it tried a move and put the path back, because one pass over a trunk kept out of the solve is rougher on the moved path by more than chance, though two passes agree better. {scatter}, and the interval must reach 0. {gap}. {by} (--anchor always moves it anyway)"
+        ),
+        _ => format!(
+            "tree-anchor pass: it tried a move and put the path back, because the trees kept out of the solve do not agree better on the moved path by more than chance. {gap}, and the whole interval must be under 0. {scatter}. {by} (--anchor always moves it anyway)"
+        ),
     }
 }
 
@@ -1464,7 +1485,7 @@ fn anchor_pass(
     // --anchor trial: the trees held out judge the path the pass arrived at. If they do not agree
     // better there, the solve is undone, and all that follows is as with --anchor never.
     let trial = (cfg.gate == anchor::Gate::Trial)
-        .then(|| anchor::trial(&sol.before, kfs, start, &sol.poses, &used, &cfg));
+        .then(|| anchor::trial(&sol.before, &trees, kfs, start, &sol.poses, &used, &cfg));
     if trial.is_some_and(|t| !t.keep) {
         let undo_windows = !sol.rounds.is_empty();
         sol.put_back(start, &theta0);
@@ -2833,25 +2854,72 @@ mod tests {
         assert!(line.contains("no scatter"), "{line}");
     }
 
-    /// A trial on such a path: two passes over `trees` trunks, every fourth held out. The second
-    /// pass puts held-out trunk `j` `gap(j)` m off, and the move takes 0.05 m off that. The
-    /// trunks in the solve lie right as they are, and the move spoils them.
-    fn tried(trees: usize, gap: impl Fn(usize) -> f64) -> (anchor::Trial, String) {
+    /// A trial on such a path: two passes over `trees` trunks, every fourth held out, `per` of
+    /// those to a patch of 10 m. The second pass puts held-out trunk `j` `gap(j)` m off, and the
+    /// move takes 0.05 m off that. It also shakes every keyframe by `shake` m, one way and the
+    /// other in turn, which makes each pass that much rougher. The trunks in the solve lie right
+    /// as they are, and the move spoils them.
+    fn tried(
+        trees: usize,
+        per: usize,
+        gap: impl Fn(usize) -> f64,
+        shake: f64,
+    ) -> (anchor::Trial, String) {
+        tried_some(trees, per, gap, shake, |_| Seen::Twice)
+    }
+
+    /// How a trunk held out is seen in [`tried_some`].
+    #[derive(PartialEq)]
+    enum Seen {
+        Twice,
+        /// Its sightings scatter the other way round: the shake that makes the others rougher
+        /// makes its passes smoother.
+        Turned,
+        /// On the first pass only.
+        Once,
+    }
+
+    /// The same, where held-out trunk `j` is seen as `seen(j)` says.
+    fn tried_some(
+        trees: usize,
+        per: usize,
+        gap: impl Fn(usize) -> f64,
+        shake: f64,
+        seen: impl Fn(usize) -> Seen,
+    ) -> (anchor::Trial, String) {
         let cfg = AnchorConfig {
             gate: anchor::Gate::Trial,
             ..AnchorConfig::default()
         };
         let used = |t: usize| t % 4 != 3;
+        let table: Vec<anchor::Tree> = (0..trees)
+            .map(|t| anchor::Tree {
+                id: t as u32,
+                x: 10.0 * (t / 4 / per) as f64 + 5.0,
+                y: 5.0,
+                z: 0.0,
+                dbh: 0.3,
+            })
+            .collect();
         let (kfs, mut fits) = path(trees, 2, 0.0, 0.01);
-        for f in fits.iter_mut().filter(|f| f.k >= 4 && !used(f.tree)) {
-            f.q[0] += gap(f.tree / 4);
+        fits.retain(|f| used(f.tree) || f.k < 4 || seen(f.tree / 4) != Seen::Once);
+        for f in fits.iter_mut().filter(|f| !used(f.tree)) {
+            if seen(f.tree / 4) == Seen::Turned {
+                f.q[0] = -f.q[0];
+            }
+            if f.k >= 4 {
+                f.q[0] += gap(f.tree / 4);
+            }
         }
         let start: Vec<Pose> = kfs.iter().map(|k| k.pose).collect();
         let mut moved = start.clone();
-        for p in &mut moved[4..] {
-            p.t[0] -= 0.05;
+        for (k, p) in moved.iter_mut().enumerate() {
+            p.t[0] += if k % 2 == 0 { shake } else { -shake };
+            if k >= 4 {
+                p.t[0] -= 0.05;
+            }
         }
-        let t = anchor::trial(&fits, &kfs, &start, &moved, &used, &cfg);
+        let t = anchor::trial(&fits, &table, &kfs, &start, &moved, &used, &cfg);
         (t, trial_line(&t, &cfg))
     }
 
@@ -2861,15 +2929,20 @@ mod tests {
 
     #[test]
     fn a_trial_keeps_what_the_trees_held_out_gain_by() {
-        let (t, line) = tried(48, |_| 0.10);
-        assert!(t.keep && t.trees == 12 && t.pairs == 12, "{t:?}");
-        assert!(near(t.interval, -0.05, -0.05), "{t:?}");
+        let (t, line) = tried(48, 1, |_| 0.10, 0.0);
+        assert!(t.keep && t.verdict == anchor::Verdict::Kept, "{t:?}");
         assert!(
-            line.starts_with("tree-anchor pass: it moved the path"),
+            t.trees == 12 && t.patches == 12 && t.pairs == 12 && t.passes == 24,
+            "{t:?}"
+        );
+        assert!(near(t.interval, -0.05, -0.05), "{t:?}");
+        assert!(near(t.rougher_interval, 0.0, 0.0), "{t:?}");
+        assert!(
+            line.starts_with("tree-anchor pass: it moved the path, because the trees kept out of the solve agree better on the moved path by more than chance, and one pass over such a trunk is not rougher by more than chance."),
             "{line}"
         );
         assert!(
-            line.contains("0.1000 m apart before and 0.0500 m after: a change of -50.0 mm (95 % interval -50.0 to -50.0 mm; 12 trees, 12 pairs"),
+            line.contains("0.1000 m apart before and 0.0500 m after: a change of -50.0 mm (95 % interval -50.0 to -50.0 mm). One pass scatters 0.0100 m before and 0.0100 m after: pass by pass a change of +0.00 mm (95 % interval +0.00 to +0.00 mm). Judged by 12 trees seen twice in 12 patches of 10 m (12 pairs of passes) and 24 passes"),
             "{line}"
         );
     }
@@ -2877,56 +2950,141 @@ mod tests {
     #[test]
     fn a_trial_puts_back_what_may_be_chance() {
         // Seven of twelve gain, five lose: the median gains, but other trees might not have.
-        let (t, line) = tried(48, |j| if j < 7 { 0.10 } else { 0.02 });
+        let (t, line) = tried(48, 1, |j| if j < 7 { 0.10 } else { 0.02 }, 0.0);
         assert!(!t.keep && t.after < t.before, "{t:?}");
+        assert_eq!(t.verdict, anchor::Verdict::NotBetter);
         assert!(near(t.interval, -0.05, 0.01), "{t:?}");
         assert!(
-            line.starts_with("tree-anchor pass: it tried a move and put the path back"),
+            line.starts_with("tree-anchor pass: it tried a move and put the path back, because the trees kept out of the solve do not agree better"),
             "{line}"
         );
         assert!(
-            line.contains("a change of -50.0 mm (95 % interval -50.0 to +10.0 mm"),
+            line.contains("a change of -50.0 mm (95 % interval -50.0 to +10.0 mm), and the whole interval must be under 0. One pass scatters"),
             "{line}"
         );
         assert!(!line.contains("WARNING"), "{line}");
+        // Rougher as well: it is still the passes not coming together that is said.
+        let (t, line) = tried(48, 1, |j| if j < 7 { 0.10 } else { 0.02 }, 0.004);
+        assert_eq!(t.verdict, anchor::Verdict::NotBetter);
+        assert!(t.rougher_interval.is_some_and(|i| i.0 > 0.0), "{t:?}");
+        assert!(line.contains("do not agree better"), "{line}");
         // A move that changes nothing is no better either.
         let (kfs, fits) = path(48, 2, 0.10, 0.01);
         let start: Vec<Pose> = kfs.iter().map(|k| k.pose).collect();
+        let table: Vec<anchor::Tree> = (0..48)
+            .map(|t| anchor::Tree {
+                id: t as u32,
+                x: 10.0 * (t / 4) as f64 + 5.0,
+                y: 5.0,
+                z: 0.0,
+                dbh: 0.3,
+            })
+            .collect();
         let cfg = AnchorConfig::default();
-        let t = anchor::trial(&fits, &kfs, &start, &start, &|t| t % 4 != 3, &cfg);
+        let t = anchor::trial(&fits, &table, &kfs, &start, &start, &|t| t % 4 != 3, &cfg);
         assert!(!t.keep && t.interval == Some((0.0, 0.0)), "{t:?}");
+        assert_eq!(t.verdict, anchor::Verdict::NotBetter);
     }
 
     #[test]
-    fn a_trial_with_too_few_trees_warns_with_the_count_and_the_need() {
-        // Every tree gains, but nine are too few to say so.
-        let (t, line) = tried(36, |_| 0.10);
-        assert!(!t.keep && t.interval.is_none() && t.trees == 9, "{t:?}");
+    fn a_trial_puts_back_a_move_that_makes_one_pass_rougher() {
+        // Every tree gains 50 mm between its passes, and every pass is 4 mm rougher.
+        let (t, line) = tried(48, 1, |_| 0.10, 0.004);
+        assert!(!t.keep && t.verdict == anchor::Verdict::Rougher, "{t:?}");
+        assert!(near(t.interval, -0.05, -0.05), "{t:?}");
+        assert!(near(t.rougher_interval, 0.004, 0.004), "{t:?}");
+        assert!((t.rougher - 0.004).abs() < 1e-9, "{t:?}");
+        assert!(
+            line.starts_with("tree-anchor pass: it tried a move and put the path back, because one pass over a trunk kept out of the solve is rougher on the moved path by more than chance, though two passes agree better. One pass scatters 0.0100 m before and 0.0140 m after: pass by pass a change of +4.00 mm (95 % interval +4.00 to +4.00 mm), and the interval must reach 0. Two passes put such a trunk 0.1000 m apart before and 0.0500 m after"),
+            "{line}"
+        );
+        assert!(line.ends_with("(--anchor always moves it anyway)"), "{line}");
+        assert!(!line.contains("WARNING"), "{line}");
+        // Rougher in seven patches of twelve and smoother in five: that may be chance, and the
+        // move is kept.
+        let some = |j| if j < 7 { Seen::Twice } else { Seen::Turned };
+        let (t, line) = tried_some(48, 1, |_| 0.10, 0.004, some);
+        assert!(t.keep && t.verdict == anchor::Verdict::Kept, "{t:?}");
+        assert!((t.rougher - 0.004).abs() < 1e-9, "{t:?}");
+        assert!(near(t.rougher_interval, -0.004, 0.004), "{t:?}");
+        assert!(
+            line.contains("pass by pass a change of +4.00 mm (95 % interval -4.00 to +4.00 mm)"),
+            "{line}"
+        );
+    }
+
+    /// A pass can be rougher over a trunk that no second pass saw, and it counts: twelve trunks
+    /// seen twice get smoother, and sixty seen once get rougher.
+    #[test]
+    fn a_trial_counts_the_passes_over_trees_seen_once() {
+        let some = |j| if j < 12 { Seen::Turned } else { Seen::Once };
+        let (t, line) = tried_some(288, 1, |_| 0.10, 0.004, some);
+        assert!(
+            t.trees == 12 && t.patches == 12 && t.pairs == 12 && t.passes == 84,
+            "{t:?}"
+        );
+        assert!(near(t.interval, -0.05, -0.05), "{t:?}");
+        assert!(near(t.rougher_interval, 0.004, 0.004), "{t:?}");
+        assert_eq!(t.verdict, anchor::Verdict::Rougher);
+        assert!(
+            line.contains("Judged by 12 trees seen twice in 12 patches of 10 m (12 pairs of passes) and 84 passes"),
+            "{line}"
+        );
+        // Seen twice, the same trunks would have met: without them there are too few patches.
+        let (t, _) = tried_some(288, 1, |_| 0.10, 0.004, |_| Seen::Once);
+        assert!(t.patches == 0 && t.passes == 72, "{t:?}");
+        assert_eq!(t.verdict, anchor::Verdict::Unjudged);
+    }
+
+    #[test]
+    fn a_trial_with_too_few_patches_warns_with_the_count_and_the_need() {
+        // Every tree gains, but nine patches are too few to say so.
+        let (t, line) = tried(36, 1, |_| 0.10, 0.0);
+        assert!(!t.keep && t.interval.is_none() && t.patches == 9, "{t:?}");
+        assert_eq!(t.verdict, anchor::Verdict::Unjudged);
         assert!(
             line.starts_with("WARNING, tree-anchor pass: it did not move the path"),
             "{line}"
         );
         assert!(
             line.contains(
-                "Only 9 trees kept out of the solve were seen on two passes, and 10 are needed"
+                "Only 9 patches of 10 m hold a tree kept out of the solve that was seen on two passes, and 10 are needed"
             ),
             "{line}"
         );
         assert!(line.contains("may have drifted"), "{line}");
-        let (_, line) = tried(3, |_| 0.10);
-        assert!(
-            line.contains("No tree kept out of the solve was seen"),
-            "{line}"
-        );
+        // Twelve trees are enough of them, but they stand in three patches.
+        let (t, line) = tried(48, 4, |_| 0.10, 0.0);
+        assert!(!t.keep && t.interval.is_none(), "{t:?}");
+        assert!(t.trees == 12 && t.patches == 3, "{t:?}");
+        assert!(line.contains("Only 3 patches of 10 m hold a tree"), "{line}");
+        let (_, line) = tried(4, 1, |_| 0.10, 0.0);
+        assert!(line.contains("Only 1 patch of 10 m holds a tree"), "{line}");
+        let (_, line) = tried(3, 1, |_| 0.10, 0.0);
+        assert!(line.contains("No patch of 10 m holds a tree"), "{line}");
+    }
+
+    /// Trees that stand together are drawn together: three patches of ten lose, which twelve
+    /// trees of forty drawn one by one would not show, and ten patches do.
+    #[test]
+    fn a_trial_draws_patches_and_not_trees() {
+        let (t, _) = tried(160, 4, |j| if j / 4 < 7 { 0.10 } else { 0.02 }, 0.0);
+        assert!(t.trees == 40 && t.patches == 10, "{t:?}");
+        assert!(near(t.interval, -0.05, 0.01), "{t:?}");
+        assert_eq!(t.verdict, anchor::Verdict::NotBetter);
+        // The same trees, each in a patch of its own: kept.
+        let (t, _) = tried(160, 1, |j| if j / 4 < 7 { 0.10 } else { 0.02 }, 0.0);
+        assert!(t.patches == 40 && near(t.interval, -0.05, -0.05), "{t:?}");
+        assert_eq!(t.verdict, anchor::Verdict::Kept);
     }
 
     /// The interval is that of a second writing of the rule, in Python, from the same seed.
     #[test]
-    fn a_trial_draws_the_same_trees_every_time() {
+    fn a_trial_draws_the_same_patches_every_time() {
         let gap = |j: usize| 0.02 + 0.0001 * ((j * j * 391 + j * 57) % 997) as f64;
-        let (t, line) = tried(160, gap);
+        let (t, line) = tried(160, 1, gap, 0.0);
         assert_eq!(t.trees, 40);
         assert!(near(t.interval, -0.0471, -0.0251), "{t:?}");
-        assert_eq!((t, line), tried(160, gap));
+        assert_eq!((t, line), tried(160, 1, gap, 0.0));
     }
 }
