@@ -60,8 +60,9 @@ pub struct Timeline {
     pub end_state: State,
     /// Where the first pose really is, in seconds since `lidar_beg_time`: the previous frame's
     /// end, or for the first frame after the initialisation the last IMU sample before it.
-    /// FAST-LIO labels it 0. It is a few µs earlier where the frames meet, and milliseconds
-    /// earlier where the previous frame's last degrees held no kept return: see
+    /// FAST-LIO labels it 0. Where the frames meet it is earlier by the pause between one
+    /// turn's last shot and the next turn's first (80 µs on a JT128), and by milliseconds where
+    /// the previous frame's last degrees held no kept return: see
     /// [`ImuProcess::set_first_pose_time`].
     pub start_offset: f64,
     /// The frame's end (`end_state`'s time), in seconds since `lidar_beg_time`.

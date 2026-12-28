@@ -131,7 +131,7 @@ packet_size = 12 + B*(2 + L*unit_size) + 4 + [17] + 26 + [4] + [22] + 4 + [32]
 Codes `0x39` and above mean multi-return.
 
 **Two returns a shot.** Both blocks of a packet hold the same firing, at the same block azimuth, and the head moves on by one step from packet to packet.
-- A shot with one return is sent as two equal blocks, or with one block empty. In four captures indoors, 0.007 to 0.12 % of the shots that came back had two different returns.
+- A shot with one return is sent as two equal blocks, or with one block empty. How many shots have two different returns depends on the scene, since edges give them. Of the shots that came back: 0.007 % in three 5 s captures of a room, 0.45 % over a 7 minute walk round a cylinder indoors (0.36 % in its middle half second, 2.2 % in its busiest).
 - When the first block's return is itself the strongest, the second block holds the second strongest. The packet does not say so.
 - The decoder gives a shot's one return once, and two different returns as two points with the scanner's name for each and their order along the beam (`Point::echo`, `echo.rs`).
 
