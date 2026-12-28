@@ -10,15 +10,18 @@
 //! correction is on by default.
 
 use crate::calib::{AngleCorrection, CHANNELS, Firetimes};
+use crate::echo::Echo;
 use crate::packet::{Packet, PacketError};
 use crate::{Frame, ImuSample, Point};
 
 /// Angle units of the SDK: 1/25600 of a degree.
 const FINE: i32 = 25_600;
 const CIRCLE: i32 = 36_000 * 256;
-const RETURN_MODE_MULTI: u8 = 0x39;
 const BLOCK_NS_OFFSET1: i64 = -1_888_000;
 const BLOCK_NS_OFFSET2: i64 = -111_000;
+/// An IMU value that held for longer than this (s) is not split into samples: that is a step of
+/// the scanner's clock or a hole in the stream, not a run of equal readings.
+const IMU_FILL_LIMIT: f64 = 1.0;
 /// The optical centre with the head at azimuth 0 (m): 13.67 mm towards the
 /// connector, 7.6 mm aside and 12.74 mm up from the axis origin (JT128 manual,
 /// Figure 5; the SDK's `Udp1_4Parser` constructor).
@@ -101,6 +104,10 @@ pub struct DecoderStats {
     /// [`DecoderStats::block_period_us`].
     pub interval_us: u64,
     pub interval_blocks: u64,
+    /// Decoded packets that carry two returns a shot, and the shots in them whose two returns
+    /// differ. The rest of their shots had one return or none.
+    pub two_return_packets: u64,
+    pub split_shots: u64,
 }
 
 impl DecoderStats {
@@ -155,6 +162,11 @@ impl ChannelCalib {
     }
 }
 
+/// Firings in a packet: its blocks, or half of them where two blocks hold one firing.
+fn firings(p: &Packet<'_>) -> usize {
+    p.block_num / if p.two_returns() { 2 } else { 1 }
+}
+
 pub struct Decoder {
     cfg: DecoderConfig,
     channels: Vec<ChannelCalib>,
@@ -174,6 +186,10 @@ pub struct Decoder {
     /// its own, and throughout with `sdk_block_spacing`.
     block_ns: f64,
     imu_last: Option<(f64, [i16; 6], ImuSample)>,
+    /// The last packet's sequence number and first-block azimuth, whatever became of it.
+    last_head: Option<(Option<u32>, i32)>,
+    /// The frame in progress holds one packet, and nothing yet showed that the head turned.
+    unproven: bool,
     pub stats: DecoderStats,
 }
 
@@ -220,6 +236,8 @@ impl Decoder {
             last_timed: None,
             block_ns: -BLOCK_NS_OFFSET2 as f64,
             imu_last: None,
+            last_head: None,
+            unproven: false,
             stats: DecoderStats::default(),
         }
     }
@@ -239,16 +257,18 @@ impl Decoder {
             self.push_imu(t_pkt_us as f64 * 1e-6, raw, out);
         }
 
-        // While the motor spins up from standby, the blocks don't advance (both
-        // read 0 on the captured unit, with one transitional packet at each
-        // end). Those points have no valid geometry. A real block step is
+        // While the motor spins up from standby, the head angle doesn't advance (it reads 0 on
+        // the captured unit, with one transitional packet at each end, and the speed field
+        // already gives the full speed). Those points have no valid geometry. A real step is
         // 0.4° at 10 Hz and 0.8° at 20 Hz, so anything beyond 5° either way is rejected.
-        let step = (i32::from(p.azimuth(1.min(p.block_num - 1))) - i32::from(p.azimuth(0)))
-            .rem_euclid(36_000);
-        if p.block_num >= 2 && !(1..=500).contains(&step) && !(35_500..36_000).contains(&step) {
+        let step = self.head_step(&p);
+        if step.is_some_and(|s| !(1..=500).contains(&s) && !(35_500..36_000).contains(&s)) {
             self.stats.spinup_packets += 1;
             // A wake. The frame in progress, if any, ended at the standby, and
             // frame splitting starts over as at the start of a stream.
+            if std::mem::take(&mut self.unproven) {
+                self.frame.clear();
+            }
             self.finish_frame(out);
             self.last_azimuth = None;
             self.last_last_azimuth = None;
@@ -273,12 +293,7 @@ impl Decoder {
         // the frame length.
         self.stats.speed_sum += u64::from(p.motor_speed_raw());
         self.stats.speed_packets += 1;
-        let firings = (p.block_num
-            / if p.return_mode() < RETURN_MODE_MULTI {
-                1
-            } else {
-                2
-            }) as u64;
+        let firings = firings(&p) as u64;
         if let (Some((seq, t)), Some(now)) = (self.last_timed, p.sequence()) {
             let dt = t_pkt_us - t;
             if now == seq.wrapping_add(1) && (1..2_000).contains(&dt) {
@@ -302,8 +317,26 @@ impl Decoder {
             self.last_last_azimuth = self.last_azimuth;
             self.last_azimuth = Some(az);
         }
+        self.unproven = step.is_none() && self.frame.is_empty();
         self.add_points(&p, t_pkt_us);
         Ok(())
+    }
+
+    /// How far the head turned over one firing (0.01°, 0 to 35,999), or `None` where the stream
+    /// can't say. With one return a shot, the packet's two blocks are two firings and give it.
+    /// With two returns both blocks are the same firing, at the same angle by design, so it is
+    /// the step from the packet before. After a hole in the stream only an angle that has not
+    /// moved at all counts, as a head standing still.
+    fn head_step(&mut self, p: &Packet<'_>) -> Option<i32> {
+        let az = i32::from(p.azimuth(0));
+        let before = self.last_head.replace((p.sequence(), az));
+        if !p.two_returns() {
+            return (p.block_num >= 2).then(|| (i32::from(p.azimuth(1)) - az).rem_euclid(36_000));
+        }
+        let (seq, last) = before?;
+        let step = (az - last).rem_euclid(36_000);
+        let follows = matches!((seq, p.sequence()), (Some(a), Some(b)) if b == a.wrapping_add(1));
+        (follows || step == 0).then_some(step)
     }
 
     /// Emits the frame in progress, if any, e.g. at the end of a capture.
@@ -312,58 +345,88 @@ impl Decoder {
     }
 
     fn add_points(&mut self, p: &Packet<'_>, t_pkt_us: i64) {
-        let k = if p.return_mode() < RETURN_MODE_MULTI {
-            1
-        } else {
-            2
-        };
-        let sign = if self.rotation_flag > 0 { 1.0 } else { -1.0 };
-        let speed = f64::from(p.motor_speed_raw()) * 0.1;
-        for b in 0..p.block_num {
-            let block_offset = BLOCK_NS_OFFSET1
-                - (self.block_ns * ((p.block_num - b - 1) / k) as f64).round() as i64;
-            let raw_az = i32::from(p.azimuth(b)) * 256;
+        let two = p.two_returns();
+        let names = p.return_names();
+        let firings = firings(p);
+        self.stats.two_return_packets += u64::from(two);
+        for f in 0..firings {
+            let block_offset =
+                BLOCK_NS_OFFSET1 - (self.block_ns * (firings - 1 - f) as f64).round() as i64;
             for ch in 0..p.laser_num.min(CHANNELS) {
-                let (dist, refl) = p.channel(b, ch);
-                if dist == 0 {
-                    continue;
-                }
-                let c = &self.channels[ch];
-                let distance = f32::from(dist) * p.dist_unit;
-                let mut azimuth = raw_az;
-                if self.have_firetimes && self.cfg.firetime_azimuth_correction {
-                    let corr_deg = f64::from(c.firetime_ns) * speed * 6e-9;
-                    azimuth += (sign * f64::from(double_to_int(corr_deg * f64::from(FINE)))) as i32;
-                }
-                // The SDK applies the optical centre to the channel's own angles,
-                // so it turns with the head.
-                let (offset, (sin_el, cos_el), distance) =
-                    if self.cfg.optical_centre && f64::from(distance) > 0.09 {
-                        c.to_axis_origin(distance)
-                    } else {
-                        (c.azimuth, (c.sin_el, c.cos_el), distance)
-                    };
-                azimuth = circle_revise(azimuth + offset);
-                let (sin_az, cos_az) = sin_cos(azimuth);
-                let xy = distance * cos_el;
                 let t_ns = t_pkt_us * 1000
                     + if self.have_firetimes {
-                        block_offset + i64::from(c.firetime_ns)
+                        block_offset + i64::from(self.channels[ch].firetime_ns)
                     } else {
                         0
                     };
-                let point = Point {
-                    x: xy * sin_az,
-                    y: xy * cos_az,
-                    z: distance * sin_el,
-                    intensity: f32::from(refl),
-                    dt_ms: 0.0,
-                    range: distance,
-                    confidence: p.confidence(b, ch).unwrap_or(0),
-                    channel: ch as u8,
-                };
-                self.frame.push((t_ns, point));
+                if !two {
+                    if p.channel(f, ch).0 != 0 {
+                        let echo = Echo {
+                            name: names[0],
+                            ..Echo::default()
+                        };
+                        let point = self.point(p, f, ch, echo);
+                        self.frame.push((t_ns, point));
+                    }
+                    continue;
+                }
+                // One firing in two blocks. Equal distances are one return sent twice (the
+                // confidence byte can still differ); the first block's is kept.
+                let (a, b) = (2 * f, 2 * f + 1);
+                let (da, db) = (p.channel(a, ch).0, p.channel(b, ch).0);
+                let split = da != 0 && db != 0 && da != db;
+                self.stats.split_shots += u64::from(split);
+                for (block, name, here, there) in [(a, names[0], da, db), (b, names[1], db, da)] {
+                    if here == 0 || (block == b && here == there) {
+                        continue;
+                    }
+                    let echo = Echo {
+                        name,
+                        second_block: block == b,
+                        farther: split && here > there,
+                        split,
+                    };
+                    let point = self.point(p, block, ch, echo);
+                    self.frame.push((t_ns, point));
+                }
             }
+        }
+    }
+
+    /// The return of channel `ch` in block `b`, placed from the axis origin; its time is left 0.
+    fn point(&self, p: &Packet<'_>, b: usize, ch: usize, echo: Echo) -> Point {
+        let sign = if self.rotation_flag > 0 { 1.0 } else { -1.0 };
+        let speed = f64::from(p.motor_speed_raw()) * 0.1;
+        let (dist, refl) = p.channel(b, ch);
+        let c = &self.channels[ch];
+        // The scanner's own reading, from the optical centre.
+        let reading = f32::from(dist) * p.dist_unit;
+        let mut azimuth = i32::from(p.azimuth(b)) * 256;
+        if self.have_firetimes && self.cfg.firetime_azimuth_correction {
+            let corr_deg = f64::from(c.firetime_ns) * speed * 6e-9;
+            azimuth += (sign * f64::from(double_to_int(corr_deg * f64::from(FINE)))) as i32;
+        }
+        // The SDK applies the optical centre to the channel's own angles,
+        // so it turns with the head. From here on the length counts from the axis origin.
+        let (offset, (sin_el, cos_el), distance) =
+            if self.cfg.optical_centre && f64::from(reading) > 0.09 {
+                c.to_axis_origin(reading)
+            } else {
+                (c.azimuth, (c.sin_el, c.cos_el), reading)
+            };
+        azimuth = circle_revise(azimuth + offset);
+        let (sin_az, cos_az) = sin_cos(azimuth);
+        let xy = distance * cos_el;
+        Point {
+            x: xy * sin_az,
+            y: xy * cos_az,
+            z: distance * sin_el,
+            intensity: f32::from(refl),
+            dt_ms: 0.0,
+            range: distance,
+            confidence: p.confidence(b, ch).unwrap_or(0),
+            channel: ch as u8,
+            echo,
         }
     }
 
@@ -425,7 +488,7 @@ impl Decoder {
     /// the counter field is always 0, so a sample is a change in the six raw
     /// values, stamped with the packet that first carries it. A value that
     /// persists for about k periods was k identical samples; the extras are
-    /// re-emitted one period apart.
+    /// re-emitted one period apart, up to [`IMU_FILL_LIMIT`].
     fn push_imu(&mut self, t: f64, raw: crate::packet::RawImu, out: &mut Vec<Event>) {
         let values = [
             raw.accel[0],
@@ -439,7 +502,11 @@ impl Decoder {
             if *prev_values == values {
                 return;
             }
-            let periods = ((t - t_prev) / self.cfg.imu_period).round() as i64;
+            let periods = if t - t_prev <= IMU_FILL_LIMIT {
+                ((t - t_prev) / self.cfg.imu_period).round() as i64
+            } else {
+                1
+            };
             for j in 1..periods {
                 let mut s = *prev_sample;
                 s.t = t_prev + j as f64 * self.cfg.imu_period;
@@ -636,5 +703,193 @@ mod tests {
         let v = [0, 1, 2].map(|k| [3.0 * ce * sa, 3.0 * ce * ca, 3.0 * se][k] + OPTICAL_CENTRE[k]);
         let (sh, ch) = 120f32.to_radians().sin_cos();
         assert_at(&p, [v[0] * ch + v[1] * sh, v[1] * ch - v[0] * sh, v[2]]);
+    }
+
+    /// A two-return packet: both blocks at `azimuth`, holding one firing. `shots` are the two
+    /// blocks' distances (4 mm) by channel.
+    fn doubled(
+        mode: u8,
+        azimuth: u16,
+        seq: u32,
+        t_us: u32,
+        shots: &[(usize, u16, u16)],
+    ) -> Vec<u8> {
+        let block = 2 + CHANNELS * 3;
+        let tail = 12 + 2 * block + 4;
+        let mut b = spinning(azimuth, 0, 600, seq, t_us);
+        b[tail + 12] = mode;
+        for (k, o) in [(0, 14), (1, 14 + block)] {
+            b[o..o + CHANNELS * 3].fill(0);
+            for &(ch, first, second) in shots {
+                let d = [first, second][k];
+                b[o + 3 * ch..o + 3 * ch + 2].copy_from_slice(&d.to_le_bytes());
+            }
+        }
+        b
+    }
+
+    fn frames(out: &[Event]) -> Vec<&Frame> {
+        out.iter()
+            .filter_map(|e| match e {
+                Event::Frame(f) => Some(f),
+                Event::Imu(_) => None,
+            })
+            .collect()
+    }
+
+    /// Two returns a shot: the head angle is the same in both blocks, and 0.4° on in the next
+    /// packet. Every packet counts, a frame is one turn, and both blocks have one time.
+    #[test]
+    fn two_returns_make_turns() {
+        let mut dec = Decoder::new(&straight(), None, DecoderConfig::default());
+        let mut out = Vec::new();
+        for k in 0..2_800u32 {
+            let b = doubled(0x3C, (k * 40 % 36_000) as u16, k, k * 111, &[(0, 500, 750)]);
+            dec.push(&b, &mut out).unwrap();
+        }
+        assert_eq!(dec.stats.spinup_packets, 0);
+        assert_eq!(dec.stats.wake_packets, 0);
+        assert_eq!(dec.stats.two_return_packets, 2_800);
+        assert_eq!(dec.stats.split_shots, 2_800);
+        let frames = frames(&out);
+        assert!(frames.len() >= 3, "{} frames", frames.len());
+        for f in &frames[1..3] {
+            assert_eq!(f.points.len(), 1_800);
+            for two in f.points.chunks(2) {
+                assert_eq!(two[0].dt_ms, two[1].dt_ms);
+            }
+        }
+        assert!((frames[2].t0 - frames[1].t0 - 0.0999).abs() < 1e-6);
+        assert!((dec.stats.block_period_us().unwrap() - 111.0).abs() < 1e-9);
+    }
+
+    /// Each return keeps the scanner's name for it and its place along the beam; a shot with one
+    /// return gives one point, whichever way the packet says it, and answers to every name.
+    #[test]
+    fn two_returns_keep_their_names() {
+        use crate::echo::ReturnName::{First, Last, Strongest};
+        // The distance as the packet had it, in 4 mm.
+        let counts = |p: &Point| (p.range * 250.0).round() as u16;
+        let shots = [
+            (0, 500, 750), // two returns, the nearer in the first block
+            (1, 750, 500), // the nearer in the second
+            (2, 600, 600), // one return, sent twice
+            (3, 0, 700),   // one return, first block empty
+            (4, 700, 0),   // one return, second block empty
+            (5, 0, 0),     // none
+        ];
+        for (mode, a, b) in [
+            (0x39, Last, Strongest),
+            (0x3B, Last, First),
+            (0x3C, First, Strongest),
+        ] {
+            let mut dec = Decoder::new(
+                &straight(),
+                None,
+                DecoderConfig {
+                    optical_centre: false,
+                    ..DecoderConfig::default()
+                },
+            );
+            let mut out = Vec::new();
+            for k in 0..2u32 {
+                let p = doubled(mode, 1_000 + 40 * k as u16, k, k * 111, &shots);
+                dec.push(&p, &mut out).unwrap();
+            }
+            dec.flush(&mut out);
+            let f = frames(&out)[0];
+            assert_eq!(f.points.len(), 2 * 7);
+            let got: Vec<_> = f.points[..7]
+                .iter()
+                .map(|p| {
+                    let e = p.echo;
+                    (p.channel, counts(p), e.name, e.number(), e.of())
+                })
+                .collect();
+            assert_eq!(
+                got,
+                [
+                    (0, 500, a, 1, 2),
+                    (0, 750, b, 2, 2),
+                    (1, 750, a, 2, 2),
+                    (1, 500, b, 1, 2),
+                    (2, 600, a, 1, 1),
+                    (3, 700, b, 1, 1),
+                    (4, 700, a, 1, 1),
+                ]
+            );
+            // One of each shot, whichever return is asked for.
+            for pick in [None, Some(a), Some(b)] {
+                let chosen: Vec<_> = f.points[..7]
+                    .iter()
+                    .filter(|p| p.echo.is(pick))
+                    .map(|p| (p.channel, counts(p)))
+                    .collect();
+                let (r0, r1) = if pick == Some(b) {
+                    (750, 500)
+                } else {
+                    (500, 750)
+                };
+                assert_eq!(chosen, [(0, r0), (1, r1), (2, 600), (3, 700), (4, 700)]);
+            }
+        }
+    }
+
+    /// A motor start in a two-return stream: the head reads one angle, packet after packet. The
+    /// first such packet can't be told from a turning one, and is dropped with the second.
+    #[test]
+    fn two_returns_and_a_motor_start() {
+        let shots = &[(0, 500, 500)];
+        let mut dec = Decoder::new(&straight(), None, DecoderConfig::default());
+        let mut out = Vec::new();
+        for k in 0..60u32 {
+            dec.push(&doubled(0x3C, 0, k, k * 111, shots), &mut out)
+                .unwrap();
+        }
+        assert_eq!(dec.stats.spinup_packets, 59);
+        dec.flush(&mut out);
+        assert!(frames(&out).is_empty(), "{} frames", frames(&out).len());
+        // It turns: held for WAKE_HOLD, then turns of points.
+        for k in 60..8_600u32 {
+            let az = (k * 40 % 36_000) as u16;
+            dec.push(&doubled(0x3C, az, k, k * 111, shots), &mut out)
+                .unwrap();
+        }
+        assert!(dec.stats.wake_packets > 1_000);
+        let after = frames(&out);
+        assert!(after.len() >= 3);
+        assert_eq!(after[1].points.len(), 900);
+        // A hole in the stream is not a motor start.
+        let held = dec.stats.spinup_packets;
+        for k in 8_950..8_960u32 {
+            let az = (k * 40 % 36_000) as u16;
+            dec.push(&doubled(0x3C, az, k, k * 111, shots), &mut out)
+                .unwrap();
+        }
+        assert_eq!(dec.stats.spinup_packets, held);
+    }
+
+    /// A step of years in the scanner's clock must not be filled with IMU samples.
+    #[test]
+    fn a_clock_step_is_not_filled_with_imu_samples() {
+        let raw = |v: i16| crate::packet::RawImu {
+            temperature: 0,
+            accel_scale: 1,
+            gyro_scale: 1,
+            counter: 0,
+            accel: [v; 3],
+            gyro: [0; 3],
+        };
+        let mut dec = Decoder::new(&straight(), None, DecoderConfig::default());
+        let mut out = Vec::new();
+        dec.push_imu(100.0, raw(1), &mut out);
+        dec.push_imu(100.02, raw(2), &mut out);
+        assert_eq!(
+            out.len(),
+            5,
+            "a value held for four periods is four samples"
+        );
+        dec.push_imu(100_000.0, raw(3), &mut out);
+        assert_eq!(out.len(), 6);
     }
 }

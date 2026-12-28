@@ -123,12 +123,17 @@ packet_size = 12 + B*(2 + L*unit_size) + 4 + [17] + 26 + [4] + [22] + 4 + [32]
 | `0x36` | fourth |
 | `0x37` | strongest |
 | `0x38` | last |
-| `0x39` | dual |
-| `0x3B` | first + last |
-| `0x3C` | strongest + first |
+| `0x39` | two returns: the first block the last, the second the strongest |
+| `0x3B` | two returns: the first block the last, the second the first |
+| `0x3C` | two returns: the first block the first, the second the strongest |
 | `0x3D` | triple |
 
 Codes `0x39` and above mean multi-return.
+
+**Two returns a shot.** Both blocks of a packet hold the same firing, at the same block azimuth, and the head moves on by one step from packet to packet.
+- A shot with one return is sent as two equal blocks, or with one block empty. In four captures indoors, 0.007 to 0.12 % of the shots that came back had two different returns.
+- When the first block's return is itself the strongest, the second block holds the second strongest. The packet does not say so.
+- The decoder gives a shot's one return once, and two different returns as two points with the scanner's name for each and their order along the beam (`Point::echo`, `echo.rs`).
 
 ## 4. Time
 
@@ -166,7 +171,7 @@ Source: `udp1_4_parser.h`, `ComputeXYZI`, constants `OTHER_BLOCK_NS_OFFSET{1,2}`
 ## 5. Geometry [SDK]
 
 ```
-d   = raw_dist * dist_unit_mm / 1000                               // m; drop raw_dist == 0
+d   = raw_dist * dist_unit_mm / 1000                               // m, from the optical centre; drop raw_dist == 0
 az  = raw_az/100 + az_corr[ch] + s * firetime_ns[ch] * (motor_raw*0.1) * 6e-9   // deg
 el  = el_corr[ch]                                                   // deg
 x = d*cos(el)*sin(az);  y = d*cos(el)*cos(az);  z = d*sin(el)
@@ -186,6 +191,7 @@ On the housing (JT128 user manual, §1.3): azimuth 0, and so +Y, points toward t
 - Computes `p = d*u(az_corr, el_corr) + c` from the channel's own angles, with `c = (−0.0076, 0.01367, 0.01274)` m: the optical centre with the head at azimuth 0 (JT128 manual, Figure 5). It then takes `d = |p|` and truncates the angles of `p` to 1/25600° (`GeneralParser::GetDistanceCorrection`). The head's azimuth is added after, so the centre turns with the head. Each point moves by |c| = 2.0 cm.
 - The JT128 constructor sets `c` in `udp1_4_parser.h`.
 - Off, a point is measured from the optical centre, which circles the axis 15.6 mm out and 12.74 mm above the origin. On, it is measured from the origin of the manual's frame (§1.3–1.4), on the axis 47.84 mm above the base.
+- **Two lengths go by "range".** The scanner's reading, `d` above, counts along the beam from the optical centre. `|p|`, which `Point::range`, the rays and everything after them carry, counts from the axis origin and is 12.6 to 19.7 mm longer, by laser, at every distance. Say which one a figure is.
 - The SDK takes those angles with `atan2f` and `asinf`, whose last bit belongs to the C library. Between glibc 2.35 and macOS, about 1% of the truncated angles land a step (1/25600°) apart. The decoder takes them in double and rounds to float, which is correctly rounded on every platform and matches the SDK on glibc 2.43 bit for bit (`fixtures/README.md`).
 - Decoding costs 26.6 ns a point with it on, against 9.3 off (Apple M4, `room-2.pcap`): 2.9% of one core at the JT128's point rate.
 
@@ -287,7 +293,7 @@ The two files come from different places:
 ## 9. Left to the Rust decoder
 
 - **CRCs.** Neither CRC field is ever checked by the SDK, and the polynomial is unconfirmed. **[verify]**
-- **Multi-return.** FAST-LIO expects one return per beam. Either set the sensor to single return or filter by echo.
+- **Multi-return.** FAST-LIO expects one return per beam. `lio::Estimator` gives it one return of each shot (`set_path_return`, `lio --path-return`), by default the one the mode names first, whose name always holds. The rays keep both.
 - **Noise filtering.** Optionally drop points using the dirty and noise levels (§3).
 
 ## 10. Checklist for the first capture
@@ -332,7 +338,7 @@ A 104 s indoor capture. The first 6.8 s are stationary; the rest is handheld.
 - **The operator is in view.** From about 0.3 s in, about 25% of beams return nothing and a further quarter of the returns fall within 0.5 m. Those points move with the sensor, so `blind` must be about 1 m for handheld use.
 
 **Decoder rules that follow:**
-- **Spin-up packets.** Drop packets whose two block azimuths don't advance by about 0.4°. The first 66 packets after wake (~15 ms) report azimuth 0 for both blocks while the motor spins up.
+- **Spin-up packets.** Drop packets across which the head doesn't advance by about 0.4° a firing. The first 66 packets after wake (~15 ms) report azimuth 0 for both blocks while the motor spins up. With one return a shot the packet's two blocks show the step. With two returns both blocks are one firing and always equal, so the step is taken from the packet before: a stream's very first packet is held until the next one shows the head turning.
 - **After the wake.** Drop the points of the 0.5 s of packet time after the last spin-up packet, about twice the 0.227 s measured (`DecoderConfig::wake_hold`, `lio --wake-hold`); the IMU samples are kept. A spin-up also ends the frame in progress and starts frame splitting over, so a wake in the middle of a stream does not join frames across the standby. Without this, FAST-LIO's first map holds a ceiling 2 m too high: on `room-2.pcap`, 108,901 points more than 2.3 m above the sensor in the first 5.8 s, against 2 with it.
 - **IMU.** De-duplicate and stamp as described in §7.
 - **Blind distance.** Set it to about 0.5 m, so returns from the mount and the operator are dropped.

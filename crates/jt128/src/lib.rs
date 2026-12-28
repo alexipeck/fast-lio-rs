@@ -6,11 +6,13 @@
 
 pub mod calib;
 pub mod decoder;
+pub mod echo;
 pub mod packet;
 pub mod pcap;
 
 pub use calib::{AngleCorrection, Firetimes};
 pub use decoder::{Decoder, DecoderConfig, DecoderStats, Event};
+pub use echo::{Echo, ReturnName};
 
 /// One IMU reading, with gyro already converted to rad/s.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -32,7 +34,10 @@ pub struct Point {
     pub intensity: f32,
     /// Time since [`Frame::t0`], milliseconds. FAST-LIO keeps this in the PCL `curvature` field.
     pub dt_ms: f32,
-    /// Measured range, metres.
+    /// Metres from the axis origin, the point of the spin axis the positions are counted from:
+    /// the length of (x, y, z). It is not the scanner's own reading, which counts from the
+    /// optical centre and is 12.6 to 19.7 mm shorter, by laser. (With
+    /// [`DecoderConfig::optical_centre`] off, and at 0.09 m and nearer, it is the reading.)
     pub range: f32,
     /// The JT128's confidence byte (manual J01 §3.1; the SDK's weight factor): bits 7–6 the
     /// cover lens's contamination level, bits 5–0 the discrete-noise level. 0 when the packets
@@ -41,6 +46,8 @@ pub struct Point {
     /// The laser (0–127, the angle file's channel − 1): with its elevation, the return's row in the
     /// sweep's range image (the `incidence` crate's neighbours).
     pub channel: u8,
+    /// Which of its shot's returns this is. Always the only one in a single-return recording.
+    pub echo: Echo,
 }
 
 impl Point {

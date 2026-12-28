@@ -41,7 +41,7 @@ This is for anyone, person or model, connecting `lio` to another program. It cov
 |---|---|
 | Protocol | Hesai UDP 1.4, JT128 (status-info version ≥ 137). Other packets on the port, such as fault messages, are skipped |
 | Spin rate | 600 RPM (10 frames a second), tested. 1,200 RPM (20 frames a second) is handled the same way and not yet run on a capture: a frame is one turn wherever the azimuth passes the start, the firing-delay correction uses each packet's motor speed, and FAST-LIO measures the frame length. The time between firing blocks is derived from the packets' own times (Hesai's SDK assumes 111 µs at any rate); `lio` prints it with the spin rate |
-| Returns | Single return (strongest), as recorded. Dual return is decoded but untested: each echo would become its own point |
+| Returns | One or two a shot. With two, each different return is its own ray, and FAST-LIO gets one return of each shot: the one the return mode names first, or `--path-return`. The ray stream (§5.2) does not say which return a ray is; embedded, `Ray::echo` does |
 | IMU | Must be on in the packets (status flag `0x02`). FAST-LIO cannot run without it |
 | Destination | Any address and port that `--bind` covers. The default is `0.0.0.0:2368`, which is also the sensor's usual destination port |
 
@@ -53,7 +53,7 @@ This is for anyone, person or model, connecting `lio` to another program. It cov
 - FAST-LIO averages the IMU over the first frames, about 0.2 s, to find gravity and the gyro bias.
 - Motion during that time corrupts the bias for the whole run.
 
-**Keep the sensor's clock steady.** If time goes backwards in the stream (a clock step, or PTP locking mid-run), FAST-LIO drops its buffers, as the C++ does. Set up time sync before starting `lio`.
+**Keep the sensor's clock steady.** If time goes backwards in the stream (a clock step, or PTP locking mid-run), FAST-LIO drops its buffers, as the C++ does. The frames lost that way are counted (`Estimator::lost_frames`, and a warning at the end of `lio`). Set up time sync before starting `lio`.
 
 ### 3.2 The angle-correction file (`--angles`)
 
@@ -124,9 +124,10 @@ All rays and the path are in one world frame per run.
 | `t` | f64 | The point's time, in seconds, on the sensor clock |
 | `origin` | f32 ×3 | The LiDAR's position in the world frame at `t`, in metres: its axis origin, on the rotation axis 47.84 mm above the base |
 | `direction` | f32 ×3 | The unit beam direction in the world frame |
-| `range` | f32 | The measured range, in metres, from that origin (from the optical centre with `--optical-centre 0`). The point is at `origin + range · direction` |
+| `range` | f32 | The measured range, in metres, from that origin (from the optical centre with `--optical-centre 0`). The scanner's own reading counts from the optical centre and is 12.6 to 19.7 mm shorter, by laser. The point is at `origin + range · direction` |
 | `intensity` | f32 | Hesai's reflectivity, 0–255 |
 | `channel` | u8 | The laser that made the return, 0–127 (the angle file's channel less 1). Embedded only (§6.2): the binary stream (§5.2) does not carry it |
+| `echo` | u8 | Which of its shot's returns this is (`jt128::Echo::from_byte`): the scanner's name for it, and its order along the beam. A single-return recording can ignore it. Embedded only, as `channel` |
 
 **How the pose at `t` is found:**
 - Each point's pose comes from the frame's IMU timeline, interpolated at the point's own time as FAST-LIO's motion compensation does it.
@@ -379,6 +380,8 @@ docker run --rm --network host -v /etc/lio:/cal:ro -v /run/lio:/out fast-lio-rs 
 | `--filter-size-surf`, `--filter-size-map` | 0.25 m | Voxel sizes. 0.5 m doubles walls indoors |
 | `--extrinsic-r`, `--extrinsic-t` | identity, 0 | The LiDAR's rotation (row-major) and position in the IMU frame |
 | `--extrinsic-est` | off | Estimates the extrinsic online and prints the result at the end. Use it to check a new mounting, such as an external IMU |
+| `--path-return <name>` | the mode's first-named | `first`, `strongest` or `last`: the return FAST-LIO gets, in a recording with two a shot |
+| `--first-pose-time <0\|1>` | 0 | 1: every point is moved by the pose of its own time (`DEVIATIONS.md`, opt-in) |
 | `--threads`, `--cpus`, `--pin` | fast cores | Below |
 
 ### CPUs

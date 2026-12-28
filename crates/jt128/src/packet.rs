@@ -3,6 +3,8 @@
 
 use std::fmt;
 
+use crate::echo::ReturnName;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum PacketError {
     NotPointCloud,
@@ -46,6 +48,8 @@ const FLAG_SIGNATURE: u8 = 0x08;
 /// names bit 5 the confidence byte; the SDK calls them confidence and weight factor.
 const FLAG_UNIT_BIT4: u8 = 0x10;
 const FLAG_CONFIDENCE: u8 = 0x20;
+/// Return modes from here on send several returns a shot.
+const RETURN_MODE_MULTI: u8 = 0x39;
 
 /// Raw IMU fields from the packet trailer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,7 +155,8 @@ impl<'a> Packet<'a> {
         le16(self.data, self.block_start(block))
     }
 
-    /// Raw distance count and reflectivity of one channel.
+    /// Raw distance count and reflectivity of one channel. The distance is the scanner's own
+    /// reading: along the beam from the optical centre, not from the axis origin.
     pub fn channel(&self, block: usize, channel: usize) -> (u16, u8) {
         let o = self.block_start(block) + 2 + channel * self.unit_size;
         (le16(self.data, o), self.data[o + 2])
@@ -172,6 +177,26 @@ impl<'a> Packet<'a> {
 
     pub fn return_mode(&self) -> u8 {
         self.data[self.tail + 12]
+    }
+
+    /// Whether both blocks hold one firing, a return each. The SDK's rule.
+    pub fn two_returns(&self) -> bool {
+        self.return_mode() >= RETURN_MODE_MULTI && self.block_num >= 2
+    }
+
+    /// The scanner's names for the returns in the first and the second block. With one return a
+    /// shot they are the same.
+    pub fn return_names(&self) -> [ReturnName; 2] {
+        use ReturnName::{First, Last, Strongest, Unnamed};
+        match self.return_mode() {
+            0x33 => [First; 2],
+            0x37 => [Strongest; 2],
+            0x38 => [Last; 2],
+            0x39 => [Last, Strongest],
+            0x3B => [Last, First],
+            0x3C => [First, Strongest],
+            _ => [Unnamed; 2],
+        }
     }
 
     /// Motor speed field; 0.1 RPM per unit on the JT128.
