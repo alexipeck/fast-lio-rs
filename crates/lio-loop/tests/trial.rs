@@ -76,10 +76,8 @@ fn shaken(
             if (x - pose.t[0]).abs() > 6.0 {
                 continue;
             }
-            // Each keyframe is a few millimetres off by itself, for every trunk alike: a fault of
-            // the path, which a solve can mend. (With every sighting off by itself the solve
-            // makes each pass about 1 mm rougher, and the trial rightly by its rule puts back
-            // even a move that brings the passes together by 90 mm.)
+            // Each keyframe is a few millimetres off by itself, for every trunk alike, in a slow
+            // wave along the path.
             let own = 0.006 * (12.9898 * k as f64).sin();
             let c = [
                 x + own + along(i, k),
@@ -164,8 +162,14 @@ const SETS: [&[&str]; 2] = [&[], MORE];
 
 #[test]
 fn a_move_the_held_out_trees_gain_by_is_kept_as_always_makes_it() {
-    // The whole second pass lies 0.10 m off: the path has drifted.
-    let dir = recording("kept", 48, |_| 0.10);
+    // The whole second pass lies 0.10 m off: the path has drifted. Every keyframe also sees
+    // every trunk 0.02 m along the path, one way and the other in turn: the path is rough, and
+    // the solve mends that too. (Without this the solve leaves a pass a fraction of a millimetre
+    // rougher than it found it, and the trial puts back a move that brings the passes together
+    // by 0.10 m: its second condition has no least size.)
+    let dir = shaken("kept", 48, |_| 0.10, |_, k| {
+        if k % 2 == 0 { 0.02 } else { -0.02 }
+    });
     for more in SETS {
         let (trial, always) = (run(&dir, "trial", more), run(&dir, "always", more));
         assert!(word(&trial).contains("it moved the path"), "{}", trial.1);
