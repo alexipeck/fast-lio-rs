@@ -536,3 +536,120 @@ fn the_spread_weight_weights_and_still_tracks() {
     assert!(mean > 0.3 && mean < 1.0, "mean weight {mean:.3}");
     assert!(worst_end_pose(&outs) < 0.03);
 }
+
+/// How far two walks of the room part at their worst (m).
+fn worst_apart(a: &[FrameOutput], b: &[FrameOutput]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x.state.pos - y.state.pos).norm())
+        .fold(0.0, f64::max)
+}
+
+#[test]
+fn the_weight_scope_narrows_the_incidence_weight() {
+    use lio_core::scope::WeightScope;
+    let (plain, _) = walk(room_config(), false);
+    let weighted = |scope: WeightScope| {
+        let mut cfg = room_config();
+        cfg.incidence_weight = 2.0;
+        cfg.incidence_scope = scope;
+        walk(cfg, false).0
+    };
+    let whole = weighted(WeightScope::default());
+    assert!(worst_apart(&plain, &whole) > 1e-6, "the weight moved nothing");
+    // A scope that takes every match in is the weight itself, one that takes none in is FAST-LIO:
+    // both to rounding, as the scoped rows are multiplied in another order.
+    let all_in = weighted(WeightScope {
+        within_range: Some(1e9),
+        ..WeightScope::default()
+    });
+    assert!(worst_apart(&whole, &all_in) < 1e-6);
+    let none_in = weighted(WeightScope {
+        beyond_range: Some(1e9),
+        ..WeightScope::default()
+    });
+    assert!(worst_apart(&plain, &none_in) < 1e-6);
+    // Each narrower form is a path of its own, still on the true one, and the same made twice.
+    let forms = [
+        WeightScope {
+            level_within_deg: Some(30.0),
+            ..WeightScope::default()
+        },
+        WeightScope {
+            steep_beyond_deg: Some(30.0),
+            ..WeightScope::default()
+        },
+        WeightScope {
+            beyond_range: Some(3.0),
+            ..WeightScope::default()
+        },
+        WeightScope {
+            within_range: Some(3.0),
+            ..WeightScope::default()
+        },
+        WeightScope {
+            same_total: true,
+            ..WeightScope::default()
+        },
+        WeightScope {
+            deal: Some(1),
+            ..WeightScope::default()
+        },
+    ];
+    for scope in forms {
+        let outs = weighted(scope);
+        assert!(worst_apart(&plain, &outs) > 1e-7, "{scope:?} is FAST-LIO");
+        assert!(worst_apart(&whole, &outs) > 1e-7, "{scope:?} is the whole weight");
+        assert!(worst_end_pose(&outs) < 0.03, "{scope:?}");
+        assert_eq!(worst_apart(&outs, &weighted(scope)), 0.0, "{scope:?}");
+    }
+}
+
+#[test]
+fn one_weight_for_every_match_is_its_own_path_and_one_is_fast_lio() {
+    let (plain, _) = walk(room_config(), false);
+    let mut cfg = room_config();
+    cfg.match_weight = 1.0;
+    assert_eq!(worst_apart(&plain, &walk(cfg.clone(), false).0), 0.0);
+    cfg.match_weight = 0.25;
+    let outs = walk(cfg, false).0;
+    assert!(worst_apart(&plain, &outs) > 1e-7);
+    assert!(worst_end_pose(&outs) < 0.03);
+}
+
+#[test]
+fn the_match_log_holds_each_plane_normal() {
+    let mut lio = Lio::new(room_config());
+    lio.match_log = Some(Vec::new());
+    for i in 0..=(FRAMES as f64 * FRAME * IMU_RATE) as usize + 2 {
+        lio.push_imu(imu_sample(i as f64 / IMU_RATE));
+    }
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    for k in 0..FRAMES {
+        let t0 = k as f64 * FRAME;
+        let (raw, _) = scan(t0, &mut rng);
+        lio.push_frame(
+            t0,
+            raw.iter().map(|p| Point {
+                x: p.x,
+                y: p.y,
+                z: p.z,
+                intensity: p.intensity,
+                curvature: (p.dt * 1000.0) as f32,
+            }),
+        );
+        lio.step();
+    }
+    let log = lio.match_log.as_ref().unwrap();
+    let kept: Vec<_> = log
+        .iter()
+        .filter(|r| matches!(r.outcome, lio_core::flat::Outcome::Judged(_)))
+        .collect();
+    assert!(kept.len() > 100);
+    for r in kept {
+        let n = r.normal.map(f64::from);
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        assert!((len - 1.0).abs() < 1e-3, "normal of length {len}");
+    }
+}

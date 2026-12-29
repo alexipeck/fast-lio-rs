@@ -18,6 +18,7 @@ pub mod prior;
 pub mod process;
 pub mod rays;
 pub mod s2;
+pub mod scope;
 pub mod so3;
 pub mod state;
 pub mod voxel;
