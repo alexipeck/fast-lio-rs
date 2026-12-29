@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use jt128::packet::PacketError;
 use jt128::pcap::PcapReader;
-use jt128::{AngleCorrection, Decoder, DecoderConfig, DecoderStats, Event, Firetimes};
+use jt128::{AngleCorrection, Decoder, DecoderConfig, DecoderStats, Event, Firetimes, ReturnName};
 use lio::{Estimator, FrameResult, Processed, RayWriter, lidar_pose, write_pcd};
 use lio_core::lio::{FrameKind, LioConfig};
 
@@ -67,6 +67,9 @@ decoding:
                          optical centre that turns with the head (default 1;
                          0 measures from the optical centre, as Hesai's SDK
                          does by default)
+  --path-return <name>   first, strongest or last: which return of a shot makes the
+                         path, in a recording with two returns a shot (default the
+                         one its return mode names first). --rays keeps both
 
 FAST-LIO settings (defaults: FAST-LIO's Mid-360 configuration, except the
 three JT128 values given here):
@@ -81,6 +84,9 @@ three JT128 values given here):
   --time-offset <s>                  time_offset_lidar_to_imu (default 0)
   --max-iteration <n> --point-filter-num <n> --det-range <m> --cube-side-length <m>
   --gyr-cov <v> --acc-cov <v> --b-gyr-cov <v> --b-acc-cov <v>
+  --first-pose-time <0|1>            1: move every point by the pose of its own time,
+                                     also after a frame that ended early, over open sky
+                                     (default 0: as FAST-LIO)
   --max-frames <n>                   stop after n frames
 
 threads and CPUs:
@@ -125,6 +131,7 @@ struct Args {
     threads: Option<usize>,
     placement: Placement,
     decoder: DecoderConfig,
+    path_return: Option<ReturnName>,
     lio: LioConfig,
 }
 
@@ -219,6 +226,7 @@ fn parse_args_from(built_in: &str, mut it: impl Iterator<Item = String>) -> Resu
         threads: None,
         placement: Placement::default(),
         decoder: DecoderConfig::default(),
+        path_return: None,
         lio: lio::jt128_config(),
     };
     if mode == "replay" {
@@ -250,6 +258,12 @@ fn parse_args_from(built_in: &str, mut it: impl Iterator<Item = String>) -> Resu
             "--max-frames" => a.max_frames = Some(num()? as usize),
             "--wake-hold" => a.decoder.wake_hold = num()?,
             "--optical-centre" => a.decoder.optical_centre = num()? != 0.0,
+            "--path-return" => {
+                a.path_return = Some(ReturnName::parse(&v).ok_or_else(|| {
+                    format!("--path-return {v:?}: expected first, strongest or last")
+                })?);
+            }
+            "--first-pose-time" => a.lio.first_pose_time = num()? != 0.0,
             "--threads" => a.threads = Some((num()? as usize).max(1)),
             "--cpus" => a.placement.process = cpu_option(&v)?,
             "--pin" => a.placement.pin(&v)?,
@@ -639,6 +653,7 @@ fn run(a: Args) -> Result<(), String> {
     .map_err(|e| format!("{}: {e}", a.firetimes))?;
     let mut decoder = Decoder::new(&angles, Some(&firetimes), a.decoder.clone());
     let mut estimator = Estimator::new(a.lio.clone());
+    estimator.set_path_return(a.path_return);
     if let Some(p) = &a.dump_input {
         estimator.dump_input_to(Box::new(BufWriter::new(
             File::create(p).map_err(|e| format!("{p}: {e}"))?,
@@ -712,6 +727,20 @@ fn run(a: Args) -> Result<(), String> {
         "frames: {} (first {}, IMU init {}, map init {}, updated {}, skipped {}); rays: {}",
         outputs.frame_count, c[0], c[1], c[2], c[3], c[4], outputs.rays_total
     );
+    if s.two_return_packets > 0 {
+        eprintln!(
+            "two returns a shot: {} packets; {} shots with two different returns, of which the {} one makes the path",
+            s.two_return_packets,
+            s.split_shots,
+            a.path_return.map_or("first-named", ReturnName::as_str)
+        );
+    }
+    if estimator.lost_frames() > 0 {
+        eprintln!(
+            "warning: {} frames were thrown away because the sensor's clock stepped back",
+            estimator.lost_frames()
+        );
+    }
     let span = outputs.span.map_or(0.0, |(b, e)| e - b);
     let lio_busy = estimator.busy();
     let secs = |d: Duration| d.as_secs_f64();

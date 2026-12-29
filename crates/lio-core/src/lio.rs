@@ -11,7 +11,7 @@ use crate::esekf::{DynShare, Esekf};
 use crate::ikd_tree::{BoxPoint, IkdTree};
 use crate::imu_init::ImuMeasurement;
 use crate::imu_process::{
-    ImuProcess, Integration, MeasureGroup, Timeline, backward_timeline, compensate,
+    ImuProcess, Integration, MeasureGroup, Timeline, backward_timeline, compensate, compensate_each,
 };
 use crate::mat::{Mat3, Vec3};
 use crate::plane::{NUM_MATCH_POINTS, esti_plane};
@@ -63,6 +63,10 @@ pub struct LioConfig {
     /// ray on its matched map plane, cos held at or above cos 85°, so no point is dropped for it);
     /// this is k. 0 (the default) is FAST-LIO, every row alike.
     pub incidence_weight: f64,
+    /// Not FAST-LIO: every point is moved by the pose of its own time, also in a frame whose
+    /// predecessor ended early ([`ImuProcess::set_first_pose_time`]). False (the default) is
+    /// FAST-LIO.
+    pub first_pose_time: bool,
 }
 
 impl Default for LioConfig {
@@ -89,6 +93,7 @@ impl Default for LioConfig {
             imu_substeps: 0,
             imu_midpoint: false,
             incidence_weight: 0.0,
+            first_pose_time: false,
         }
     }
 }
@@ -196,6 +201,7 @@ impl Lio {
             substeps: cfg.imu_substeps,
             midpoint: cfg.imu_midpoint,
         });
+        imu.set_first_pose_time(cfg.first_pose_time);
         Self {
             cfg,
             kf: Esekf::default(),
@@ -581,7 +587,11 @@ impl Lio {
             let end = self.kf.x;
             let poses = backward_timeline(&timeline, &end);
             let mut pts = raw.clone();
-            compensate(&mut pts, &poses, &end);
+            if self.cfg.first_pose_time {
+                compensate_each(&mut pts, &poses, &end);
+            } else {
+                compensate(&mut pts, &poses, &end);
+            }
             let down = voxel::downsample(&pts, self.cfg.filter_size_surf as f32);
             if down.len() < 5 {
                 break;

@@ -11,13 +11,16 @@ These fix memory-safety defects in the C++. They don't change results for inputs
 ## JT128 input (FAST-LIO has no JT128 handler)
 
 - **Preprocessing** follows FAST-LIO's Velodyne/Ouster handlers (`src/preprocess.cpp`): keep every `point_filter_num`-th point in arrival order, then drop points within `blind`. Each point's time comes from the decoder, so the yaw-based time estimate those handlers fall back on is never used.
-- **The decoder departs from Hesai's SDK in six places**, all in `docs/hesai_jt128_decoder.md`:
-  - Spin-up packets, whose block azimuths don't advance, are dropped.
+- **The decoder departs from Hesai's SDK in eight places**, all in `docs/hesai_jt128_decoder.md`:
+  - Spin-up packets, across which the head doesn't advance, are dropped. With two returns a shot, both blocks of a packet are one firing at one angle, so the step is taken from the packet before.
   - The points of the 0.5 s after a spin-up are dropped, while the JT128 reads wrong after waking (`--wake-hold`). Their IMU samples are kept.
   - Zero-range points (no return) are dropped.
   - The time between a packet's firing blocks is derived from the packets' own times, not the SDK's fixed 111 µs (`DecoderConfig::sdk_block_spacing` restores it): 111.46 µs on the unit in hand, so a point's time moves by under a microsecond at 600 RPM.
-  - IMU samples that the SDK's value comparison would merge are split back out.
+  - IMU samples that the SDK's value comparison would merge are split back out, for a value held up to 1 s. A longer hold is a step of the sensor's clock or a hole in the stream.
+  - With two returns a shot, a shot's two equal returns are one point, and two different ones are two points that know which they are (`Point::echo`).
   - The SDK's optical-centre correction is on (`--optical-centre`; the SDK leaves it off), so each point is measured from the axis origin rather than from the optical centre, which turns with the head. Its two angles are correctly rounded, as the SDK's are on glibc 2.43.
+- **With two returns a shot, FAST-LIO gets one of them** (`Estimator::set_path_return`, `lio --path-return`): by default the one the return mode names first. The rays keep both.
+- **Frames and results are paired by their start times.** FAST-LIO throws its buffers away when time steps back (`src/laserMapping.cpp`, the point cloud callback). The frames in them never come out, and `Estimator` drops their points too, instead of putting them on the next frames' poses (`Estimator::lost_frames` counts them).
 - **IMU timestamps are packet arrival times.** The JT128's IMU counter field is always 0, so samples are stamped with the time of the packet that first carries them. The resulting latency can be offset with `--time-offset` (`time_offset_lidar_to_imu`).
 
 ## Outputs FAST-LIO doesn't have
@@ -43,6 +46,12 @@ These read the estimator's results and never feed back into it.
   - Scan points look for their plane in a second, static ikd-tree of the corrected map first, and in FAST-LIO's own map only where that has too few neighbours within 2.24 m. The own map grows as before.
   - Priors and map come in the levelled world; the filter carries them into its own world with the shortest rotation taking its gravity at initialisation onto −z, and `Lio::levelling` gives that rotation back to the driver.
   - Without `set_rerun` nothing changes (the golden tests and a bit-for-bit rerun of the sim's front end check this).
+- **Every point moved by the pose of its own time** (`LioConfig::first_pose_time`, `lio --first-pose-time 1`; `src/IMU_Processing.hpp`, `UndistortPcl`).
+  - FAST-LIO's first pose of a frame is the state at the previous frame's end, labelled as if it were the new frame's start. When the previous frame ended early (its last lasers over open sky returned nothing), the label is late by that much. Where no IMU sample falls in the gap, the points before the frame's first IMU sample are moved by that pose, which is too old by the gap: by less than one IMU interval, 5 ms at 200 Hz. Where the gap is longer, an IMU sample falls inside it and the points take that one, so no point is moved by a pose older than one interval. The rays are placed by the same poses, so theirs are late too.
+  - Counted on a forest flight of 1,770 frames: the previous frame ended early in 82. The stored pose was up to 14.9 ms older than its label, and over 5 ms older in 29 frames. In those 29 and 9 more an IMU sample lay in the gap, so no point used it. In the other 44 the first points were moved by a pose up to 4.0 ms too old (over 1 ms in 11 frames; 1,131 returns in all). In every other frame, and in every frame of two indoor walks, the pose is 0.08 ms old in the middle case and 0.25 ms at most: the pause between one turn's last shot and the next turn's first.
+  - On, the first pose is labelled with its true time (`Timeline::start_offset`), for the map and the rays, and each point is moved once, from the pose before it (`compensate_each`). FAST-LIO's walk moves the frame's first point again for every earlier segment.
+  - The switch moves a whole path by centimetres: 6 to 91 mm in the middle case over eight runs of 1 to 3 minutes, 106 mm at most. It does so in the indoor walks too, where no frame ended early. That is FAST-LIO's response to any change of no physical size, not the size of this fault, so runs made with and without the switch must not be mixed.
+  - Off, nothing changes (the golden tests).
 - **Per-frame residual statistics** in `FrameOutput` (`residual_mean`, `prior_map_features`, `prior`): outputs only.
 
 ## Implementation differences that do not change results
