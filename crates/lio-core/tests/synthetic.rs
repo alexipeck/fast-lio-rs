@@ -465,13 +465,22 @@ fn the_flatness_gate_keeps_a_room_of_planes() {
         candidates += o.plane.candidates;
         kept += o.plane.kept();
     }
+    // What the gate leaves out is counted at every iteration, not only where the neighbours were
+    // searched again: the candidates are about as many as the matches of the plain run.
+    let (plain, _) = walk(room_config(), false);
+    let plain: usize = plain.iter().map(|o| o.effective_features).sum();
+    eprintln!("{candidates} candidates with the gate, {plain} matches without");
+    assert!(
+        (candidates as f64 / plain as f64 - 1.0).abs() < 0.05,
+        "{candidates} candidates with the gate, {plain} matches without"
+    );
     let share = kept as f64 / candidates as f64;
     eprintln!(
         "gate 0.25, 0.05 m in the room: {kept} of {candidates} kept ({share:.3}), worst end pose {:.1} mm",
         worst_end_pose(&outs) * 1e3
     );
     assert!(
-        share > 0.8,
+        share > 0.6,
         "a room of planes lost {:.0} % of its matches",
         (1.0 - share) * 100.0
     );
