@@ -891,75 +891,70 @@ fn h_share_model(
         .zip(from_prior.par_iter_mut())
         .zip(held.par_iter_mut())
         .enumerate()
-        .map_init(
-            Vec::new,
-            |dists, (index, ((((pb, near), sel), fp), held))| {
-                let p_body = Vec3::new(f64::from(pb.x), f64::from(pb.y), f64::from(pb.z));
-                let g = s
-                    .rot
-                    .rotate(&(s.offset_r_l_i.rotate(&p_body) + s.offset_t_l_i))
-                    + s.pos;
-                let world = Point::new(g[0] as f32, g[1] as f32, g[2] as f32);
-                if search {
-                    let mut found = false;
-                    if let Some(pm) = prior_map {
-                        pm.nearest_search(&world, NUM_MATCH_POINTS, f32::INFINITY, near, dists);
-                        found =
-                            near.len() >= NUM_MATCH_POINTS && dists[NUM_MATCH_POINTS - 1] <= 5.0;
-                    }
-                    if !found {
-                        tree.nearest_search(&world, NUM_MATCH_POINTS, f32::INFINITY, near, dists);
-                    }
-                    *sel = near.len() >= NUM_MATCH_POINTS && dists[NUM_MATCH_POINTS - 1] <= 5.0;
-                    *fp = found;
-                    *held = None;
+        .map_init(Vec::new, |dists, (index, (point, held))| {
+            let (((pb, near), sel), fp) = point;
+            let p_body = Vec3::new(f64::from(pb.x), f64::from(pb.y), f64::from(pb.z));
+            let g = s
+                .rot
+                .rotate(&(s.offset_r_l_i.rotate(&p_body) + s.offset_t_l_i))
+                + s.pos;
+            let world = Point::new(g[0] as f32, g[1] as f32, g[2] as f32);
+            if search {
+                let mut found = false;
+                if let Some(pm) = prior_map {
+                    pm.nearest_search(&world, NUM_MATCH_POINTS, f32::INFINITY, near, dists);
+                    found = near.len() >= NUM_MATCH_POINTS && dists[NUM_MATCH_POINTS - 1] <= 5.0;
                 }
-                let from_prior = *fp;
-                if !*sel {
-                    // Left out by `flat` at the last search: FAST-LIO does not look at the point
-                    // again until the next search, and it is still counted.
-                    return (None, false, *held);
+                if !found {
+                    tree.nearest_search(&world, NUM_MATCH_POINTS, f32::INFINITY, near, dists);
                 }
-                *sel = false;
-                let record =
-                    |residual: f32, outcome: Outcome, weight: f64, spread: Spread| MatchRecord {
-                        point: [world.x, world.y, world.z],
-                        spread,
-                        residual,
-                        outcome,
-                        weight,
-                    };
-                let Some(abcd) = esti_plane(near, 0.1) else {
-                    let r =
-                        logging.then(|| record(f32::NAN, Outcome::OffPlane, 0.0, Spread::of(near)));
-                    return (None, false, r);
+                *sel = near.len() >= NUM_MATCH_POINTS && dists[NUM_MATCH_POINTS - 1] <= 5.0;
+                *fp = found;
+                *held = None;
+            }
+            let from_prior = *fp;
+            if !*sel {
+                // Left out by `flat` at the last search: FAST-LIO does not look at the point
+                // again until the next search, and it is still counted.
+                return (None, false, *held);
+            }
+            *sel = false;
+            let record =
+                |residual: f32, outcome: Outcome, weight: f64, spread: Spread| MatchRecord {
+                    point: [world.x, world.y, world.z],
+                    spread,
+                    residual,
+                    outcome,
+                    weight,
                 };
-                let pd2 = abcd[0] * world.x + abcd[1] * world.y + abcd[2] * world.z + abcd[3];
-                // `float s = 1 - 0.9 * fabs(pd2) / sqrt(p_body.norm())`: computed in
-                // double, stored as float, compared in double.
-                let score = (1.0 - 0.9 * f64::from(pd2.abs()) / p_body.norm().sqrt()) as f32;
-                if f64::from(score) > 0.9 {
-                    if measure {
-                        let spread = Spread::of(near);
-                        let (verdict, weight) =
-                            flat::judge(&plane.options, &spread, plane.frame, index);
-                        let r = Some(record(pd2, Outcome::Judged(verdict), weight, spread));
-                        if verdict != Verdict::Kept {
-                            *held = r;
-                            return (None, false, r);
-                        }
-                        *sel = true;
-                        return (Some(([abcd[0], abcd[1], abcd[2]], pd2)), from_prior, r);
+            let Some(abcd) = esti_plane(near, 0.1) else {
+                let r = logging.then(|| record(f32::NAN, Outcome::OffPlane, 0.0, Spread::of(near)));
+                return (None, false, r);
+            };
+            let pd2 = abcd[0] * world.x + abcd[1] * world.y + abcd[2] * world.z + abcd[3];
+            // `float s = 1 - 0.9 * fabs(pd2) / sqrt(p_body.norm())`: computed in
+            // double, stored as float, compared in double.
+            let score = (1.0 - 0.9 * f64::from(pd2.abs()) / p_body.norm().sqrt()) as f32;
+            if f64::from(score) > 0.9 {
+                if measure {
+                    let spread = Spread::of(near);
+                    let (verdict, weight) =
+                        flat::judge(&plane.options, &spread, plane.frame, index);
+                    let r = Some(record(pd2, Outcome::Judged(verdict), weight, spread));
+                    if verdict != Verdict::Kept {
+                        *held = r;
+                        return (None, false, r);
                     }
                     *sel = true;
-                    (Some(([abcd[0], abcd[1], abcd[2]], pd2)), from_prior, None)
-                } else {
-                    let r =
-                        logging.then(|| record(pd2, Outcome::FarFromPlane, 0.0, Spread::of(near)));
-                    (None, false, r)
+                    return (Some(([abcd[0], abcd[1], abcd[2]], pd2)), from_prior, r);
                 }
-            },
-        )
+                *sel = true;
+                (Some(([abcd[0], abcd[1], abcd[2]], pd2)), from_prior, None)
+            } else {
+                let r = logging.then(|| record(pd2, Outcome::FarFromPlane, 0.0, Spread::of(near)));
+                (None, false, r)
+            }
+        })
         .collect();
     let mut stats = (0.0, 0);
     let mut plane_stats = PlaneStats::default();
