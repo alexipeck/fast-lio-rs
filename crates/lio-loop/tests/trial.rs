@@ -8,7 +8,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use lio_loop::anchor::create_trunk_points;
+use lio_loop::anchor::{TrunkReturn, create_trunk_points};
 use lio_loop::keyframe::{Keyframe, create_keyframes, write_tum};
 use lio_loop::math::Pose;
 
@@ -331,4 +331,107 @@ fn a_trial_with_nothing_to_judge_by_is_refused() {
         );
         assert!(!dir.join("out").exists());
     }
+}
+
+/// Two passes on opposite sides of asymmetric trunks whose estimated path is shrunk in scale by
+/// 0.8 %. With `--ray-slope fit` the pass mistakes the path's scale error for a positive range
+/// slope, which leaks into the held-out across-ray gap whenever the two passes see a trunk at
+/// unequal ranges. By default the slope is held at 0.
+#[test]
+fn a_contracted_path_does_not_fit_a_spurious_ray_slope() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("trial-ray-slope");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Pass 0 along y = 0, pass 1 along y = 6 + 0.14 * x (separation 6..14.4 m, x in 0..60 m).
+    // Trunks sit asymmetrically between the two passes (at 25 % and 75 % of the gap) so every
+    // pair sees its trunk from opposite sides and at unequal ranges.
+    let trees = 48usize;
+    let sep = |x: f64| 6.0 + 0.14 * x;
+    let place = |i: usize| {
+        let x = 2.5 * (i % 24) as f64 + 1.0;
+        let frac = if i < 24 { 0.25 } else { 0.75 };
+        [x, frac * sep(x), 0.16 - 0.0005 * i as f64]
+    };
+    // The estimated path is uniformly contracted by 0.8 % relative to truth.
+    let s = 0.992f64;
+    let mut csv = std::fs::File::create(dir.join("trees.csv")).unwrap();
+    writeln!(csv, "treeID,X_bh,Y_bh,Z_bh,DBH,note").unwrap();
+    for i in 0..trees {
+        let [x, y, r] = place(i);
+        writeln!(csv, "{},{},{},1.3,{},\"\"", 100 + i, s * x, s * y, 2.0 * r).unwrap();
+    }
+    let mut keys = create_keyframes(&dir.join("keyframes.bin")).unwrap();
+    let mut trunks = create_trunk_points(&dir.join("trunks.bin")).unwrap();
+    let mut frames = Vec::new();
+    for k in 0..2 * PASS {
+        let (pass, step) = (k / PASS, (k % PASS) as f64);
+        let x_tr = 3.0 * step;
+        let y_tr = if pass == 0 { 0.0 } else { sep(x_tr) };
+        let pose = Pose {
+            t: [s * x_tr, s * y_tr, 1.5],
+            ..Pose::IDENTITY
+        };
+        let t = 100.0 * pass as f64 + step;
+        frames.push((t, pose));
+        keys.write(&Keyframe {
+            id: k as u32,
+            t,
+            travel: 3.0 * k as f64,
+            pose,
+            points: Vec::new(),
+        })
+        .unwrap();
+        let mut returns = Vec::new();
+        for i in 0..trees {
+            let [x, y, r] = place(i);
+            if (x - x_tr).abs() > 7.0 {
+                continue;
+            }
+            // Exact cylinder returns in the sensor's true frame (no noise, no sensor slope).
+            let to = (y_tr - y).atan2(x_tr - x);
+            for height in 0..12 {
+                for a in -19..=19 {
+                    let a = to + f64::from(a) * TAU / 90.0;
+                    returns.push(TrunkReturn::bare(
+                        100 + i as u32,
+                        [
+                            (x + r * a.cos() - x_tr) as f32,
+                            (y + r * a.sin() - y_tr) as f32,
+                            (0.625 + 0.25 * f64::from(height) - 1.5) as f32,
+                        ],
+                    ));
+                }
+            }
+        }
+        trunks.returns(k as u32, &returns).unwrap();
+    }
+    keys.finish().unwrap();
+    trunks.finish().unwrap();
+    write_tum(&dir.join("frames.tum"), &frames).unwrap();
+
+    let held = run(&dir, "never", &[]);
+    assert!(
+        held.1.contains("+0.0000 m per metre of range"),
+        "{}",
+        held.1
+    );
+    let fitted = run(&dir, "never", &["--ray-slope", "fit"]);
+    let line = fitted
+        .1
+        .lines()
+        .find(|l| l.contains("m per metre of range"))
+        .unwrap();
+    let slope: f64 = line
+        .split(" m ")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        slope > 0.005,
+        "expected spurious positive range slope on contracted path, got {slope} ({line})"
+    );
 }

@@ -43,7 +43,7 @@ const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--odometry PATH.tum] 
       [--gravity-imu SIGMA_DEG [--imu FILE] [--gravity-imu-window 6] [--gravity-imu-offset 0,0] [--gravity-imu-offset-sigma 1]]
       [--window SECONDS [--window-use tilt[,heading][,shift]] [--window-lean-prior DEG] [--window-weight 1] [--window-height M]
        [--window-rounds 1] [--window-min-trees 3] [--window-stems FILE]] [--densify SECONDS]
-      [--scale [--scale-sigma 2] [--scale-segment 0] [--scale-walk 0.1]] [--ray-slope B]
+      [--scale [--scale-sigma 2] [--scale-segment 0] [--scale-walk 0.1]] [--ray-slope 0|B|fit]
       [--overlap [--overlap-cell 2] [--overlap-share 0.3] [--overlap-reach 20] [--overlap-near 0] [--overlap-ratio 3]
        [--overlap-passes 4] [--overlap-max 4000] [--overlap-agree 9] [--overlap-trunks 0]]
 DUMP holds keyframes.bin and frames.tum (lio-sch16t --keyframes). --withhold leaves out every
@@ -162,8 +162,9 @@ The report gives the scale each solve found and its sigma; OUT/scale.tsv the seg
 With --start the odometry is the start path, so a later pass finds what is left of the scale on it;
 with --odometry it is that path, so every pass solves the whole scale again, not what is left of it.
 --ray-slope holds the slope of the trunk sightings' offset along the line of sight (per metre of range) at B
-instead of measuring it; the constant is still measured. A slope scales every sighting's range, which to the
-trunks is one unknown with the path's scale: with --scale and the slope measured, the trunks carry no scale.
+(default 0: only the constant offset is measured; `--ray-slope fit` measures the slope too). A slope scales
+every sighting's range, which to the trunks is one unknown with the path's scale: leaving it free absorbs path
+scale error and leaks into across-ray gaps when passes see a trunk at unequal ranges.
 --overlap adds searches between every pair of keyframes whose views overlap, neighbouring lanes
 included: each keyframe's points within 30 m, placed at the start poses, counted in cells of
 --overlap-cell m; an older keyframe (every --target-stride-th, at least --min-travel m of travel
@@ -512,7 +513,14 @@ fn parse_args() -> Result<Args, String> {
             "--scale-sigma" => scfg.sigma = number(value()?)? / 100.0,
             "--scale-segment" => scfg.segment = number(value()?)?,
             "--scale-walk" => scfg.walk = number(value()?)? / 100.0,
-            "--ray-slope" => anchor.ray_slope = Some(number(value()?)?),
+            "--ray-slope" => {
+                let s = value()?;
+                anchor.ray_slope = if s == "fit" {
+                    None
+                } else {
+                    Some(number(s)?)
+                };
+            }
             "--overlap" => overlap_on = true,
             "--overlap-cell" => ocfg.cell = number(value()?)? as f32,
             "--overlap-share" => ocfg.min_share = number(value()?)?,

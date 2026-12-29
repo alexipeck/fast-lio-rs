@@ -560,9 +560,11 @@ pub struct AnchorConfig {
     /// range) m: the sightings' common offset, which [`solve`] measures from them.
     pub offset: [f64; 2],
     /// The offset's slope (per metre of range) held at this rather than measured (`--ray-slope`;
-    /// None: measured). A slope is a scale on every sighting's range, which to the trunks is one
-    /// with a scale on the path: with the path's scale solved ([`graph::ScaleConfig`]) it must
-    /// be held, or the trunks say nothing of the scale.
+    /// default `Some(0.0)`: only the constant offset is measured; `None`: measured). A slope is a
+    /// scale on every sighting's range, which to the trunks is one with a scale on the path: left
+    /// free it absorbs scale error on the path into a fake range slope, and unlike a constant
+    /// offset it is not cancelled by [`Pair::across`] when two passes see a trunk at unequal
+    /// ranges.
     pub ray_slope: Option<f64>,
     /// A keyframe's sightings count as at most this many.
     pub keyframe_cap: f64,
@@ -632,7 +634,7 @@ impl Default for AnchorConfig {
             sigma_ray: 0.12,
             hold: 0.3,
             offset: [0.0; 2],
-            ray_slope: None,
+            ray_slope: Some(0.0),
             keyframe_cap: 12.0,
             pull: 0.5,
             straight: 0.03,
@@ -3265,5 +3267,63 @@ mod tests {
             .map(|(a, b)| graph::apart(a, b))
             .fold(0.0f64, f64::max);
         assert!(kept < 0.5 * bent, "solved {kept}, not solved {bent}");
+    }
+
+    /// A constant ray offset shifts two passes' centres along the difference of their lines of
+    /// sight and cancels identically in [`Pair::across`]. A range slope does not when the two
+    /// passes see the trunk at unequal ranges: the extra term is perpendicular to that difference
+    /// and lands whole in [`Pair::across`]. The default config holds the slope at zero, so a path
+    /// whose passes are slightly contracted in scale does not fit a spurious range slope.
+    #[test]
+    fn default_ray_slope_is_zero_and_constant_offset_cancels_across() {
+        assert_eq!(AnchorConfig::default().ray_slope, Some(0.0));
+        // Two passes seeing a trunk from unequal ranges (3 m and 9 m) at 120° apart.
+        let v1 = [1.0f64, 0.0];
+        let v2 = [-0.5f64, 0.75f64.sqrt()];
+        let (r1, r2) = (3.0, 9.0);
+        let e = [v2[0] - v1[0], v2[1] - v1[1]];
+        let e2 = e[0] * e[0] + e[1] * e[1];
+        let make = |a: f64, b: f64| {
+            // Shifting each sighting back by a + b * r moves d = c2 - c1 by -(a + b*r2)*v2 + (a + b*r1)*v1.
+            let d = [
+                -(a + b * r2) * v2[0] + (a + b * r1) * v1[0],
+                -(a + b * r2) * v2[1] + (a + b * r1) * v1[1],
+            ];
+            Pair {
+                tree: 0,
+                slice: 0,
+                t: [0.0, 100.0],
+                d,
+                e,
+                range: 0.5 * (r1 + r2),
+                along_ray: Some((d[0] * e[0] + d[1] * e[1]) / e2),
+            }
+        };
+        // A pure constant offset of 50 mm leaves across() at zero.
+        assert!(make(0.05, 0.0).across() < 1e-12);
+        // A range slope of 6 mm/m injects |b|/2 * |r2 - r1| * |v1 + v2| = 18 mm directly into across().
+        let slope_leak = make(0.0, 0.006).across();
+        let expected = 0.5 * 0.006 * (r2 - r1) * (v1[0] + v2[0]).hypot(v1[1] + v2[1]);
+        assert!((slope_leak - expected).abs() < 1e-12 && slope_leak > 0.015);
+        // On pairs from a path shrunk by 0.6 %, a free fit absorbs -0.006 as a +6 mm/m slope,
+        // while the default ray_slope (Some(0.0)) holds the slope at zero.
+        let pairs: Vec<Pair> = (0..40)
+            .map(|i| {
+                let r = 3.0 + 0.25 * i as f64;
+                Pair {
+                    tree: i,
+                    slice: 0,
+                    t: [0.0, 100.0],
+                    d: [-2.0 * 0.006 * r, 0.0],
+                    e: [-2.0, 0.0],
+                    range: r,
+                    along_ray: Some(0.006 * r),
+                }
+            })
+            .collect();
+        let free = ray_offset_held(&pairs, None).unwrap();
+        assert!((free[1] - 0.006).abs() < 1e-9, "{free:?}");
+        let held = ray_offset_held(&pairs, AnchorConfig::default().ray_slope).unwrap();
+        assert_eq!(held[1], 0.0, "{held:?}");
     }
 }

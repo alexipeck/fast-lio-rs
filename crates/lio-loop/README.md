@@ -149,12 +149,15 @@ one pass got 0.15 mm rougher. `--anchor trial` is now refused together with `--w
 
 What the pass does with the sightings:
 
-- **The sightings' offset along the line of sight is measured and taken out.** Passes that see a
+- **The sightings' constant offset along the line of sight is measured and taken out.** Passes that see a
   trunk from different sides disagree by a common amount along the line of sight (flight-1:
-  −0.06 m − 0.005 m per metre of range, the centre too near the sensor). It does not grow with
-  the time between the passes, so it is not drift, and a solve that is left to explain it bends
-  the path. Its cause is not established: returns from branches in front of the bark, or the
-  sensor's spread in depth. It is fitted from the pairs of passes and removed from every sighting first.
+  −0.08 to −0.10 m, the centre too near the sensor; a handheld walk: +0.01 to +0.02 m). It does not
+  grow with the time between the passes, so it is not drift, and a solve that is left to explain it
+  bends the path. Its cause is not established: returns from branches in front of the bark, or the
+  sensor's spread in depth. Only the constant offset is fitted by default (`--ray-slope` held at 0;
+  `--ray-slope fit` restores fitting a slope with range). A range slope scales every sighting's range,
+  so leaving it free absorbs scale error on the path into a fake slope and injects an across-ray gap
+  whenever two passes see a trunk at unequal ranges.
 - **A sighting is trusted across the line of sight** (to the scatter measured inside single
   passes) and little along it (0.12 m more).
 - **Each landmark is held loosely (0.3 m) to where the first pass put it.** Without that, nothing
