@@ -159,6 +159,9 @@ fn word(r: &Run) -> &str {
 /// The switches that make files of their own, or solve again after the pass's own solve.
 const MORE: &[&str] = &["--scale", "--window", "10", "--window-rounds", "2"];
 const SETS: [&[&str]; 2] = [&[], MORE];
+/// What the windows print when a tried solve was undone. An undone solve leaves the files of
+/// `never` and the same closing line, so this is the one mark it leaves in the printout.
+const AGAIN: &str = "at the start, again";
 
 #[test]
 fn a_move_the_held_out_trees_gain_by_is_kept_as_always_makes_it() {
@@ -209,6 +212,8 @@ fn a_move_they_do_not_gain_by_is_put_back_as_never_leaves_it() {
         assert!(!word(&trial).contains("WARNING"), "{}", word(&trial));
         assert_eq!(differ(&trial, &never), Vec::<String>::new());
         assert_eq!(trial.0["trajectory.tum"], trial.0["base.tum"]);
+        // A solve was undone: with windows, they are begun again, and say so.
+        assert_eq!(trial.1.contains(AGAIN), more == MORE, "{}", trial.1);
         // There was a move to put back.
         let always = run(&dir, "always", more);
         assert!(differ(&trial, &always).contains(&"trajectory.tum".to_string()));
@@ -262,6 +267,8 @@ fn with_too_few_patches_of_trees_held_out_the_path_is_left_with_a_warning() {
             "{last}"
         );
         assert_eq!(differ(&trial, &never), Vec::<String>::new());
+        // Nothing was solved, so nothing was undone: the windows are not begun again.
+        assert!(!trial.1.contains(AGAIN), "{}", trial.1);
     }
 }
 

@@ -87,9 +87,10 @@ trees held out of the solve (`--hold-out`) judge the move, since they had no par
   The scatter: how rough one pass of three or more sightings draws it (the change of each pass, and the
   median of those changes).
 - *More than chance:* the held-out trees are drawn again 10,000 times. They are drawn by patches: 10 m
-  squares of the map, as many as hold such a tree, some more than once, each with all its trees, pairs and
-  passes. Neighbouring trees go wrong together, so trees drawn one by one would give too narrow an
-  interval. The draws start from a fixed seed, so the same input gives the same answer.
+  squares of the map, as many as hold a held-out tree with a pair of passes or a pass of three sightings,
+  some more than once, each with all its trees, pairs and passes. Neighbouring trees go wrong together,
+  so trees drawn one by one would give too narrow an interval. The draws start from a fixed seed, so the
+  same input gives the same answer.
 - *Kept:* only if the 95 % interval of the gap's change lies wholly under zero (the passes come
   together), and that of the scatter's change does not lie wholly over zero (one pass is not rougher).
   The output is then that of `always`, file for file: the path that was judged, solved with three
@@ -108,6 +109,14 @@ patches, pairs and passes. A trial takes as long as `always`. It judges sideways
 at the gap alone. It can now refuse a move because single passes got rougher, its intervals are a little
 wider, it needs 10 patches where it needed 10 trees (so some recordings it judged before now get the
 `WARNING`), and its closing line has more in it. `check`, `always` and `never` are as they were.
+
+*How far it can be trusted.* The trial is an option, not the default. On a simulated site, where the true
+path is known, it was tried on 80 solves (28 Dec 2026): it kept 4 moves that, judged by the true path,
+drew trunks more blurred, all on a path the pass had already mended once, and it could not judge 21 for
+want of patches. The drift check kept no such move there, and took every clear gain. The second condition
+has no least size: on a made-up recording it put back a move that closed two passes from 100 mm to 0
+because one pass got 0.15 mm rougher. Held-out trees are seen from the same keyframes as the trees in the
+solve, so they are not a wholly independent witness.
 
 What the pass does with the sightings:
 

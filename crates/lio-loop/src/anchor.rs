@@ -1700,7 +1700,6 @@ pub fn trial(
         .map(|(a, b)| a - b)
         .collect();
     let rough = scatters(&change);
-    let mid = |v: &[(f64, usize)]| v.get(v.len() / 2).map_or(f64::NAN, |g| g.0);
     // The median where each patch counts `times` over: the smallest value with half of what
     // was drawn at or under it. None: nothing was drawn.
     let drawn = |v: &[(f64, usize)], times: &[usize]| -> Option<f64> {
@@ -1715,6 +1714,8 @@ pub fn trial(
         None
     };
     let mut times = vec![1usize; cells.len()];
+    // What is printed is the same median as in the draws, every patch counted once.
+    let mid = |v: &[(f64, usize)]| drawn(v, &times).unwrap_or(f64::NAN);
     let patches = patches_in(&was.pairs, trees, cfg);
     let mut out = Trial {
         trees: trees_in(&was.pairs),
@@ -1725,7 +1726,7 @@ pub fn trial(
         interval: None,
         passes: rough.len(),
         scatter: (mid(&scatters(&was.across)), mid(&scatters(&now.across))),
-        rougher: drawn(&rough, &times).unwrap_or(f64::NAN),
+        rougher: mid(&rough),
         rougher_interval: None,
         verdict: Verdict::Unjudged,
         keep: false,

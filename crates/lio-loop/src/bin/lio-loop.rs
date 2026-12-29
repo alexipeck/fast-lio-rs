@@ -2872,6 +2872,8 @@ mod tests {
     #[derive(PartialEq)]
     enum Seen {
         Twice,
+        /// On both passes, twice each: a pair of passes, but no pass of three sightings.
+        Thin,
         /// Its sightings scatter the other way round: the shake that makes the others rougher
         /// makes its passes smoother.
         Turned,
@@ -2887,8 +2889,21 @@ mod tests {
         shake: f64,
         seen: impl Fn(usize) -> Seen,
     ) -> (anchor::Trial, String) {
+        tried_by(10, trees, per, gap, shake, seen)
+    }
+
+    /// The same, judged by `least` patches or more.
+    fn tried_by(
+        least: usize,
+        trees: usize,
+        per: usize,
+        gap: impl Fn(usize) -> f64,
+        shake: f64,
+        seen: impl Fn(usize) -> Seen,
+    ) -> (anchor::Trial, String) {
         let cfg = AnchorConfig {
             gate: anchor::Gate::Trial,
+            trial_patches: least,
             ..AnchorConfig::default()
         };
         let used = |t: usize| t % 4 != 3;
@@ -2903,6 +2918,7 @@ mod tests {
             .collect();
         let (kfs, mut fits) = path(trees, 2, 0.0, 0.01);
         fits.retain(|f| used(f.tree) || f.k < 4 || seen(f.tree / 4) != Seen::Once);
+        fits.retain(|f| used(f.tree) || f.k % 4 < 2 || seen(f.tree / 4) != Seen::Thin);
         for f in fits.iter_mut().filter(|f| !used(f.tree)) {
             if seen(f.tree / 4) == Seen::Turned {
                 f.q[0] = -f.q[0];
@@ -3034,6 +3050,39 @@ mod tests {
         let (t, _) = tried_some(288, 1, |_| 0.10, 0.004, |_| Seen::Once);
         assert!(t.patches == 0 && t.passes == 72, "{t:?}");
         assert_eq!(t.verdict, anchor::Verdict::Unjudged);
+    }
+
+    /// With a least count of patches set low, a draw can hold no pair of passes at all. Such a
+    /// draw speaks against the move: one patch of four has a pair, a third of the draws miss it,
+    /// and the move is put back though that one trunk gains.
+    #[test]
+    fn a_draw_without_a_pair_speaks_against_the_move() {
+        let one = |j| if j == 0 { Seen::Twice } else { Seen::Once };
+        let (t, _) = tried_by(1, 16, 1, |_| 0.10, 0.0, one);
+        assert!(t.trees == 1 && t.patches == 1 && t.passes == 5, "{t:?}");
+        assert!(
+            t.interval
+                .is_some_and(|i| (i.0 + 0.05).abs() < 1e-9 && i.1 == f64::INFINITY),
+            "{t:?}"
+        );
+        assert_eq!(t.verdict, anchor::Verdict::NotBetter);
+        // All four seen twice: every draw has a pair, and the move is kept.
+        let (t, _) = tried_by(1, 16, 1, |_| 0.10, 0.0, |_| Seen::Twice);
+        assert!(near(t.interval, -0.05, -0.05), "{t:?}");
+        assert_eq!(t.verdict, anchor::Verdict::Kept);
+    }
+
+    /// A draw can also hold pairs and no pass of three sightings. Such a draw shows no change of
+    /// the scatter: the one trunk with such passes gets rougher, a third of the draws miss it,
+    /// and so the passes are not rougher by more than chance.
+    #[test]
+    fn a_draw_without_a_pass_shows_no_change() {
+        let one = |j| if j == 0 { Seen::Twice } else { Seen::Thin };
+        let (t, _) = tried_by(1, 16, 1, |_| 0.10, 0.004, one);
+        assert!(t.trees == 4 && t.patches == 4 && t.passes == 2, "{t:?}");
+        assert!(near(t.interval, -0.05, -0.05), "{t:?}");
+        assert!(near(t.rougher_interval, 0.0, 0.004), "{t:?}");
+        assert_eq!(t.verdict, anchor::Verdict::Kept);
     }
 
     #[test]
