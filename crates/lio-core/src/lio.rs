@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 use rayon::prelude::*;
 
 use crate::esekf::{DynShare, Esekf};
+use crate::flat::{self, MatchRecord, Outcome, PlaneOptions, PlaneStats, Spread, Verdict};
 use crate::ikd_tree::{BoxPoint, IkdTree};
 use crate::imu_init::ImuMeasurement;
 use crate::imu_process::{
@@ -67,6 +68,9 @@ pub struct LioConfig {
     /// predecessor ended early ([`ImuProcess::set_first_pose_time`]). False (the default) is
     /// FAST-LIO.
     pub first_pose_time: bool,
+    /// Not FAST-LIO: a flatness gate, a spread weight and a random drop for the five neighbours
+    /// of each match (see [`crate::flat`]). The default, everything off, is FAST-LIO.
+    pub plane: PlaneOptions,
 }
 
 impl Default for LioConfig {
@@ -94,6 +98,7 @@ impl Default for LioConfig {
             imu_midpoint: false,
             incidence_weight: 0.0,
             first_pose_time: false,
+            plane: PlaneOptions::default(),
         }
     }
 }
@@ -135,6 +140,9 @@ pub struct FrameOutput {
     pub prior: Option<PriorUse>,
     /// With [`Lio::probe`] set, for updated frames: the frame's points before and after de-skew.
     pub probe: Option<FrameProbe>,
+    /// What [`crate::flat`] did at the frame's last iteration (all zero with its switches off
+    /// and no match log).
+    pub plane: PlaneStats,
 }
 
 /// A frame's points for measuring the de-skew: index for index, the raw points (sorted by time
@@ -190,6 +198,14 @@ pub struct Lio {
     last_prior: Option<PriorUse>,
     /// Hand each updated frame's points out in [`FrameOutput::probe`] (costs a copy of the frame).
     pub probe: bool,
+    plane_stats: PlaneStats,
+    /// For each scan point, what [`crate::flat`] made of its match at the frame's last neighbour
+    /// search, so that iterations that do not search again still count it.
+    plane_held: Vec<Option<MatchRecord>>,
+    /// `Some` to have every scan point with five neighbours in reach written here at each
+    /// frame's last iteration, whatever became of it (the list is replaced frame by frame).
+    /// Measuring the neighbourhoods changes no result.
+    pub match_log: Option<Vec<MatchRecord>>,
 }
 
 impl Lio {
@@ -226,6 +242,9 @@ impl Lio {
             last_stats: (0.0, 0),
             last_prior: None,
             probe: false,
+            plane_stats: PlaneStats::default(),
+            plane_held: Vec::new(),
+            match_log: None,
         }
     }
 
@@ -462,6 +481,7 @@ impl Lio {
             prior_map_features: self.last_stats.1,
             prior: self.last_prior,
             probe: None,
+            plane: self.plane_stats,
         }
     }
 
@@ -509,6 +529,7 @@ impl Lio {
             return self.output(FrameKind::FirstScan, None, 0, 0);
         }
         self.last_stats = (0.0, 0);
+        self.plane_stats = PlaneStats::default();
         self.last_prior = None;
         let meas = std::mem::take(&mut self.meas);
         if self.cfg.imu_substeps > 1 {
@@ -645,8 +666,16 @@ impl Lio {
         }
         self.nearest_points.resize(n, Vec::new());
         self.point_from_prior.resize(n, false);
+        self.plane_held.clear();
+        self.plane_held.resize(n, None);
         let mut effective = 0;
         let mut stats = (0.0, 0);
+        let mut plane_stats = PlaneStats::default();
+        let plane = PlaneJob {
+            options: self.cfg.plane,
+            frame: self.meas.lidar_beg_time.to_bits(),
+        };
+        let mut log = self.match_log.take();
         let rerun_frame = self.rerun.as_ref().map(|r| (r.lv, r.up, r.cfg));
         {
             let tree = &self.tree;
@@ -654,6 +683,7 @@ impl Lio {
             let selected = &mut self.point_selected_surf[..n];
             let nearest = &mut self.nearest_points[..];
             let from_prior = &mut self.point_from_prior[..n];
+            let held = &mut self.plane_held[..n];
             let extrinsic_est = self.cfg.extrinsic_est_en;
             let inc_weight = self.cfg.incidence_weight;
             let body = down_body;
@@ -662,7 +692,7 @@ impl Lio {
                 self.cfg.max_iteration,
                 &self.limit,
                 |s, d| {
-                    let (eff, st) = h_share_model(
+                    let (eff, st, ps) = h_share_model(
                         s,
                         body,
                         tree,
@@ -670,12 +700,16 @@ impl Lio {
                         nearest,
                         selected,
                         from_prior,
+                        held,
                         extrinsic_est,
                         inc_weight,
+                        &plane,
+                        log.as_mut(),
                         d,
                     );
                     effective = eff;
                     stats = st;
+                    plane_stats = ps;
                     if let (Some(p), Some((lv, up, cfg))) = (prior_now, rerun_frame) {
                         let sig = (cfg.share > 0.0).then(|| {
                             prior::share_sigmas(
@@ -705,6 +739,8 @@ impl Lio {
             );
         }
         self.last_stats = stats;
+        self.plane_stats = plane_stats;
+        self.match_log = log;
         effective
     }
 
@@ -816,6 +852,12 @@ pub fn body_to_world(p: &Point, s: &State) -> Point {
 /// signed point-to-plane distance.
 type Match = Option<([f32; 3], f32)>;
 
+/// [`LioConfig::plane`] with what its random drop hashes for this frame.
+struct PlaneJob {
+    options: PlaneOptions,
+    frame: u64,
+}
+
 /// `h_share_model`: matches each downsampled point to a plane in the map and
 /// fills the measurement Jacobian and residuals. Returns the number of
 /// effective features, and (sum of their |residuals|, how many of them matched
@@ -831,17 +873,26 @@ fn h_share_model(
     nearest: &mut [Vec<Point>],
     selected: &mut [bool],
     from_prior: &mut [bool],
+    held: &mut [Option<MatchRecord>],
     extrinsic_est: bool,
     inc_weight: f64,
+    plane: &PlaneJob,
+    mut log: Option<&mut Vec<MatchRecord>>,
     d: &mut DynShare,
-) -> (usize, (f64, usize)) {
+) -> (usize, (f64, usize), PlaneStats) {
     let search = d.converge;
-    let matches: Vec<(Match, bool)> = body
+    // The neighbourhoods are measured only with a switch of `flat` on or for the match log.
+    let measure = plane.options.active() || log.is_some();
+    let logging = log.is_some();
+    let matches: Vec<(Match, bool, Option<MatchRecord>)> = body
         .par_iter()
         .zip(nearest.par_iter_mut())
         .zip(selected.par_iter_mut())
         .zip(from_prior.par_iter_mut())
-        .map_init(Vec::new, |dists, (((pb, near), sel), fp)| {
+        .zip(held.par_iter_mut())
+        .enumerate()
+        .map_init(Vec::new, |dists, (index, (point, held))| {
+            let (((pb, near), sel), fp) = point;
             let p_body = Vec3::new(f64::from(pb.x), f64::from(pb.y), f64::from(pb.z));
             let g = s
                 .rot
@@ -859,32 +910,81 @@ fn h_share_model(
                 }
                 *sel = near.len() >= NUM_MATCH_POINTS && dists[NUM_MATCH_POINTS - 1] <= 5.0;
                 *fp = found;
+                *held = None;
             }
             let from_prior = *fp;
             if !*sel {
-                return (None, false);
+                // Left out by `flat` at the last search: FAST-LIO does not look at the point
+                // again until the next search, and it is still counted.
+                return (None, false, *held);
             }
             *sel = false;
+            let record =
+                |residual: f32, outcome: Outcome, weight: f64, spread: Spread| MatchRecord {
+                    point: [world.x, world.y, world.z],
+                    spread,
+                    residual,
+                    outcome,
+                    weight,
+                };
             let Some(abcd) = esti_plane(near, 0.1) else {
-                return (None, false);
+                let r = logging.then(|| record(f32::NAN, Outcome::OffPlane, 0.0, Spread::of(near)));
+                return (None, false, r);
             };
             let pd2 = abcd[0] * world.x + abcd[1] * world.y + abcd[2] * world.z + abcd[3];
             // `float s = 1 - 0.9 * fabs(pd2) / sqrt(p_body.norm())`: computed in
             // double, stored as float, compared in double.
             let score = (1.0 - 0.9 * f64::from(pd2.abs()) / p_body.norm().sqrt()) as f32;
             if f64::from(score) > 0.9 {
+                if measure {
+                    let spread = Spread::of(near);
+                    let (verdict, weight) =
+                        flat::judge(&plane.options, &spread, plane.frame, index);
+                    let r = Some(record(pd2, Outcome::Judged(verdict), weight, spread));
+                    if verdict != Verdict::Kept {
+                        *held = r;
+                        return (None, false, r);
+                    }
+                    *sel = true;
+                    return (Some(([abcd[0], abcd[1], abcd[2]], pd2)), from_prior, r);
+                }
                 *sel = true;
-                (Some(([abcd[0], abcd[1], abcd[2]], pd2)), from_prior)
+                (Some(([abcd[0], abcd[1], abcd[2]], pd2)), from_prior, None)
             } else {
-                (None, false)
+                let r = logging.then(|| record(pd2, Outcome::FarFromPlane, 0.0, Spread::of(near)));
+                (None, false, r)
             }
         })
         .collect();
     let mut stats = (0.0, 0);
+    let mut plane_stats = PlaneStats::default();
+    if let Some(l) = log.as_deref_mut() {
+        l.clear();
+    }
 
     d.h_x.clear();
     d.h.clear();
-    for (i, (m, from_prior)) in matches.iter().enumerate() {
+    for (i, (m, from_prior, rec)) in matches.iter().enumerate() {
+        // 1 unless the spread weight is on: the square root of the row's weight.
+        let mut plane_sw = 1.0;
+        if let Some(r) = rec {
+            if let Outcome::Judged(v) = r.outcome {
+                plane_stats.candidates += 1;
+                match v {
+                    Verdict::Kept => {
+                        plane_stats.weight_sum += r.weight;
+                        plane_sw = r.weight.sqrt();
+                    }
+                    Verdict::Narrow => plane_stats.narrow += 1,
+                    Verdict::Thick => plane_stats.thick += 1,
+                    Verdict::Dropped => plane_stats.dropped += 1,
+                    Verdict::Weightless => plane_stats.weightless += 1,
+                }
+            }
+            if let Some(l) = log.as_deref_mut() {
+                l.push(*r);
+            }
+        }
         let Some((normal, pd2)) = m else { continue };
         if !selected[i] {
             continue;
@@ -920,12 +1020,20 @@ fn h_share_model(
             } else {
                 1.0
             };
-            let sw = c.max(INCIDENCE_FLOOR_COS).powf(inc_weight).sqrt();
+            let sw = c.max(INCIDENCE_FLOOR_COS).powf(inc_weight).sqrt() * plane_sw;
             for v in &mut row {
                 *v *= sw;
             }
             d.h_x.push(row);
             d.h.push(-f64::from(*pd2) * sw);
+            continue;
+        }
+        if plane_sw != 1.0 {
+            for v in &mut row {
+                *v *= plane_sw;
+            }
+            d.h_x.push(row);
+            d.h.push(-f64::from(*pd2) * plane_sw);
             continue;
         }
         d.h_x.push(row);
@@ -934,5 +1042,5 @@ fn h_share_model(
     if d.h_x.is_empty() {
         d.valid = false;
     }
-    (d.h_x.len(), stats)
+    (d.h_x.len(), stats, plane_stats)
 }

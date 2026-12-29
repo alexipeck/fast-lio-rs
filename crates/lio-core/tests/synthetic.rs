@@ -380,3 +380,159 @@ fn poses_and_rays_match_the_ground_truth() {
     );
     assert!(max < 0.05, "worst ray end point {:.1} mm off", max * 1e3);
 }
+
+/// The room walked with a given configuration: every frame's output, and with `log` the
+/// number of match records the last frame left.
+fn walk(cfg: LioConfig, log: bool) -> (Vec<FrameOutput>, usize) {
+    let mut lio = Lio::new(cfg);
+    if log {
+        lio.match_log = Some(Vec::new());
+    }
+    for i in 0..=(FRAMES as f64 * FRAME * IMU_RATE) as usize + 2 {
+        lio.push_imu(imu_sample(i as f64 / IMU_RATE));
+    }
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    let mut outs = Vec::new();
+    for k in 0..FRAMES {
+        let t0 = k as f64 * FRAME;
+        let (raw, _) = scan(t0, &mut rng);
+        lio.push_frame(
+            t0,
+            raw.iter().map(|p| Point {
+                x: p.x,
+                y: p.y,
+                z: p.z,
+                intensity: p.intensity,
+                curvature: (p.dt * 1000.0) as f32,
+            }),
+        );
+        outs.extend(lio.step());
+    }
+    let logged = lio.match_log.as_ref().map_or(0, Vec::len);
+    (outs, logged)
+}
+
+fn room_config() -> LioConfig {
+    LioConfig {
+        extrinsic_r: EXT_R,
+        extrinsic_t: EXT_T,
+        filter_size_surf: 0.25,
+        filter_size_map: 0.25,
+        ..LioConfig::default()
+    }
+}
+
+fn worst_end_pose(outs: &[FrameOutput]) -> f64 {
+    outs.iter()
+        .filter(|o| o.kind == FrameKind::Updated)
+        .map(|o| (o.state.pos - imu_pose(o.lidar_end_time).0).norm())
+        .fold(0.0, f64::max)
+}
+
+#[test]
+fn the_match_log_changes_no_pose() {
+    let (plain, _) = walk(room_config(), false);
+    let (logged, records) = walk(room_config(), true);
+    assert!(records > 100, "{records} match records in the last frame");
+    assert_eq!(plain.len(), logged.len());
+    for (a, b) in plain.iter().zip(&logged) {
+        assert_eq!(a.state.pos, b.state.pos);
+        assert_eq!(a.state.rot, b.state.rot);
+        assert_eq!(a.effective_features, b.effective_features);
+        // Without a switch and without the log nothing is measured.
+        assert_eq!(a.plane, lio_core::flat::PlaneStats::default());
+    }
+    let last = logged.last().unwrap();
+    assert_eq!(last.plane.candidates, last.effective_features);
+    assert_eq!(last.plane.kept(), last.effective_features);
+}
+
+#[test]
+fn the_flatness_gate_keeps_a_room_of_planes() {
+    use lio_core::flat::{PlaneGate, PlaneOptions};
+    let mut cfg = room_config();
+    cfg.plane = PlaneOptions {
+        gate: Some(PlaneGate {
+            max_thickness_ratio: 0.25,
+            min_width: 0.05,
+        }),
+        ..PlaneOptions::default()
+    };
+    let (outs, _) = walk(cfg, false);
+    let (mut candidates, mut kept) = (0, 0);
+    for o in outs.iter().filter(|o| o.kind == FrameKind::Updated) {
+        assert_eq!(o.plane.kept(), o.effective_features);
+        candidates += o.plane.candidates;
+        kept += o.plane.kept();
+    }
+    // What the gate leaves out is counted at every iteration, not only where the neighbours were
+    // searched again: the candidates are about as many as the matches of the plain run.
+    let (plain, _) = walk(room_config(), false);
+    let plain: usize = plain.iter().map(|o| o.effective_features).sum();
+    eprintln!("{candidates} candidates with the gate, {plain} matches without");
+    assert!(
+        (candidates as f64 / plain as f64 - 1.0).abs() < 0.05,
+        "{candidates} candidates with the gate, {plain} matches without"
+    );
+    let share = kept as f64 / candidates as f64;
+    eprintln!(
+        "gate 0.25, 0.05 m in the room: {kept} of {candidates} kept ({share:.3}), worst end pose {:.1} mm",
+        worst_end_pose(&outs) * 1e3
+    );
+    assert!(
+        share > 0.6,
+        "a room of planes lost {:.0} % of its matches",
+        (1.0 - share) * 100.0
+    );
+    assert!(worst_end_pose(&outs) < 0.03);
+}
+
+#[test]
+fn the_random_drop_takes_its_share_of_the_matches() {
+    use lio_core::flat::PlaneOptions;
+    let mut cfg = room_config();
+    cfg.plane = PlaneOptions {
+        random_drop: 0.5,
+        random_seed: 1,
+        ..PlaneOptions::default()
+    };
+    let (outs, _) = walk(cfg.clone(), false);
+    let (mut candidates, mut dropped) = (0, 0);
+    for o in outs.iter().filter(|o| o.kind == FrameKind::Updated) {
+        assert_eq!(o.plane.kept(), o.effective_features);
+        candidates += o.plane.candidates;
+        dropped += o.plane.dropped;
+    }
+    let share = dropped as f64 / candidates as f64;
+    assert!((0.48..0.52).contains(&share), "dropped {share:.3}");
+    let (again, _) = walk(cfg, false);
+    assert!(
+        outs.iter()
+            .zip(&again)
+            .all(|(a, b)| a.state.pos == b.state.pos)
+    );
+    assert!(worst_end_pose(&outs) < 0.03);
+}
+
+#[test]
+fn the_spread_weight_weights_and_still_tracks() {
+    use lio_core::flat::PlaneOptions;
+    let mut cfg = room_config();
+    cfg.plane = PlaneOptions {
+        spread_weight: 1.0,
+        ..PlaneOptions::default()
+    };
+    let (outs, _) = walk(cfg, false);
+    let (mut kept, mut weight) = (0, 0.0);
+    for o in outs.iter().filter(|o| o.kind == FrameKind::Updated) {
+        kept += o.plane.kept();
+        weight += o.plane.weight_sum;
+    }
+    let mean = weight / kept as f64;
+    eprintln!(
+        "spread weight 1 in the room: mean weight {mean:.3}, worst end pose {:.1} mm",
+        worst_end_pose(&outs) * 1e3
+    );
+    assert!(mean > 0.3 && mean < 1.0, "mean weight {mean:.3}");
+    assert!(worst_end_pose(&outs) < 0.03);
+}
