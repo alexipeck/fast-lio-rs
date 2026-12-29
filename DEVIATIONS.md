@@ -53,6 +53,14 @@ These read the estimator's results and never feed back into it.
   - The switch moves a whole path by centimetres: 6 to 91 mm in the middle case over eight runs of 1 to 3 minutes, 106 mm at most. It does so in the indoor walks too, where no frame ended early. That is FAST-LIO's response to any change of no physical size, not the size of this fault, so runs made with and without the switch must not be mixed.
   - Off, nothing changes (the golden tests).
 - **Per-frame residual statistics** in `FrameOutput` (`residual_mean`, `prior_map_features`, `prior`): outputs only.
+- **A flatness gate, a spread weight and a random drop for the five neighbours of a match** (`lio-core/src/flat.rs`, `LioConfig::plane`; `src/laserMapping.cpp`, `h_share_model`, and `include/common_lib.h`, `esti_plane`).
+  - FAST-LIO accepts the plane through a point's five nearest map points when none of the five lies more than 0.1 m off it, and the point itself within about 0.11 m times the square root of its range. Both are absolute distances. Neither looks at the shape of the five: a set less than 0.1 m thick passes whatever it is, five points along a stem pass with a plane whose tilt about the stem is set by where the world's origin happens to be, and all matches vote with the same weight.
+  - The shape is taken from the scatter of the five about their centre: its three principal standard deviations, called length, width and thickness.
+  - The gate (`PlaneGate`) leaves a match out when the thickness is more than a given share of the width, or when the width is under a given least size.
+  - The spread weight multiplies the match's row by the square root of `((width - thickness) / length)^k`, as the incidence weight does with its own factor.
+  - The random drop leaves out a given share of the matches that would be kept, by a hash of the frame's time and the point's index. It is a control: a gain that the gate shares with it comes from thinning, not from flatness.
+  - `FrameOutput::plane` counts what was left out. `Lio::match_log` hands out every match of a frame's last iteration with its shape and what became of it; measuring changes no result.
+  - Off, nothing of this runs and nothing changes (the golden tests; `tests/synthetic.rs` checks that the log moves no pose).
 
 ## Implementation differences that do not change results
 

@@ -37,7 +37,7 @@ use std::sync::{Arc, OnceLock};
 
 use keyframe::Keyframe;
 use math::{Pose, mul, norm, sub, transpose};
-use pipefitter::{Node, NodeContext, PipelineGraphBuilder, Pipefitter, PipefitterConfig, anchor};
+use pipefitter::{Node, NodeContext, Pipefitter, PipefitterConfig, PipelineGraphBuilder, anchor};
 use register::{Match, RegisterConfig, Target, Window, register};
 
 #[derive(Clone, Copy, Debug)]
@@ -228,8 +228,8 @@ pub fn run_jobs(
     let mut builder = PipelineGraphBuilder::<Job, String>::new();
     let input = builder.input();
     let out = builder.add_node(input, anchor(RegisterNode(shared)).fixed_threads(threads));
-    let pipefitter =
-        Pipefitter::start(PipefitterConfig::default(), builder.finish(out)).map_err(|e| e.to_string())?;
+    let pipefitter = Pipefitter::start(PipefitterConfig::default(), builder.finish(out))
+        .map_err(|e| e.to_string())?;
     let sender = pipefitter.sender();
     let receiver = pipefitter.receiver();
     let feed = jobs.to_vec();
