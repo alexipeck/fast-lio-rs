@@ -170,9 +170,14 @@ fn a_move_the_held_out_trees_gain_by_is_kept_as_always_makes_it() {
     // the solve mends that too. (Without this the solve leaves a pass a fraction of a millimetre
     // rougher than it found it, and the trial puts back a move that brings the passes together
     // by 0.10 m: its second condition has no least size.)
-    let dir = shaken("kept", 48, |_| 0.10, |_, k| {
-        if k % 2 == 0 { 0.02 } else { -0.02 }
-    });
+    let dir = shaken(
+        "kept",
+        48,
+        |_| 0.10,
+        |_, k| {
+            if k % 2 == 0 { 0.02 } else { -0.02 }
+        },
+    );
     for more in SETS {
         let (trial, always) = (run(&dir, "trial", more), run(&dir, "always", more));
         assert!(word(&trial).contains("it moved the path"), "{}", trial.1);
@@ -241,10 +246,13 @@ fn a_move_that_makes_one_pass_rougher_is_put_back_as_never_leaves_it() {
         let last = word(&trial);
         assert!(last.contains("put the path back"), "{}", trial.1);
         assert!(
-            last.contains("is rougher on the moved path by more than chance, though two passes agree better"),
+            last.contains("is rougher on the moved path by more than chance and by 1.0 mm or more, though two passes agree better"),
             "{last}"
         );
-        assert!(last.contains("and the interval must reach 0"), "{last}");
+        assert!(
+            last.contains("the interval must reach 0 or the change be under 1.0 mm"),
+            "{last}"
+        );
         assert!(!last.contains("WARNING"), "{last}");
         assert_eq!(differ(&trial, &never), Vec::<String>::new());
         assert_eq!(trial.0["trajectory.tum"], trial.0["base.tum"]);
@@ -302,6 +310,23 @@ fn a_trial_with_nothing_to_judge_by_is_refused() {
         let said = String::from_utf8(done.stderr).unwrap();
         assert!(
             said.contains("--anchor trial judges by the trees held out"),
+            "{said}"
+        );
+        assert!(!dir.join("out").exists());
+    }
+    // Nor with --wide: the trial would judge the trees before --wide joins the trunks.
+    for wide in ["--wide", "--wide-score"] {
+        let done = Command::new(env!("CARGO_BIN_EXE_lio-loop"))
+            .arg(&dir)
+            .arg(dir.join("out"))
+            .args(["--no-loops", "--anchor", "trial"])
+            .args([&with[..], &["4", wide]].concat())
+            .output()
+            .unwrap();
+        assert_eq!(done.status.code(), Some(2));
+        let said = String::from_utf8(done.stderr).unwrap();
+        assert!(
+            said.contains("--anchor trial does not go with --wide"),
             "{said}"
         );
         assert!(!dir.join("out").exists());

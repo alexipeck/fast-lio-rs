@@ -591,6 +591,10 @@ pub struct AnchorConfig {
     /// be trusted: on made-up units that agree no better, 10 let up to 3.9 in 100 through and 4
     /// let 8.
     pub trial_patches: usize,
+    /// It refuses a move for rougher passes only if they are rougher by more than chance and the
+    /// change at the median is at least this (m). Without it a roughening too small to matter,
+    /// if it is sure, undoes a move that brings the passes together.
+    pub trial_rough: f64,
     /// Pairs of passes further apart in time than this (s) are also reported on their own.
     pub gate_far: f64,
     /// Each return in a sighting's circle fit weighted by cos^k θ, θ its ray's incidence on the
@@ -641,6 +645,7 @@ impl Default for AnchorConfig {
             gate_pairs: 10,
             trial_patch: 10.0,
             trial_patches: 10,
+            trial_rough: 0.001,
             gate_far: 150.0,
             incidence_weight: 0.0,
         }
@@ -1385,7 +1390,8 @@ pub fn score(fits: &[Fit], kfs: &[Keyframe], poses: &[Pose], cfg: &AnchorConfig)
     for f in fits {
         by.entry((f.tree, f.slice)).or_default().push(f);
     }
-    let (mut within, mut across, mut of, mut pairs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut within, mut across, mut of, mut pairs) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for ((tree, slice), mut list) in by {
         list.sort_by_key(|f| f.k);
         let mut passes: Vec<Vec<&Fit>> = Vec::new();
@@ -1770,7 +1776,7 @@ pub fn trial(
     }
     out.verdict = match out.rougher_interval {
         _ if together.1 >= 0.0 => Verdict::NotBetter,
-        Some((lo, _)) if lo > 0.0 => Verdict::Rougher,
+        Some((lo, _)) if lo > 0.0 && out.rougher >= cfg.trial_rough => Verdict::Rougher,
         _ => Verdict::Kept,
     };
     out.keep = out.verdict == Verdict::Kept;
@@ -2605,6 +2611,44 @@ pub fn write_fits(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A solve undone gives back the path it started from and the lens calibration it was given,
+    /// and keeps no count of the solve.
+    #[test]
+    fn a_solve_undone_leaves_the_path_and_the_lens_calibration_as_given() {
+        let start = vec![Pose::IDENTITY; 3];
+        let theta0 = vec![[0.0; CAL]; 2];
+        let mut moved = start.clone();
+        moved[1].t[0] = 0.1;
+        let mut sol = Solution {
+            poses: moved,
+            drift: Drift {
+                gap: 0.1,
+                pairs: 12,
+                far: None,
+                noise: 0.01,
+                run: true,
+            },
+            offset: [0.0; 2],
+            raw: Vec::new(),
+            before: Vec::new(),
+            after: Vec::new(),
+            landmarks: 7,
+            sigma: 0.01,
+            sigma_loose: 0.03,
+            rounds: vec![0.1, 0.01],
+            calib: vec![[0.01; CAL]; 2],
+            calib_cov: Some(vec![vec![1.0]]),
+            wide: None,
+            coarse: 1,
+            traces: None,
+        };
+        sol.put_back(&start, &theta0);
+        assert!(sol.poses.iter().all(|p| p.t == [0.0; 3]));
+        assert_eq!(sol.calib, theta0);
+        assert!(sol.calib_cov.is_none());
+        assert!(sol.landmarks == 0 && sol.rounds.is_empty() && sol.coarse == 0);
+    }
 
     #[test]
     fn incidence_weight_on_the_circle() {

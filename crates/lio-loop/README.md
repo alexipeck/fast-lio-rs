@@ -92,7 +92,9 @@ trees held out of the solve (`--hold-out`) judge the move, since they had no par
   so trees drawn one by one would give too narrow an interval. The draws start from a fixed seed, so the
   same input gives the same answer.
 - *Kept:* only if the 95 % interval of the gap's change lies wholly under zero (the passes come
-  together), and that of the scatter's change does not lie wholly over zero (one pass is not rougher).
+  together), and one pass is not rougher: the interval of the scatter's change does not lie wholly over
+  zero, or the change at the median is under 1 mm. A roughening must be both sure and at least 1 mm to
+  undo a move.
   The output is then that of `always`, file for file: the path that was judged, solved with three
   quarters of the trees. It is not solved again with all of them, as nothing would have judged that path.
 - *Not kept:* the output is that of `never`, file for file. The closing line says which of the two
@@ -110,13 +112,40 @@ at the gap alone. It can now refuse a move because single passes got rougher, it
 wider, it needs 10 patches where it needed 10 trees (so some recordings it judged before now get the
 `WARNING`), and its closing line has more in it. `check`, `always` and `never` are as they were.
 
-*How far it can be trusted.* The trial is an option, not the default. On a simulated site, where the true
-path is known, it was tried on 80 solves (28 Dec 2026): it kept 4 moves that, judged by the true path,
-drew trunks more blurred, all on a path the pass had already mended once, and it could not judge 21 for
-want of patches. The drift check kept no such move there, and took every clear gain. The second condition
-has no least size: on a made-up recording it put back a move that closed two passes from 100 mm to 0
-because one pass got 0.15 mm rougher. Held-out trees are seen from the same keyframes as the trees in the
-solve, so they are not a wholly independent witness.
+*Changed on 29 Dec 2026.* The second condition has a least size of 1 mm. Before, any sure roughening
+undid a move: on a made-up recording a move that closed two passes from 100 mm to 0 was put back because
+one pass got 0.15 mm rougher. `--anchor trial` is now refused together with `--wide` or `--wide-score`.
+
+*How far it can be trusted.* The trial is an option, not the default. Four things are known against it.
+
+- On a simulated site, where the true path is known, it was tried on 80 solves (28 Dec 2026): it kept 4
+  moves that, judged by the true path, drew trunks more blurred, all on a path the pass had already
+  mended once, and it could not judge 21 for want of patches. The drift check kept no such move there,
+  and took every clear gain. The least size changes none of those 80.
+- Held-out trees are seen from the same keyframes as the trees in the solve, so they are not a wholly
+  independent witness.
+- Its answer can hang on which quarter of the trees is held out. On one real recording a reviewer drew
+  the quarter at random 400 times: about half of the draws kept the move and half put it back. Near the
+  edge of either condition, one run of the trial is a coin toss. Run it with another `--hold-out` share
+  before believing it.
+- One millimetre is not the same demand on every scanner. One pass scatters about 3 mm on clean
+  simulated trunks, 8 to 10 mm with a handheld scanner in a forest, and about 40 mm with a scanner flown
+  over one: fifteen times apart. A roughening of 1 mm is a third of the scatter in the first case and a
+  fortieth in the last. The size was chosen on the handheld recordings and has not been shown to carry
+  over.
+
+*Known limits of the trial.*
+
+- It judges across each sighting's line of sight as that line lay on the path as it came. A move that
+  turns a keyframe turns its line of sight too, and the judge does not follow. For the turns a solve
+  makes, fractions of a degree, that is far under the scatter; it would matter for a move that turns
+  keyframes by degrees.
+- Not with `--wide`. There the pass joins trunks that the tree table holds twice, and the trial would
+  judge the trees as the table numbers them, so a trunk split in two by drift would be missing from the
+  judgement. The program refuses the pair.
+- The undoing of a refused move is tested on made-up recordings with `--scale` and `--window`. With
+  `--imu-factors` and with `--photo-calib` it is tested piece by piece (the IMU state, the gravity offset
+  and the lens calibration are each shown to be put back), not on a whole run.
 
 What the pass does with the sightings:
 

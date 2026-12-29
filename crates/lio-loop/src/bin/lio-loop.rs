@@ -76,8 +76,8 @@ across the line of sight, than --drift-factor times the scatter within a pass (-
 --anchor always solves whatever the trunks say, never only reports. --anchor trial solves as always
 does, then asks the trees held out: the path is moved only if two passes put them closer together, across
 the line of sight, by more than chance, and one pass over such a trunk is not rougher by more than chance
-(the 95 % interval of each change, the trees drawn again 10000 times from a fixed seed by patches of 10 m:
-under zero for the first, not over zero for the second). OUT is then as with always, else as with never,
+and by 1 mm or more (the 95 % interval of each change, the trees drawn again 10000 times from a fixed seed
+by patches of 10 m: under zero for the first; for the second not over zero, or the change under 1 mm). OUT is then as with always, else as with never,
 file for file. It needs 10 patches of 10 m that hold a tree held out and seen on two passes, else the path
 is left with a warning. It judges sideways only: what --ground or --terrain do to the heights is kept or
 dropped with the rest.
@@ -539,6 +539,12 @@ fn parse_args() -> Result<Args, String> {
                 .into(),
         );
     }
+    if anchor.gate == anchor::Gate::Trial && wide.is_some() {
+        return Err(
+            "--anchor trial does not go with --wide or --wide-score: it would judge the trees as the table numbers them, before --wide joins a trunk the table holds twice"
+                .into(),
+        );
+    }
     if (imu_walk || imu_fixed.is_some()) && !imu_on {
         return Err("--imu-bias and --imu-bias-fixed need --imu-factors".into());
     }
@@ -824,12 +830,13 @@ fn trial_line(t: &anchor::Trial, cfg: &AnchorConfig) -> String {
         "Judged by {} trees seen twice in {} patches of {:.0} m ({} pairs of passes) and {} passes",
         t.trees, t.patches, cfg.trial_patch, t.pairs, t.passes
     );
+    let least = 1e3 * cfg.trial_rough;
     match t.verdict {
         anchor::Verdict::Kept => format!(
-            "tree-anchor pass: it moved the path, because the trees kept out of the solve agree better on the moved path by more than chance, and one pass over such a trunk is not rougher by more than chance. {gap}. {scatter}. {by}"
+            "tree-anchor pass: it moved the path, because the trees kept out of the solve agree better on the moved path by more than chance, and one pass over such a trunk is not rougher by more than chance and by {least:.1} mm or more. {gap}. {scatter}. {by}"
         ),
         anchor::Verdict::Rougher => format!(
-            "tree-anchor pass: it tried a move and put the path back, because one pass over a trunk kept out of the solve is rougher on the moved path by more than chance, though two passes agree better. {scatter}, and the interval must reach 0. {gap}. {by} (--anchor always moves it anyway)"
+            "tree-anchor pass: it tried a move and put the path back, because one pass over a trunk kept out of the solve is rougher on the moved path by more than chance and by {least:.1} mm or more, though two passes agree better. {scatter}, and to move it the interval must reach 0 or the change be under {least:.1} mm. {gap}. {by} (--anchor always moves it anyway)"
         ),
         _ => format!(
             "tree-anchor pass: it tried a move and put the path back, because the trees kept out of the solve do not agree better on the moved path by more than chance. {gap}, and the whole interval must be under 0. {scatter}. {by} (--anchor always moves it anyway)"
@@ -2954,7 +2961,7 @@ mod tests {
         assert!(near(t.interval, -0.05, -0.05), "{t:?}");
         assert!(near(t.rougher_interval, 0.0, 0.0), "{t:?}");
         assert!(
-            line.starts_with("tree-anchor pass: it moved the path, because the trees kept out of the solve agree better on the moved path by more than chance, and one pass over such a trunk is not rougher by more than chance."),
+            line.starts_with("tree-anchor pass: it moved the path, because the trees kept out of the solve agree better on the moved path by more than chance, and one pass over such a trunk is not rougher by more than chance and by 1.0 mm or more."),
             "{line}"
         );
         assert!(
@@ -3011,10 +3018,13 @@ mod tests {
         assert!(near(t.rougher_interval, 0.004, 0.004), "{t:?}");
         assert!((t.rougher - 0.004).abs() < 1e-9, "{t:?}");
         assert!(
-            line.starts_with("tree-anchor pass: it tried a move and put the path back, because one pass over a trunk kept out of the solve is rougher on the moved path by more than chance, though two passes agree better. One pass scatters 0.0100 m before and 0.0140 m after: pass by pass a change of +4.00 mm (95 % interval +4.00 to +4.00 mm), and the interval must reach 0. Two passes put such a trunk 0.1000 m apart before and 0.0500 m after"),
+            line.starts_with("tree-anchor pass: it tried a move and put the path back, because one pass over a trunk kept out of the solve is rougher on the moved path by more than chance and by 1.0 mm or more, though two passes agree better. One pass scatters 0.0100 m before and 0.0140 m after: pass by pass a change of +4.00 mm (95 % interval +4.00 to +4.00 mm), and to move it the interval must reach 0 or the change be under 1.0 mm. Two passes put such a trunk 0.1000 m apart before and 0.0500 m after"),
             "{line}"
         );
-        assert!(line.ends_with("(--anchor always moves it anyway)"), "{line}");
+        assert!(
+            line.ends_with("(--anchor always moves it anyway)"),
+            "{line}"
+        );
         assert!(!line.contains("WARNING"), "{line}");
         // Rougher in seven patches of twelve and smoother in five: that may be chance, and the
         // move is kept.
@@ -3027,6 +3037,22 @@ mod tests {
             line.contains("pass by pass a change of +4.00 mm (95 % interval -4.00 to +4.00 mm)"),
             "{line}"
         );
+    }
+
+    /// Rougher for sure, but by less than the least size, does not undo a move: every pass is
+    /// 0.9 mm rougher and the move is kept; at 1.1 mm it is put back.
+    #[test]
+    fn a_trial_keeps_a_move_that_makes_one_pass_rougher_by_under_a_millimetre() {
+        let (t, line) = tried(48, 1, |_| 0.10, 0.0009);
+        assert!(near(t.rougher_interval, 0.0009, 0.0009), "{t:?}");
+        assert!(t.keep && t.verdict == anchor::Verdict::Kept, "{t:?}");
+        assert!(
+            line.contains("is not rougher by more than chance and by 1.0 mm or more")
+                && line.contains("a change of +0.90 mm (95 % interval +0.90 to +0.90 mm)"),
+            "{line}"
+        );
+        let (t, _) = tried(48, 1, |_| 0.10, 0.0011);
+        assert!(!t.keep && t.verdict == anchor::Verdict::Rougher, "{t:?}");
     }
 
     /// A pass can be rougher over a trunk that no second pass saw, and it counts: twelve trunks
@@ -3106,7 +3132,10 @@ mod tests {
         let (t, line) = tried(48, 4, |_| 0.10, 0.0);
         assert!(!t.keep && t.interval.is_none(), "{t:?}");
         assert!(t.trees == 12 && t.patches == 3, "{t:?}");
-        assert!(line.contains("Only 3 patches of 10 m hold a tree"), "{line}");
+        assert!(
+            line.contains("Only 3 patches of 10 m hold a tree"),
+            "{line}"
+        );
         let (_, line) = tried(4, 1, |_| 0.10, 0.0);
         assert!(line.contains("Only 1 patch of 10 m holds a tree"), "{line}");
         let (_, line) = tried(3, 1, |_| 0.10, 0.0);
