@@ -384,6 +384,13 @@ fn poses_and_rays_match_the_ground_truth() {
 /// The room walked with a given configuration: every frame's output, and with `log` the
 /// number of match records the last frame left.
 fn walk(cfg: LioConfig, log: bool) -> (Vec<FrameOutput>, usize) {
+    let (outs, lio) = walk_lio(cfg, log);
+    let logged = lio.match_log.as_ref().map_or(0, Vec::len);
+    (outs, logged)
+}
+
+/// As [`walk`], handing back the filter itself.
+fn walk_lio(cfg: LioConfig, log: bool) -> (Vec<FrameOutput>, Lio) {
     let mut lio = Lio::new(cfg);
     if log {
         lio.match_log = Some(Vec::new());
@@ -408,8 +415,7 @@ fn walk(cfg: LioConfig, log: bool) -> (Vec<FrameOutput>, usize) {
         );
         outs.extend(lio.step());
     }
-    let logged = lio.match_log.as_ref().map_or(0, Vec::len);
-    (outs, logged)
+    (outs, lio)
 }
 
 fn room_config() -> LioConfig {
@@ -535,4 +541,69 @@ fn the_spread_weight_weights_and_still_tracks() {
     );
     assert!(mean > 0.3 && mean < 1.0, "mean weight {mean:.3}");
     assert!(worst_end_pose(&outs) < 0.03);
+}
+
+/// The room walked with the level hold on, given in each of its two ways: the hold begins from
+/// the two seconds of standing, takes the accelerometer's readings while the sensor swings about,
+/// agrees with the filter's own gravity, and the path is the room's as before.
+#[test]
+fn the_level_hold_begins_from_standing_and_keeps_the_room() {
+    use lio_core::level::{Give, LevelHold};
+    let (plain, lio) = walk_lio(room_config(), false);
+    assert!(lio.level_report().is_none(), "the hold is off unless asked for");
+    let ends = |outs: &[FrameOutput]| outs.last().map(|o| (o.state.pos, o.state.rot));
+    let mut seen = vec![ends(&plain)];
+    for give in [Give::Apart, Give::Joint] {
+        let mut cfg = room_config();
+        cfg.level = Some(LevelHold {
+            stand: 1.5,
+            give,
+            ..LevelHold::default()
+        });
+        let (outs, lio) = walk_lio(cfg, false);
+        let r = lio.level_report().expect("a report with the hold on");
+        let (t0, t1) = r.stand.expect("the hold began");
+        eprintln!(
+            "level hold {give:?}: stood {t0:.3} to {t1:.3} s, {} frames, {} of {} readings taken, \
+             {:.2} mrad from the filter's gravity, worst end pose {:.1} mm (plain {:.1} mm)",
+            r.frames,
+            r.accepted,
+            r.judged,
+            r.against_gravity * 1e3,
+            worst_end_pose(&outs) * 1e3,
+            worst_end_pose(&plain) * 1e3
+        );
+        assert!(t0 <= 0.2 && t1 <= STILL, "stood from {t0} to {t1}");
+        assert!(r.bias.norm() < 1e-6 && r.restarts == 0);
+        let updated = outs.iter().filter(|o| o.kind == FrameKind::Updated).count();
+        assert!(r.frames + 20 >= updated && r.frames <= outs.len(), "{} of {updated}", r.frames);
+        assert!(r.accepted * 10 >= r.judged * 9, "{} of {} readings taken", r.accepted, r.judged);
+        assert!(r.against_gravity < 5e-3, "{} rad from the filter's gravity", r.against_gravity);
+        assert!(worst_end_pose(&outs) < 0.03);
+        // The level of the poses: with the hold it is the true one more nearly than without.
+        let level = |outs: &[FrameOutput]| {
+            let up = Vec3::new(0.0, 0.0, 1.0);
+            let off = outs.iter().filter(|o| o.kind == FrameKind::Updated && o.lidar_end_time > 3.0).map(|o| {
+                let seen = o.state.rot.conjugate().rotate(&up);
+                seen.cross(&imu_pose(o.lidar_end_time).1.conjugate().rotate(&up)).norm()
+            });
+            let (mut worst, mut sum, mut n) = (0.0f64, 0.0, 0.0);
+            for v in off {
+                worst = worst.max(v);
+                sum += v * v;
+                n += 1.0;
+            }
+            (worst, (sum / n).sqrt())
+        };
+        let ((held_worst, held_rms), (plain_worst, plain_rms)) = (level(&outs), level(&plain));
+        eprintln!(
+            "level off the true one after 3 s, mrad: held worst {:.3} rms {:.3}; plain worst {:.3} rms {:.3}",
+            held_worst * 1e3, held_rms * 1e3, plain_worst * 1e3, plain_rms * 1e3
+        );
+        assert!(held_worst < 3e-3, "level off by {held_worst} rad");
+        // The hold reaches the update, and each way of giving it is a different update: no two
+        // of the three walks end on the same bits.
+        assert!(!seen.contains(&ends(&outs)), "{give:?} ends as a walk before it did");
+        seen.push(ends(&outs));
+    }
 }

@@ -14,6 +14,7 @@ use crate::imu_init::ImuMeasurement;
 use crate::imu_process::{
     ImuProcess, Integration, MeasureGroup, Timeline, backward_timeline, compensate, compensate_each,
 };
+use crate::level::{LevelHold, LevelReport, Reference};
 use crate::mat::{Mat3, Vec3};
 use crate::plane::{NUM_MATCH_POINTS, esti_plane};
 use crate::point::Point;
@@ -71,6 +72,9 @@ pub struct LioConfig {
     /// Not FAST-LIO: a flatness gate, a spread weight and a random drop for the five neighbours
     /// of each match (see [`crate::flat`]). The default, everything off, is FAST-LIO.
     pub plane: PlaneOptions,
+    /// Not FAST-LIO: a hold on the level from the motion sensor, given to every scan update
+    /// (see [`crate::level`]). `None` (the default) is FAST-LIO.
+    pub level: Option<LevelHold>,
 }
 
 impl Default for LioConfig {
@@ -99,6 +103,7 @@ impl Default for LioConfig {
             incidence_weight: 0.0,
             first_pose_time: false,
             plane: PlaneOptions::default(),
+            level: None,
         }
     }
 }
@@ -206,6 +211,8 @@ pub struct Lio {
     /// frame's last iteration, whatever became of it (the list is replaced frame by frame).
     /// Measuring the neighbourhoods changes no result.
     pub match_log: Option<Vec<MatchRecord>>,
+    /// The level hold at work, with [`LioConfig::level`] set.
+    level: Option<Reference>,
 }
 
 impl Lio {
@@ -218,7 +225,9 @@ impl Lio {
             midpoint: cfg.imu_midpoint,
         });
         imu.set_first_pose_time(cfg.first_pose_time);
+        let level = cfg.level.map(Reference::new);
         Self {
+            level,
             cfg,
             kf: Esekf::default(),
             imu,
@@ -272,6 +281,11 @@ impl Lio {
             .as_ref()
             .filter(|r| r.input.is_none())
             .map(|r| r.lv)
+    }
+
+    /// What the level hold did so far, with [`LioConfig::level`] set.
+    pub fn level_report(&self) -> Option<LevelReport> {
+        self.level.as_ref().map(Reference::report)
     }
 
     /// Size of the corrected map, once installed.
@@ -535,8 +549,19 @@ impl Lio {
         if self.cfg.imu_substeps > 1 {
             self.imu.set_next_imu(self.imu_buffer.front().copied());
         }
+        // The level hold needs the state the last frame ended with, beside the one carried on.
+        let before = self.level.is_some().then_some(self.kf.x);
         let processed = self.imu.process(&meas, &mut self.kf);
         self.meas = meas;
+        if let (Some(level), Some(before)) = (self.level.as_mut(), before) {
+            level.feed(
+                &self.meas.imu,
+                self.meas.lidar_end_time,
+                &before,
+                &self.kf.x,
+                processed.is_some(),
+            );
+        }
         let Some((undistorted, timeline)) = processed else {
             return self.output(FrameKind::ImuInit, None, 0, 0);
         };
@@ -686,6 +711,7 @@ impl Lio {
             let held = &mut self.plane_held[..n];
             let extrinsic_est = self.cfg.extrinsic_est_en;
             let inc_weight = self.cfg.incidence_weight;
+            let level = self.level.as_ref();
             let body = down_body;
             self.kf.update_iterated_dyn_share_modified(
                 LASER_POINT_COV,
@@ -734,6 +760,12 @@ impl Lio {
                         d.h_x.extend_from_slice(&rows);
                         d.h.extend_from_slice(&h);
                         d.valid = true;
+                    }
+                    if let Some(level) = level {
+                        let (given, freed) =
+                            level.rows(s, LASER_POINT_COV, eff, &mut d.h_x, &mut d.h);
+                        d.freed = freed;
+                        d.valid |= given;
                     }
                 },
             );

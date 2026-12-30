@@ -10,6 +10,7 @@ pub mod flat;
 pub mod ikd_tree;
 pub mod imu_init;
 pub mod imu_process;
+pub mod level;
 pub mod lio;
 pub mod mat;
 pub mod plane;

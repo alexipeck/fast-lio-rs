@@ -2,6 +2,7 @@
 //! `include/IKFoM_toolkit/esekfom/esekfom.hpp`), with the dense code path
 //! FAST-LIO compiles (`USE_sparse` undefined).
 
+use crate::level::Freed;
 use crate::mat::{Mat, Mat3, Vec2, Vec3};
 use crate::process::{self, Input, NOISE_DOF, ProcessNoise};
 use crate::so3;
@@ -97,6 +98,9 @@ pub struct DynShare {
     /// rotation, LiDAR-to-IMU rotation and LiDAR-to-IMU translation.
     pub h_x: Vec<[f64; 12]>,
     pub h: Vec<f64>,
+    /// Not FAST-LIO: with the level hold given apart ([`crate::level::Give::Apart`]), the rows
+    /// that are to say nothing about the level. `None` (always, without that hold) is FAST-LIO.
+    pub freed: Option<Freed>,
 }
 
 fn get3(v: &Mat<DOF, 1>, at: usize) -> Vec3 {
@@ -179,7 +183,23 @@ impl Esekf {
                 self.p.set_block(0, at, &(cols * res.transpose()));
             }
 
-            if DOF > m {
+            if let Some(freed) = dyn_share.freed {
+                // Not FAST-LIO: the level hold given apart. The same solve as the branch for
+                // many measurements below, from the rows' sums, with the scan's part of them
+                // made blind to the level first.
+                let (hth, hty) = freed.information(&dyn_share.h_x, &dyn_share.h);
+                let mut p_temp = (self.p / r).inverse();
+                for a in 0..12 {
+                    for b in 0..12 {
+                        p_temp[(a, b)] += hth[(a, b)];
+                    }
+                }
+                let p_inv = p_temp.inverse();
+                let p_inv12: Mat<DOF, 12> = p_inv.block(0, 0);
+                k_h = p_inv12 * hty;
+                k_x = Cov::zeros();
+                k_x.set_block(0, 0, &(p_inv12 * hth));
+            } else if DOF > m {
                 // Fewer measurements than states: K = P·Hᵀ·(H·P·Hᵀ/R + I)⁻¹/R.
                 let h_cur: Vec<f64> = dyn_share
                     .h_x
