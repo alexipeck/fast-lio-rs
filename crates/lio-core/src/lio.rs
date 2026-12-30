@@ -19,6 +19,7 @@ use crate::mat::{Mat3, Vec3};
 use crate::plane::{NUM_MATCH_POINTS, esti_plane};
 use crate::point::Point;
 use crate::prior::{self, PosePrior, PriorConfig, PriorUse, RerunInput};
+use crate::scope::WeightScope;
 use crate::so3::Quat;
 use crate::state::{DOF, State};
 use crate::voxel;
@@ -65,6 +66,13 @@ pub struct LioConfig {
     /// ray on its matched map plane, cos held at or above cos 85°, so no point is dropped for it);
     /// this is k. 0 (the default) is FAST-LIO, every row alike.
     pub incidence_weight: f64,
+    /// Not FAST-LIO: which matches [`Self::incidence_weight`] acts on, and two controls for tests
+    /// of it (see [`crate::scope`]). The default, every match and no control, is the weight as it
+    /// was before the scope existed.
+    pub incidence_scope: WeightScope,
+    /// Not FAST-LIO: every point-to-plane row weighted by this, whatever its incidence (as if the
+    /// laser's noise variance were divided by it). 1 (the default) is FAST-LIO.
+    pub match_weight: f64,
     /// Not FAST-LIO: every point is moved by the pose of its own time, also in a frame whose
     /// predecessor ended early ([`ImuProcess::set_first_pose_time`]). False (the default) is
     /// FAST-LIO.
@@ -101,6 +109,8 @@ impl Default for LioConfig {
             imu_substeps: 0,
             imu_midpoint: false,
             incidence_weight: 0.0,
+            incidence_scope: WeightScope::default(),
+            match_weight: 1.0,
             first_pose_time: false,
             plane: PlaneOptions::default(),
             level: None,
@@ -710,7 +720,11 @@ impl Lio {
             let from_prior = &mut self.point_from_prior[..n];
             let held = &mut self.plane_held[..n];
             let extrinsic_est = self.cfg.extrinsic_est_en;
-            let inc_weight = self.cfg.incidence_weight;
+            let weights = RowWeights {
+                power: self.cfg.incidence_weight,
+                scope: self.cfg.incidence_scope,
+                all: self.cfg.match_weight,
+            };
             let level = self.level.as_ref();
             let body = down_body;
             self.kf.update_iterated_dyn_share_modified(
@@ -728,7 +742,7 @@ impl Lio {
                         from_prior,
                         held,
                         extrinsic_est,
-                        inc_weight,
+                        &weights,
                         &plane,
                         log.as_mut(),
                         d,
@@ -884,6 +898,22 @@ pub fn body_to_world(p: &Point, s: &State) -> Point {
 /// signed point-to-plane distance.
 type Match = Option<([f32; 3], f32)>;
 
+/// The weights of the point-to-plane rows that are not FAST-LIO's: [`LioConfig::incidence_weight`],
+/// [`LioConfig::incidence_scope`] and [`LioConfig::match_weight`].
+struct RowWeights {
+    power: f64,
+    scope: WeightScope,
+    all: f64,
+}
+
+impl RowWeights {
+    /// Whether the rows are weighted the way that came with the scope (false: the code as it
+    /// was before, the same arithmetic in the same order).
+    fn scoped(&self) -> bool {
+        self.all != 1.0 || (self.power != 0.0 && self.scope.active())
+    }
+}
+
 /// [`LioConfig::plane`] with what its random drop hashes for this frame.
 struct PlaneJob {
     options: PlaneOptions,
@@ -907,7 +937,7 @@ fn h_share_model(
     from_prior: &mut [bool],
     held: &mut [Option<MatchRecord>],
     extrinsic_est: bool,
-    inc_weight: f64,
+    weights: &RowWeights,
     plane: &PlaneJob,
     mut log: Option<&mut Vec<MatchRecord>>,
     d: &mut DynShare,
@@ -952,17 +982,29 @@ fn h_share_model(
             }
             *sel = false;
             let record =
-                |residual: f32, outcome: Outcome, weight: f64, spread: Spread| MatchRecord {
-                    point: [world.x, world.y, world.z],
-                    spread,
-                    residual,
-                    outcome,
-                    weight,
+                |residual: f32, outcome: Outcome, weight: f64, spread: Spread, normal: [f32; 3]| {
+                    MatchRecord {
+                        point: [world.x, world.y, world.z],
+                        spread,
+                        residual,
+                        outcome,
+                        weight,
+                        normal,
+                    }
                 };
             let Some(abcd) = esti_plane(near, 0.1) else {
-                let r = logging.then(|| record(f32::NAN, Outcome::OffPlane, 0.0, Spread::of(near)));
+                let r = logging.then(|| {
+                    record(
+                        f32::NAN,
+                        Outcome::OffPlane,
+                        0.0,
+                        Spread::of(near),
+                        [f32::NAN; 3],
+                    )
+                });
                 return (None, false, r);
             };
+            let normal = [abcd[0], abcd[1], abcd[2]];
             let pd2 = abcd[0] * world.x + abcd[1] * world.y + abcd[2] * world.z + abcd[3];
             // `float s = 1 - 0.9 * fabs(pd2) / sqrt(p_body.norm())`: computed in
             // double, stored as float, compared in double.
@@ -972,7 +1014,13 @@ fn h_share_model(
                     let spread = Spread::of(near);
                     let (verdict, weight) =
                         flat::judge(&plane.options, &spread, plane.frame, index);
-                    let r = Some(record(pd2, Outcome::Judged(verdict), weight, spread));
+                    let r = Some(record(
+                        pd2,
+                        Outcome::Judged(verdict),
+                        weight,
+                        spread,
+                        normal,
+                    ));
                     if verdict != Verdict::Kept {
                         *held = r;
                         return (None, false, r);
@@ -983,7 +1031,8 @@ fn h_share_model(
                 *sel = true;
                 (Some(([abcd[0], abcd[1], abcd[2]], pd2)), from_prior, None)
             } else {
-                let r = logging.then(|| record(pd2, Outcome::FarFromPlane, 0.0, Spread::of(near)));
+                let r = logging
+                    .then(|| record(pd2, Outcome::FarFromPlane, 0.0, Spread::of(near), normal));
                 (None, false, r)
             }
         })
@@ -996,6 +1045,9 @@ fn h_share_model(
 
     d.h_x.clear();
     d.h.clear();
+    let scoped = weights.scoped();
+    // With the scope: each row's weight from the incidence, and the scan point it belongs to.
+    let (mut scoped_w, mut scoped_i) = (Vec::new(), Vec::new());
     for (i, (m, from_prior, rec)) in matches.iter().enumerate() {
         // 1 unless the spread weight is on: the square root of the row's weight.
         let mut plane_sw = 1.0;
@@ -1041,7 +1093,29 @@ fn h_share_model(
             row[6..9].copy_from_slice(&[b[0], b[1], b[2]]);
             row[9..12].copy_from_slice(&[c[0], c[1], c[2]]);
         }
-        if inc_weight != 0.0 {
+        if scoped {
+            // The row with the weight of its neighbours' shape alone; what the incidence gives it
+            // is kept apart until every row of the frame is known ([`WeightScope::settle`]).
+            let mut w = 1.0;
+            if weights.power != 0.0 {
+                let (range, cos, cos_up) = incidence(s, &be, &norm_vec);
+                if weights.scope.holds(cos_up, range) {
+                    w = weights
+                        .scope
+                        .cosine(cos, range, INCIDENCE_FLOOR_COS)
+                        .powf(weights.power);
+                }
+            }
+            for v in &mut row {
+                *v *= plane_sw;
+            }
+            d.h_x.push(row);
+            d.h.push(-f64::from(*pd2) * plane_sw);
+            scoped_w.push(w);
+            scoped_i.push(i);
+            continue;
+        }
+        if weights.power != 0.0 {
             // The ray in the world (from the LiDAR to the point) against the plane's normal.
             let ray = s.rot.rotate(&s.offset_r_l_i.rotate(&be));
             let (rl, nl) = (ray.norm(), norm_vec.norm());
@@ -1052,7 +1126,7 @@ fn h_share_model(
             } else {
                 1.0
             };
-            let sw = c.max(INCIDENCE_FLOOR_COS).powf(inc_weight).sqrt() * plane_sw;
+            let sw = c.max(INCIDENCE_FLOOR_COS).powf(weights.power).sqrt() * plane_sw;
             for v in &mut row {
                 *v *= sw;
             }
@@ -1071,8 +1145,44 @@ fn h_share_model(
         d.h_x.push(row);
         d.h.push(-f64::from(*pd2));
     }
+    if scoped {
+        weights
+            .scope
+            .settle(&mut scoped_w, &scoped_i, plane.frame, weights.all);
+        for ((row, h), w) in d.h_x.iter_mut().zip(d.h.iter_mut()).zip(&scoped_w) {
+            let sw = w.sqrt();
+            for v in row.iter_mut() {
+                *v *= sw;
+            }
+            *h *= sw;
+        }
+    }
     if d.h_x.is_empty() {
         d.valid = false;
     }
     (d.h_x.len(), stats, plane_stats)
+}
+
+/// For one match: the return's range (m), |cos| of the incidence of its ray on the plane, and
+/// |cos| of the angle between the plane's normal and the filter's up (minus its gravity).
+fn incidence(s: &State, be: &Vec3, norm_vec: &Vec3) -> (f64, f64, f64) {
+    let ray = s.rot.rotate(&s.offset_r_l_i.rotate(be));
+    let (rl, nl) = (ray.norm(), norm_vec.norm());
+    let cos = if rl > 0.0 && nl > 0.0 {
+        ((ray[0] * norm_vec[0] + ray[1] * norm_vec[1] + ray[2] * norm_vec[2]) / (rl * nl))
+            .abs()
+            .min(1.0)
+    } else {
+        1.0
+    };
+    let g = s.grav.vec;
+    let gl = g.norm();
+    let cos_up = if gl > 0.0 && nl > 0.0 {
+        ((g[0] * norm_vec[0] + g[1] * norm_vec[1] + g[2] * norm_vec[2]) / (gl * nl))
+            .abs()
+            .min(1.0)
+    } else {
+        1.0
+    };
+    (rl, cos, cos_up)
 }

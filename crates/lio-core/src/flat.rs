@@ -185,7 +185,7 @@ pub fn judge(o: &PlaneOptions, s: &Spread, frame: u64, index: usize) -> (Verdict
 }
 
 /// A number in [0, 1) from three integers (SplitMix64's finaliser, chained).
-fn unit_hash(seed: u64, a: u64, b: u64) -> f64 {
+pub(crate) fn unit_hash(seed: u64, a: u64, b: u64) -> f64 {
     let mix = |mut z: u64| {
         z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -225,6 +225,8 @@ pub struct MatchRecord {
     pub residual: f32,
     pub outcome: Outcome,
     pub weight: f64,
+    /// The fitted plane's unit normal in the world (NaN when no plane was fitted).
+    pub normal: [f32; 3],
 }
 
 /// What became of a scan point that had five neighbours in reach.
