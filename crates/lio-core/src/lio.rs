@@ -9,7 +9,6 @@ use rayon::prelude::*;
 
 use crate::esekf::{DynShare, Esekf};
 use crate::flat::{self, MatchRecord, Outcome, PlaneOptions, PlaneStats, Spread, Verdict};
-use crate::scope::WeightScope;
 use crate::ikd_tree::{BoxPoint, IkdTree};
 use crate::imu_init::ImuMeasurement;
 use crate::imu_process::{
@@ -19,6 +18,7 @@ use crate::mat::{Mat3, Vec3};
 use crate::plane::{NUM_MATCH_POINTS, esti_plane};
 use crate::point::Point;
 use crate::prior::{self, PosePrior, PriorConfig, PriorUse, RerunInput};
+use crate::scope::WeightScope;
 use crate::so3::Quat;
 use crate::state::{DOF, State};
 use crate::voxel;
@@ -949,21 +949,26 @@ fn h_share_model(
                 return (None, false, *held);
             }
             *sel = false;
-            let record = |residual: f32,
-                          outcome: Outcome,
-                          weight: f64,
-                          spread: Spread,
-                          normal: [f32; 3]| MatchRecord {
-                point: [world.x, world.y, world.z],
-                spread,
-                residual,
-                outcome,
-                weight,
-                normal,
-            };
+            let record =
+                |residual: f32, outcome: Outcome, weight: f64, spread: Spread, normal: [f32; 3]| {
+                    MatchRecord {
+                        point: [world.x, world.y, world.z],
+                        spread,
+                        residual,
+                        outcome,
+                        weight,
+                        normal,
+                    }
+                };
             let Some(abcd) = esti_plane(near, 0.1) else {
                 let r = logging.then(|| {
-                    record(f32::NAN, Outcome::OffPlane, 0.0, Spread::of(near), [f32::NAN; 3])
+                    record(
+                        f32::NAN,
+                        Outcome::OffPlane,
+                        0.0,
+                        Spread::of(near),
+                        [f32::NAN; 3],
+                    )
                 });
                 return (None, false, r);
             };
@@ -977,7 +982,13 @@ fn h_share_model(
                     let spread = Spread::of(near);
                     let (verdict, weight) =
                         flat::judge(&plane.options, &spread, plane.frame, index);
-                    let r = Some(record(pd2, Outcome::Judged(verdict), weight, spread, normal));
+                    let r = Some(record(
+                        pd2,
+                        Outcome::Judged(verdict),
+                        weight,
+                        spread,
+                        normal,
+                    ));
                     if verdict != Verdict::Kept {
                         *held = r;
                         return (None, false, r);
@@ -1057,7 +1068,10 @@ fn h_share_model(
             if weights.power != 0.0 {
                 let (range, cos, cos_up) = incidence(s, &be, &norm_vec);
                 if weights.scope.holds(cos_up, range) {
-                    w = cos.max(INCIDENCE_FLOOR_COS).powf(weights.power);
+                    w = weights
+                        .scope
+                        .cosine(cos, range, INCIDENCE_FLOOR_COS)
+                        .powf(weights.power);
                 }
             }
             for v in &mut row {

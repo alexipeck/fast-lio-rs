@@ -557,7 +557,10 @@ fn the_weight_scope_narrows_the_incidence_weight() {
         walk(cfg, false).0
     };
     let whole = weighted(WeightScope::default());
-    assert!(worst_apart(&plain, &whole) > 1e-6, "the weight moved nothing");
+    assert!(
+        worst_apart(&plain, &whole) > 1e-6,
+        "the weight moved nothing"
+    );
     // A scope that takes every match in is the weight itself, one that takes none in is FAST-LIO:
     // both to rounding, as the scoped rows are multiplied in another order.
     let all_in = weighted(WeightScope {
@@ -570,6 +573,12 @@ fn the_weight_scope_narrows_the_incidence_weight() {
         ..WeightScope::default()
     });
     assert!(worst_apart(&plain, &none_in) < 1e-6);
+    // A lever length beyond every lever leaves every weight at 1: FAST-LIO, to rounding.
+    let no_lever = weighted(WeightScope {
+        lever: Some(1e12),
+        ..WeightScope::default()
+    });
+    assert!(worst_apart(&plain, &no_lever) < 1e-6);
     // Each narrower form is a path of its own, still on the true one, and the same made twice.
     let forms = [
         WeightScope {
@@ -596,11 +605,18 @@ fn the_weight_scope_narrows_the_incidence_weight() {
             deal: Some(1),
             ..WeightScope::default()
         },
+        WeightScope {
+            lever: Some(2.0),
+            ..WeightScope::default()
+        },
     ];
     for scope in forms {
         let outs = weighted(scope);
         assert!(worst_apart(&plain, &outs) > 1e-7, "{scope:?} is FAST-LIO");
-        assert!(worst_apart(&whole, &outs) > 1e-7, "{scope:?} is the whole weight");
+        assert!(
+            worst_apart(&whole, &outs) > 1e-7,
+            "{scope:?} is the whole weight"
+        );
         assert!(worst_end_pose(&outs) < 0.03, "{scope:?}");
         assert_eq!(worst_apart(&outs, &weighted(scope)), 0.0, "{scope:?}");
     }

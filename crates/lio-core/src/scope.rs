@@ -14,6 +14,15 @@
 //!
 //! Limits that are given together must all hold for the weight to act.
 //!
+//! * **By the lever, not the angle** ([`WeightScope::lever`]): `cos θ` is replaced by
+//!   `1 / sqrt(1 + (r tan θ / L)^2)`, r the return's range and L the given length. `r tan θ` is
+//!   the return's lever: how far its range changes across the beam for each radian of beam
+//!   width, so it is what a beam of real width turns into range error on a slanting surface.
+//!   Since `cos θ = 1 / sqrt(1 + tan^2 θ)`, this is the same weight with the slant scaled by
+//!   `r / L`: at range L the two agree, nearer than L a slanting return keeps more of its say
+//!   than the angle alone would leave it, further it keeps less. The result is held at or above
+//!   the same floor as `cos θ`.
+//!
 //! Two more things, both for tests of what the weight does:
 //!
 //! * **The same total** ([`WeightScope::same_total`]): a frame's weights are scaled so that they
@@ -40,6 +49,9 @@ pub struct WeightScope {
     pub beyond_range: Option<f64>,
     /// Only on returns at most this far from the scanner (m).
     pub within_range: Option<f64>,
+    /// The weight follows the return's lever (range times the tangent of its incidence) instead
+    /// of the incidence alone; this is the range (m) at which the two agree.
+    pub lever: Option<f64>,
     /// Each frame's weights scaled to sum to the number of its matches.
     pub same_total: bool,
     /// A control: each frame's weights dealt to its matches in a random order, by this seed.
@@ -76,6 +88,21 @@ impl WeightScope {
             return false;
         }
         true
+    }
+
+    /// The cosine the weight is raised from, for a match whose ray meets its plane at `cos`
+    /// (|cos| of the incidence) from `range` (m): `cos` held at or above `floor`, or with
+    /// [`Self::lever`] its stand-in by the lever, held at or above `floor` as well.
+    pub fn cosine(&self, cos: f64, range: f64, floor: f64) -> f64 {
+        let c = cos.max(floor);
+        match self.lever {
+            Some(length) => {
+                let tan = (1.0 - c * c).max(0.0).sqrt() / c;
+                let t = range * tan / length;
+                (1.0 / (1.0 + t * t).sqrt()).max(floor)
+            }
+            None => c,
+        }
     }
 
     /// The frame's weights as its rows take them: dealt at random if asked for, scaled to the
@@ -119,6 +146,45 @@ mod tests {
         let s = WeightScope::default();
         assert!(!s.active());
         assert!(s.holds(0.0, 0.1) && s.holds(1.0, 100.0));
+    }
+
+    #[test]
+    fn the_lever_scales_the_slant_by_the_range() {
+        let floor = 85.0f64.to_radians().cos();
+        let plain = WeightScope::default();
+        let lever = WeightScope {
+            lever: Some(10.0),
+            ..Default::default()
+        };
+        assert!(lever.active());
+        for deg in [0.0f64, 20.0, 45.0, 60.0, 80.0] {
+            let c = deg.to_radians().cos();
+            // Without a lever: the cosine itself.
+            assert_eq!(plain.cosine(c, 3.0, floor), c);
+            // At the range named the two agree.
+            assert!((lever.cosine(c, 10.0, floor) - c).abs() < 1e-12, "{deg}");
+            if deg > 0.0 {
+                // Nearer, a slanting return keeps more; further, less.
+                assert!(lever.cosine(c, 2.0, floor) > c, "{deg}");
+                assert!(lever.cosine(c, 30.0, floor) < c, "{deg}");
+            } else {
+                assert_eq!(lever.cosine(c, 30.0, floor), 1.0);
+            }
+        }
+        // A trunk 1.5 m away struck at 63 degrees (lever 3 m) keeps 0.92 of its say at power 2;
+        // the angle alone would leave it 0.21.
+        let c = 63.0f64.to_radians().cos();
+        assert!((lever.cosine(c, 1.5, floor).powi(2) - 0.92).abs() < 0.01);
+        assert!((plain.cosine(c, 1.5, floor).powi(2) - 0.21).abs() < 0.01);
+        // Both are held at the floor.
+        assert_eq!(plain.cosine(0.0, 1.0, floor), floor);
+        assert_eq!(lever.cosine(0.01, 50.0, floor), floor);
+        // A length beyond every lever: no weight at all.
+        let none = WeightScope {
+            lever: Some(1e12),
+            ..Default::default()
+        };
+        assert_eq!(none.cosine(0.2, 40.0, floor), 1.0);
     }
 
     #[test]
