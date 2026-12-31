@@ -438,10 +438,7 @@ impl Reference {
 
     /// A sample before the hold has begun: looks for the standing stretch.
     fn standing(&mut self, m: &ImuMeasurement) {
-        let taken = self
-            .stand
-            .as_mut()
-            .is_some_and(|s| s.take(m, &self.cfg));
+        let taken = self.stand.as_mut().is_some_and(|s| s.take(m, &self.cfg));
         if !taken {
             if self.stand.is_some() {
                 self.report.restarts += 1;
@@ -630,8 +627,20 @@ mod tests {
     fn the_hold_is_off_by_default() {
         assert!(crate::lio::LioConfig::default().level.is_none());
         assert!(plain().valid());
-        assert!(!LevelHold { sigma: 0.0, ..plain() }.valid());
-        assert!(!LevelHold { tau: f64::NAN, ..plain() }.valid());
+        assert!(
+            !LevelHold {
+                sigma: 0.0,
+                ..plain()
+            }
+            .valid()
+        );
+        assert!(
+            !LevelHold {
+                tau: f64::NAN,
+                ..plain()
+            }
+            .valid()
+        );
     }
 
     /// The gyro's bias and the first up come from a stretch in which the sensor stands. One in
@@ -643,7 +652,10 @@ mod tests {
         let (hold, _) = fed(plain(), &turns_then_stands, 6.0, 0.0, &|_| {});
         let r = hold.report();
         let (t0, t1) = r.stand.expect("a standing stretch");
-        assert!(t0 >= 2.99 && t1 - t0 >= 2.0 && t1 < 5.2, "stood from {t0} to {t1}");
+        assert!(
+            t0 >= 2.99 && t1 - t0 >= 2.0 && t1 < 5.2,
+            "stood from {t0} to {t1}"
+        );
         assert!(r.bias.norm() < 1e-6, "bias {:?}", r.bias);
         // A hold started while the sensor turned would have taken the turning for bias, and up
         // would then run away at that rate.
@@ -673,7 +685,9 @@ mod tests {
             let c = |amp: f64, w: f64| amp * (1.0 - (w * s).cos());
             (
                 Vec3::zeros(),
-                axis(0.0, 0.0, c(0.9, 0.7)) * axis(0.0, c(0.4, 1.1), 0.0) * axis(c(0.5, 0.9), 0.0, 0.0),
+                axis(0.0, 0.0, c(0.9, 0.7))
+                    * axis(0.0, c(0.4, 1.1), 0.0)
+                    * axis(c(0.5, 0.9), 0.0, 0.0),
             )
         };
         let cfg = LevelHold { tau: 1e9, ..bare() };
@@ -722,17 +736,29 @@ mod tests {
             let s = (t - STILL).max(0.0);
             // Speeds along its own heading, 0.4 rad from the world's x.
             let speed = 2.0 * s.min(5.0);
-            (Vec3::new(0.4f64.cos(), 0.4f64.sin(), 0.0) * speed, axis(0.0, 0.0, 0.4))
+            (
+                Vec3::new(0.4f64.cos(), 0.4f64.sin(), 0.0) * speed,
+                axis(0.0, 0.0, 0.4),
+            )
         };
         let (hold, worst) = fed(plain(), &pushed, STILL + 8.0, 0.0, &|_| {});
         assert!(worst < 2e-4, "with the aid: up off by {worst} rad");
         assert!(hold.report().accepted * 10 >= hold.report().judged * 9);
 
-        let guarded = LevelHold { aid: false, band: 0.01, ..plain() };
+        let guarded = LevelHold {
+            aid: false,
+            band: 0.01,
+            ..plain()
+        };
         let (hold, worst) = fed(guarded, &pushed, STILL + 8.0, 0.0, &|_| {});
         assert!(worst < 2e-4, "with the guard alone: up off by {worst} rad");
         let r = hold.report();
-        assert!(r.judged - r.accepted >= 45, "{} of {} readings refused", r.judged - r.accepted, r.judged);
+        assert!(
+            r.judged - r.accepted >= 45,
+            "{} of {} readings refused",
+            r.judged - r.accepted,
+            r.judged
+        );
 
         let (_, worst) = fed(bare(), &pushed, STILL + 8.0, 0.0, &|_| {});
         assert!(worst > 0.03, "with neither: up off by only {worst} rad");
@@ -750,7 +776,8 @@ mod tests {
             // that keeps the reading in the craft's own up-and-forward plane.
             let k = rise(s, 0.0, 2.0);
             let u = (s / 2.0).min(1.0);
-            let heading = turn_rate * (2.0 * (u * u * u - 0.5 * u * u * u * u) + (s - 2.0).max(0.0));
+            let heading =
+                turn_rate * (2.0 * (u * u * u - 0.5 * u * u * u * u) + (s - 2.0).max(0.0));
             let lean = (v * k * turn_rate * k / G).atan();
             // Forward is x, left is y: a left turn drops the left wing.
             (
@@ -760,13 +787,21 @@ mod tests {
         };
         // The made-up turn is a clean one: in it the reading lies along the craft's own up.
         let m = sample(&flown, STILL + 6.0);
-        assert!((m.acc.norm() / G - 1.0 / bank.cos()).abs() < 0.01, "{:?}", m.acc);
+        assert!(
+            (m.acc.norm() / G - 1.0 / bank.cos()).abs() < 0.01,
+            "{:?}",
+            m.acc
+        );
         assert!(m.acc[2] / m.acc.norm() > 0.9995, "{:?}", m.acc);
         assert!((m.gyro.norm() - turn_rate).abs() < 0.01);
 
         let (_, worst) = fed(plain(), &flown, STILL + 12.0, 0.0, &|_| {});
         assert!(worst < 5e-4, "with the aid: up off by {worst} rad");
-        let guarded = LevelHold { aid: false, band: 0.03, ..plain() };
+        let guarded = LevelHold {
+            aid: false,
+            band: 0.03,
+            ..plain()
+        };
         let (_, worst) = fed(guarded, &flown, STILL + 12.0, 0.0, &|_| {});
         assert!(worst < 0.02, "with the guard alone: up off by {worst} rad");
         // With neither, up is drawn toward the craft's own up axis, 20 degrees off. It does not
@@ -774,7 +809,10 @@ mod tests {
         // the pull of one moment is undone half a turn later. What is left is about the bank
         // times 1 / (tau times the turning rate): 0.35 rad / (20 s x 0.36 rad/s) = 0.05 rad.
         let (_, worst) = fed(bare(), &flown, STILL + 12.0, 0.0, &|_| {});
-        assert!(worst > 0.03 && worst < 0.08, "with neither: up off by {worst} rad");
+        assert!(
+            worst > 0.03 && worst < 0.08,
+            "with neither: up off by {worst} rad"
+        );
     }
 
     /// Vibration that shakes the reading about its mean is averaged away over a scan. A
@@ -801,10 +839,21 @@ mod tests {
         assert!(worst < 1e-4, "lengthened, guarded: up off by {worst} rad");
         // All that is taken is the half second of standing before the lengthening began.
         let r = hold.report();
-        assert!(r.accepted <= 6 && r.judged >= 400, "{} of {} taken", r.accepted, r.judged);
-        let open = LevelHold { band: f64::INFINITY, ..plain() };
+        assert!(
+            r.accepted <= 6 && r.judged >= 400,
+            "{} of {} taken",
+            r.accepted,
+            r.judged
+        );
+        let open = LevelHold {
+            band: f64::INFINITY,
+            ..plain()
+        };
         let (_, worst) = fed(open, &stands, STILL + 40.0, 0.0, &lengthened);
-        assert!(worst > 0.02, "lengthened, no guard: up off by only {worst} rad");
+        assert!(
+            worst > 0.02,
+            "lengthened, no guard: up off by only {worst} rad"
+        );
     }
 
     /// A reading taken while the sensor turns fast is refused by the rate guard.
@@ -814,8 +863,22 @@ mod tests {
         let (hold, _) = fed(plain(), &spins, STILL + 5.0, 0.0, &|_| {});
         let r = hold.report();
         // All that is taken is the half second of standing before the spin began.
-        assert!(r.accepted <= 6 && r.judged >= 50, "{} of {} readings taken at 3 rad/s", r.accepted, r.judged);
-        let (hold, _) = fed(LevelHold { rate: 4.0, ..plain() }, &spins, STILL + 5.0, 0.0, &|_| {});
+        assert!(
+            r.accepted <= 6 && r.judged >= 50,
+            "{} of {} readings taken at 3 rad/s",
+            r.accepted,
+            r.judged
+        );
+        let (hold, _) = fed(
+            LevelHold {
+                rate: 4.0,
+                ..plain()
+            },
+            &spins,
+            STILL + 5.0,
+            0.0,
+            &|_| {},
+        );
         assert!(hold.report().accepted >= 45);
     }
 
@@ -831,13 +894,19 @@ mod tests {
     #[test]
     fn the_rows_say_the_level_and_nothing_about_heading() {
         let q = axis(0.2, -0.1, 0.7);
-        let cfg = LevelHold { sigma: 1e-3, ..plain() };
+        let cfg = LevelHold {
+            sigma: 1e-3,
+            ..plain()
+        };
         let hold = begun(cfg, q);
         let (up, up_world) = hold.up().unwrap();
         let scale = 0.001f64.sqrt() / 1e-3;
         let rows_at = |rot: Quat| {
             let (mut h_x, mut h) = (vec![[1.0; 12]; 3], vec![0.0; 3]);
-            let s = State { rot, ..State::default() };
+            let s = State {
+                rot,
+                ..State::default()
+            };
             let (given, freed) = hold.rows(&s, 0.001, 3, &mut h_x, &mut h);
             assert!(given && freed.is_some_and(|f| f.rows == 3));
             assert_eq!((h_x.len(), h.len()), (5, 5));
@@ -849,7 +918,10 @@ mod tests {
             for (row, hk) in h_x.iter().zip(&h) {
                 assert!(hk.abs() < 1e-9 * scale, "residual {hk}");
                 let about_up: f64 = (0..3).map(|i| row[3 + i] * up[i]).sum();
-                assert!(about_up.abs() < 1e-12 * scale, "a part about up: {about_up}");
+                assert!(
+                    about_up.abs() < 1e-12 * scale,
+                    "a part about up: {about_up}"
+                );
                 assert!(row[..3].iter().chain(&row[6..]).all(|v| *v == 0.0));
             }
         }
@@ -858,7 +930,10 @@ mod tests {
         let tilted = so3::exp(&tilt, 1.0) * so3::exp(&up_world, 0.5) * q;
         let (h_x, h) = rows_at(tilted);
         let size = (h[0] * h[0] + h[1] * h[1]).sqrt() / scale;
-        assert!((size - 2e-3).abs() < 1e-8, "the rows measure {size} rad of 0.002");
+        assert!(
+            (size - 2e-3).abs() < 1e-8,
+            "the rows measure {size} rad of 0.002"
+        );
         // The smallest turn θ with row·θ = h for both rows: θ = Hᵀ(H·Hᵀ)⁻¹·h.
         let r = |k: usize| Vec3::new(h_x[k][3], h_x[k][4], h_x[k][5]);
         let (a, b, c) = (r(0).dot(&r(0)), r(0).dot(&r(1)), r(1).dot(&r(1)));
@@ -866,7 +941,10 @@ mod tests {
         let (l0, l1) = ((c * h[0] - b * h[1]) / det, (a * h[1] - b * h[0]) / det);
         let back = tilted * so3::exp(&(r(0) * l0 + r(1) * l1), 1.0);
         let left = back.rotate(&up).cross(&up_world).norm();
-        assert!(left < 1e-8, "after the rows' turn up is still {left} rad off");
+        assert!(
+            left < 1e-8,
+            "after the rows' turn up is still {left} rad off"
+        );
         // Before the hold has begun there are no rows.
         let (mut h_x, mut h) = (Vec::new(), Vec::new());
         let none = Reference::new(plain()).rows(&State::default(), 0.001, 0, &mut h_x, &mut h);
@@ -877,7 +955,11 @@ mod tests {
     /// for a tilt the hold forbids: one update of the filter, the hold given `give`.
     /// Returns the heading turned (rad), the place moved (m) and the tilt left (rad).
     fn false_tilt_update(give: Give) -> (f64, f64, f64) {
-        let cfg = LevelHold { sigma: 1e-5, give, ..plain() };
+        let cfg = LevelHold {
+            sigma: 1e-5,
+            give,
+            ..plain()
+        };
         let hold = begun(cfg, Quat::IDENTITY);
         let (up, up_world) = hold.up().unwrap();
         // Points in the sensor's frame (x ahead, z up), planes facing sideways, up and back.
@@ -891,7 +973,11 @@ mod tests {
         let mut rows = Vec::new();
         for k in 0..600 {
             let ahead = 2.0 + 18.0 * next();
-            let p = Vec3::new(ahead, -8.0 + 16.0 * next(), -1.5 + 0.5 * ahead + 2.0 * next());
+            let p = Vec3::new(
+                ahead,
+                -8.0 + 16.0 * next(),
+                -1.5 + 0.5 * ahead + 2.0 * next(),
+            );
             let n = [
                 Vec3::new(0.0, 1.0, 0.0),
                 Vec3::new(0.0, 0.0, 1.0),
@@ -985,7 +1071,9 @@ mod tests {
         let mut gone = plain_a - scan_a;
         let mut rank = 0;
         for col in 0..12 {
-            let Some(pivot) = (rank..12).find(|&r| gone[(r, col)].abs() > 1e-7) else { continue };
+            let Some(pivot) = (rank..12).find(|&r| gone[(r, col)].abs() > 1e-7) else {
+                continue;
+            };
             for j in 0..12 {
                 let t = gone[(rank, j)];
                 gone[(rank, j)] = gone[(pivot, j)];
@@ -1002,11 +1090,14 @@ mod tests {
         assert_eq!(rank, 2);
         assert!((0..12).any(|i| (plain_b[i] - scan_b[i]).abs() > 1e-6));
         // A scan that says nothing about the level loses nothing.
-        let flat: Vec<[f64; 12]> = rows.iter().map(|r| {
-            let mut r = *r;
-            r[3..6].copy_from_slice(&[0.0; 3]);
-            r
-        }).collect();
+        let flat: Vec<[f64; 12]> = rows
+            .iter()
+            .map(|r| {
+                let mut r = *r;
+                r[3..6].copy_from_slice(&[0.0; 3]);
+                r
+            })
+            .collect();
         let (a, _) = Freed { rows: 40, dirs }.information(&flat, &h);
         let (plain_a, _) = sums(&flat, &h);
         assert!((0..12).all(|i| (0..12).all(|j| (a[(i, j)] - plain_a[(i, j)]).abs() < 1e-12)));

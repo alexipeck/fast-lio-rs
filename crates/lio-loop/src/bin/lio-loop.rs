@@ -515,11 +515,7 @@ fn parse_args() -> Result<Args, String> {
             "--scale-walk" => scfg.walk = number(value()?)? / 100.0,
             "--ray-slope" => {
                 let s = value()?;
-                anchor.ray_slope = if s == "fit" {
-                    None
-                } else {
-                    Some(number(s)?)
-                };
+                anchor.ray_slope = if s == "fit" { None } else { Some(number(s)?) };
             }
             "--overlap" => overlap_on = true,
             "--overlap-cell" => ocfg.cell = number(value()?)? as f32,
