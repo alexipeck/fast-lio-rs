@@ -14,6 +14,13 @@ yanked = "deny"
 allow = ["MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib"]
 confidence-threshold = 0.93
 
+# unicode-ident carries the Unicode data tables under Unicode-3.0, a lax permissive
+# licence. It is a dependency of proc-macro2 only, so it runs inside procedural
+# macros at build time and is not linked into what we ship.
+[[licenses.exceptions]]
+crate = "unicode-ident"
+allow = ["Unicode-3.0"]
+
 # Our own crates are unpublished and GPL-2.0-only.
 [licenses.private]
 ignore = true
