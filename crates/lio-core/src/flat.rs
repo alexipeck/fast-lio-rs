@@ -174,7 +174,7 @@ pub fn judge(o: &PlaneOptions, s: &Spread, frame: u64, index: usize) -> (Verdict
     let mut w = 1.0;
     if o.spread_weight != 0.0 {
         w = s.planarity().powf(o.spread_weight);
-        if !(w > 0.0) {
+        if w.is_nan() || w <= 0.0 {
             return (Verdict::Weightless, 0.0);
         }
     }

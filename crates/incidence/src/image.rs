@@ -372,7 +372,7 @@ pub fn plane_normal(pts: &[[f64; 3]], min_planarity: f32) -> Option<[f64; 3]> {
     c[2][1] = c[1][2];
     let (vals, vecs) = eigen3(c);
     // vals ascending.
-    if !(vals[2] > 0.0) || vals[1] < f64::from(min_planarity) * vals[2] {
+    if vals[2].is_nan() || vals[2] <= 0.0 || vals[1] < f64::from(min_planarity) * vals[2] {
         return None;
     }
     let v = vecs[0];

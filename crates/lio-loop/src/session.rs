@@ -423,14 +423,14 @@ pub fn match_trees(first: &[Tree], other: &[Tree], cfg: &MatchConfig) -> Result<
                         None => found.push((o, n)),
                     }
                     if found.len() > 256 {
-                        found.sort_by(|a, b| b.1.cmp(&a.1));
+                        found.sort_by_key(|a| std::cmp::Reverse(a.1));
                         found.truncate(64);
                     }
                 }
             }
         }
     }
-    found.sort_by(|a, b| b.1.cmp(&a.1));
+    found.sort_by_key(|a| std::cmp::Reverse(a.1));
     let Some(&(start, best)) = found.first() else {
         return Err(format!(
             "no offset puts {} trees on each other ({tried} tried)",

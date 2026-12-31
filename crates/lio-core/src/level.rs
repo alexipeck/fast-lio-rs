@@ -198,7 +198,7 @@ fn pseudo_inverse(c: &[[f64; 2]; 2]) -> [[f64; 2]; 2] {
     let mean = 0.5 * (p + r);
     let half = (0.25 * (p - r) * (p - r) + q * q).sqrt();
     let (l1, l2) = (mean + half, mean - half);
-    if !(l1 > 0.0) {
+    if l1.is_nan() || l1 <= 0.0 {
         return [[0.0; 2]; 2];
     }
     // The unit eigenvector of l1; l2's is across it.
@@ -328,7 +328,7 @@ impl Running {
     }
 
     /// The last reading held to the scan's end, as the filter's own prediction does.
-    fn to_end(&mut self, t_end: f64) {
+    fn hold_to_end(&mut self, t_end: f64) {
         let dt = t_end - self.t;
         if dt > 0.0 {
             if dt > MAX_GAP {
@@ -409,7 +409,7 @@ impl Reference {
             }
         }
         let Some(r) = self.run.as_mut() else { return };
-        r.to_end(t_end);
+        r.hold_to_end(t_end);
         if let Some(v_start) = r.v_start
             && !r.broken
             && r.span > 0.0

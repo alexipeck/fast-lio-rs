@@ -2145,6 +2145,9 @@ fn restart(
     Ok(start)
 }
 
+/// Poses with their times.
+type Timed = Vec<(f64, Pose)>;
+
 /// Session `s`'s keyframes and frames after the solve, at their own times.
 fn session_frames(
     m: &Merged,
@@ -2152,7 +2155,7 @@ fn session_frames(
     frames: &[(f64, Pose)],
     poses: &[Pose],
     s: usize,
-) -> (Vec<(f64, Pose)>, Vec<(f64, Pose)>) {
+) -> (Timed, Timed) {
     let (k0, k1) = (m.kf_start[s], m.kf_start[s + 1]);
     let (f0, f1) = (m.frame_start[s], m.frame_start[s + 1]);
     let shift = frames[f0].0 - m.times[f0];

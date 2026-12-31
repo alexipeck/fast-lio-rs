@@ -126,13 +126,17 @@ pub fn inv2(m: &M2) -> Option<M2> {
         .then(|| [[m[1][1] / d, -m[0][1] / d], [-m[1][0] / d, m[0][0] / d]])
 }
 
+/// What [`landmark_centre`] gives: where the landmark stands, each sighting's horizontal
+/// place, and the weight each was given.
+pub type Centre = ([f64; 2], Vec<[f64; 2]>, Vec<f64>);
+
+/// One sighting in a landmark's solve: its pose index, its Jacobian (2×6), the Jacobian
+/// times the weighted information, and its residual.
+type SightingRow = (usize, [[f64; 6]; 2], [[f64; 6]; 2], [f64; 2]);
+
 /// Where a landmark stands by its sightings at the poses `x` (a robust weighted mean), each
 /// sighting's horizontal place, and the weight each was given.
-pub fn landmark_centre(
-    lm: &Landmark,
-    x: &[Pose],
-    cfg: &GraphConfig,
-) -> Option<([f64; 2], Vec<[f64; 2]>, Vec<f64>)> {
+pub fn landmark_centre(lm: &Landmark, x: &[Pose], cfg: &GraphConfig) -> Option<Centre> {
     landmark_centre_cal(lm, x, &[], cfg)
 }
 
@@ -142,7 +146,7 @@ pub fn landmark_centre_cal(
     x: &[Pose],
     theta: &[[f64; CAL]],
     cfg: &GraphConfig,
-) -> Option<([f64; 2], Vec<[f64; 2]>, Vec<f64>)> {
+) -> Option<Centre> {
     let p: Vec<[f64; 2]> = lm
         .obs
         .iter()
@@ -535,7 +539,7 @@ impl Skyline {
                     for k in fi..i {
                         s -= ri[k - fi] * ri[k - fi];
                     }
-                    if !(s > 0.0) {
+                    if s.is_nan() || s <= 0.0 {
                         return false;
                     }
                     ri[i - fi] = s.sqrt();
@@ -1093,7 +1097,8 @@ fn invert(mut a: Vec<Vec<f64>>) -> Option<Vec<Vec<f64>>> {
         .collect();
     for c in 0..m {
         let p = (c..m).max_by(|&i, &j| a[i][c].abs().total_cmp(&a[j][c].abs()))?;
-        if !(a[p][c].abs() > 0.0) {
+        let pivot = a[p][c].abs();
+        if pivot.is_nan() || pivot <= 0.0 {
             return None;
         }
         a.swap(c, p);
@@ -1304,7 +1309,7 @@ fn assemble(
         // Each sighting's Jacobian (2×6) times its weighted information, and the sum of
         // the weighted informations.
         let mut s = [[0.0; 2]; 2];
-        let mut rows: Vec<(usize, [[f64; 6]; 2], [[f64; 6]; 2], [f64; 2])> = Vec::new();
+        let mut rows: Vec<SightingRow> = Vec::new();
         for (i, o) in lm.obs.iter().enumerate() {
             if wt[i] <= 0.0 {
                 continue;

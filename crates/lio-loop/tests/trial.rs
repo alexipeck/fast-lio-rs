@@ -88,7 +88,7 @@ fn shaken(
             for height in 0..12 {
                 for a in -19..=19 {
                     let a = to + f64::from(a) * TAU / 90.0;
-                    returns.push((
+                    returns.push(TrunkReturn::bare(
                         100 + i as u32,
                         [
                             (c[0] + r * a.cos() - pose.t[0]) as f32,
@@ -99,7 +99,7 @@ fn shaken(
                 }
             }
         }
-        trunks.frame(k as u32, &returns).unwrap();
+        trunks.returns(k as u32, &returns).unwrap();
     }
     keys.finish().unwrap();
     trunks.finish().unwrap();

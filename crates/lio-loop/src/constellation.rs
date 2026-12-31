@@ -779,7 +779,7 @@ mod tests {
             points,
         };
         let cfg = ConstConfig::default();
-        let ras = Raster::build(&[kf.clone()], &[kf.pose], &[0], &cfg).unwrap();
+        let ras = Raster::build(std::slice::from_ref(&kf), &[kf.pose], &[0], &cfg).unwrap();
         let tpl: Vec<Template> = trunks
             .iter()
             .enumerate()

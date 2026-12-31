@@ -265,7 +265,7 @@ pub fn solve6(h: &M6, g: &V6) -> Option<V6> {
                 s -= l[i][k] * l[j][k];
             }
             if i == j {
-                if !(s > 0.0) {
+                if s.is_nan() || s <= 0.0 {
                     return None;
                 }
                 l[i][i] = s.sqrt();

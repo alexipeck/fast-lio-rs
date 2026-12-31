@@ -297,6 +297,7 @@ impl Default for WideConfig {
 /// [`crate::anchor::settle_from`]. Returns the poses, the landmarks of the last round, and how
 /// far the keyframe that moved most moved in each round (coarse rounds first, `coarse` of
 /// them).
+#[allow(clippy::too_many_arguments)]
 pub fn settle(
     odo: &[Pose],
     start: &[Pose],

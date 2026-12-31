@@ -706,7 +706,7 @@ fn fit_free(p: &[P2]) -> Option<(P2, f64, f64)> {
         let s = solve3(&h, &g)?;
         c = [c[0] - s[0], c[1] - s[1]];
         r -= s[2];
-        if !(r > 0.0) || !r.is_finite() {
+        if r.is_nan() || r <= 0.0 || !r.is_finite() {
             return None;
         }
         if s.iter().all(|v| v.abs() < 1e-5) {
@@ -1833,6 +1833,7 @@ impl Solution {
 /// the path needs it, or for a [`trial`] the caller is to make of the result) solves the graph of
 /// `edges` with the trunks of the trees for which `used` holds as landmarks, and again from
 /// the result (choosing each trunk's sightings afresh) until the keyframes settle.
+#[allow(clippy::too_many_arguments)]
 pub fn solve(
     kfs: &[Keyframe],
     start: &[Pose],
@@ -1875,6 +1876,7 @@ pub type WideHook<'a> = (
 );
 
 /// As [`solve`]; with `wide`, the solve runs on its association ([`crate::wide::settle`]).
+#[allow(clippy::too_many_arguments)]
 pub fn solve_wide(
     kfs: &[Keyframe],
     start: &[Pose],
@@ -2232,6 +2234,7 @@ pub fn bearing_fits(
 /// (choosing each trunk's sightings afresh) until the keyframes settle. Roll and pitch are
 /// held to `odo`'s. Returns the poses, the number of landmarks and how far the keyframe that
 /// moved most moved in each round (m).
+#[allow(clippy::too_many_arguments)]
 pub fn settle(
     odo: &[Pose],
     start: &[Pose],
@@ -2302,6 +2305,7 @@ pub fn settle_cal(
 
 /// As [`settle`], from the poses `from` (an earlier solve's) rather than `start`; the trunks are
 /// still held loosely to where `start` puts them.
+#[allow(clippy::too_many_arguments)]
 pub fn settle_from(
     odo: &[Pose],
     start: &[Pose],
@@ -2571,6 +2575,7 @@ pub fn height_marks(
 
 /// A plain table of the sightings, for figures: tree, slice, keyframe, time, the centre at
 /// `a` and at `b`, the radius and the fit's quality.
+#[allow(clippy::too_many_arguments)]
 pub fn write_fits(
     path: &Path,
     fits: &[Fit],
