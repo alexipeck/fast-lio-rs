@@ -304,7 +304,7 @@ pub struct Match {
     /// [`RegisterConfig::slide`]. Two passes that look at a place from the same side move
     /// together and this is near zero; where they see nothing but opposite faces it is 2 along the
     /// line of sight, and the fit cannot tell such an error from a slide of the path. Passes in
-    /// opposite directions on recordings came to 0.2 to 0.35: most of what they share lies beside
+    /// opposite directions on recordings came to 0.2 to 0.3: most of what they share lies beside
     /// the path, and both see it from there.
     pub slide: [f64; 6],
 }
