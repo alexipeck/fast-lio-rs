@@ -754,6 +754,31 @@ fn the_residual_weight_is_its_own_path_and_a_wide_scale_is_fast_lio() {
 }
 
 #[test]
+fn the_nearer_view_is_its_own_path_and_leaves_what_is_near_to_fast_lio() {
+    use lio_core::nearer::NearerView;
+    let (plain, _) = walk(room_config(), false);
+    let ruled = |beyond, ratio, reach| {
+        let mut cfg = room_config();
+        cfg.nearer_view = Some(NearerView {
+            beyond,
+            ratio,
+            reach,
+        });
+        walk(cfg, false).0
+    };
+    // Nothing lies beyond 1 km, so no view counts as nearer: FAST-LIO but for the order in which a
+    // frame's points enter the map, a fraction of a millimetre here.
+    let idle = worst_apart(&plain, &ruled(1000.0, 0.75, 0.25));
+    assert!(idle < 1e-3, "{idle}");
+    for reach in [0.0, 0.25] {
+        let outs = ruled(0.0, 0.75, reach);
+        assert!(worst_apart(&plain, &outs) > 1e-7, "{reach} moved nothing");
+        assert!(worst_end_pose(&outs) < 0.03, "{reach}");
+        assert_eq!(worst_apart(&outs, &ruled(0.0, 0.75, reach)), 0.0);
+    }
+}
+
+#[test]
 fn the_match_log_holds_each_plane_normal() {
     let mut lio = Lio::new(room_config());
     lio.match_log = Some(Vec::new());

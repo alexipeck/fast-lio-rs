@@ -13,6 +13,7 @@ pub mod imu_process;
 pub mod level;
 pub mod lio;
 pub mod mat;
+pub mod nearer;
 pub mod plane;
 pub mod point;
 pub mod prior;
