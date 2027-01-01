@@ -129,6 +129,17 @@ impl Default for IkdTree {
     }
 }
 
+/// The least number above the finite `v` (`f32::next_up`, which needs Rust 1.86).
+fn next_up(v: f32) -> f32 {
+    if v == 0.0 {
+        f32::from_bits(1)
+    } else if v > 0.0 {
+        f32::from_bits(v.to_bits() + 1)
+    } else {
+        f32::from_bits(v.to_bits() - 1)
+    }
+}
+
 impl IkdTree {
     pub fn new(delete_param: f32, balance_param: f32, box_length: f32) -> Self {
         Self {
@@ -256,6 +267,25 @@ impl IkdTree {
             deleted += n;
         }
         deleted
+    }
+
+    /// Not in ikd-Tree: the live points inside `b`, written into `out`.
+    pub fn points_in(&mut self, b: &BoxPoint, out: &mut Vec<Point>) {
+        out.clear();
+        self.search_by_range(self.root, b, out);
+    }
+
+    /// Not in ikd-Tree: removes these map points (found by [`Self::points_in`]), each by a box that
+    /// holds its coordinates alone. Returns how many were removed.
+    pub fn delete_points(&mut self, points: &[Point]) -> usize {
+        let boxes: Vec<BoxPoint> = points
+            .iter()
+            .map(|p| BoxPoint {
+                min: [p.x, p.y, p.z],
+                max: [next_up(p.x), next_up(p.y), next_up(p.z)],
+            })
+            .collect();
+        self.delete_point_boxes(&boxes)
     }
 
     fn alloc(&mut self, node: Node) -> NodeId {
@@ -605,5 +635,29 @@ impl IkdTree {
                 self.search(n.right, k, p, heap, max_dist_sq);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_up_is_the_very_next_number() {
+        assert_eq!(next_up(1.0), 1.0 + f32::EPSILON);
+        assert_eq!(next_up(-1.0), -1.0 + f32::EPSILON / 2.0);
+        assert!(next_up(0.0) > 0.0 && next_up(0.0) / 2.0 == 0.0);
+        assert_eq!(next_up(-0.0), next_up(0.0));
+    }
+
+    #[test]
+    fn points_are_deleted_one_by_one() {
+        let all = [0.0, 1.0, next_up(1.0), -1.0, 2.5].map(|x| Point::new(x, -3.0, 0.0));
+        let mut t = IkdTree::default();
+        t.build(all.to_vec());
+        assert_eq!(t.delete_points(&[all[1], all[3]]), 2);
+        let mut left: Vec<f32> = t.flatten().iter().map(|p| p.x).collect();
+        left.sort_by(f32::total_cmp);
+        assert_eq!(left, [0.0, next_up(1.0), 2.5]);
     }
 }

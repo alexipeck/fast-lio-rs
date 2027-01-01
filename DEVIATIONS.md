@@ -85,6 +85,12 @@ These read the estimator's results and never feed back into it.
   - Off (`None`), nothing of this runs and nothing changes (the golden tests).
   - Measured on 1 Jan 2027, and not recommended in a forest. On a simulated forest walk with a beam of real width and a known true path, a scale of 0.04 m cut the lean the path gathers over 61 m from 1.00 to 0.13 degrees. On a recorded forest walk that ends where it began it took away only a third of the lean (5.05 to 3.29 degrees), none of five starts ended within 0.1 m of the start's height (they ended 1.2 m up), and trunk cross-sections got 0.8 mm thicker. The matches that bring a path back onto an old map are badly fitting ones too, and the weight lets go of them as well. Scales of 0.03 and 0.05 m and Tukey's at 0.06 m failed the same way.
 
+- **A map that prefers the nearer view of a surface** (`lio-core/src/nearer.rs`, `LioConfig::nearer_view`; `src/laserMapping.cpp`, `map_incremental`).
+  - FAST-LIO's map keeps one point for each cube of `filter_size_map`, the one nearest the cube's middle, whatever distance it was seen from. A beam of real width draws things differently from far and from near. With the rule every map point carries the range it was seen from, and a view from under `ratio` of the other's range replaces one from beyond `beyond` metres, or is not replaced by it. With `reach` above 0 it also clears farther views away within that distance of its cube.
+  - Between views of about the same range FAST-LIO's own choice holds. The frame's points are added one by one in their order, where FAST-LIO adds those it offers to a cube before the rest, so a run in which no view counts as nearer differs from FAST-LIO by a fraction of a millimetre (`tests/synthetic.rs`).
+  - Off (`None`), nothing of this runs and nothing changes (the golden tests; a recorded forest walk and an indoor walk byte for byte).
+  - Measured on 1 Jan 2027, and not recommended. On a recorded forest walk whose level leans 5.05 degrees by its far end, the rule (6 m, 0.75) left the lean at 4.98, and with a reach of 0.25 m raised it to 5.59 (each the mean of three runs begun at different moments).
+
 ## Implementation differences that do not change results
 
 These don't change anything the algorithm can observe: map contents, search results, filter outputs. The golden tests check that.

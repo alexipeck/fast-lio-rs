@@ -16,6 +16,7 @@ use crate::imu_process::{
 };
 use crate::level::{LevelHold, LevelReport, Reference};
 use crate::mat::{Mat3, Vec3};
+use crate::nearer::{self, NearerView, Usual};
 use crate::plane::{NUM_MATCH_POINTS, esti_plane};
 use crate::point::Point;
 use crate::prior::{self, PosePrior, PriorConfig, PriorUse, RerunInput};
@@ -85,6 +86,9 @@ pub struct LioConfig {
     /// Not FAST-LIO: a flatness gate, a spread weight and a random drop for the five neighbours
     /// of each match (see [`crate::flat`]). The default, everything off, is FAST-LIO.
     pub plane: PlaneOptions,
+    /// Not FAST-LIO: a map that prefers the nearer view of a surface (see [`crate::nearer`]).
+    /// `None` (the default) is FAST-LIO.
+    pub nearer_view: Option<NearerView>,
     /// Not FAST-LIO: a hold on the level from the motion sensor, given to every scan update
     /// (see [`crate::level`]). `None` (the default) is FAST-LIO.
     pub level: Option<LevelHold>,
@@ -119,6 +123,7 @@ impl Default for LioConfig {
             residual_weight: None,
             first_pose_time: false,
             plane: PlaneOptions::default(),
+            nearer_view: None,
             level: None,
         }
     }
@@ -614,8 +619,13 @@ impl Lio {
             if down_body.len() > 5 {
                 self.tree
                     .set_downsample_param(self.cfg.filter_size_map as f32);
-                let world: Vec<Point> =
+                let mut world: Vec<Point> =
                     down_body.iter().map(|p| body_to_world(p, &state)).collect();
+                if self.cfg.nearer_view.is_some() {
+                    for (w, p) in world.iter_mut().zip(&down_body) {
+                        w.curvature = p.sq_dist(&Point::default()).sqrt();
+                    }
+                }
                 self.tree.build(world);
             }
             return self.output(FrameKind::MapInit, Some(timeline), down_body.len(), 0);
@@ -848,6 +858,10 @@ impl Lio {
 
     /// `map_incremental`.
     fn map_incremental(&mut self, down_body: &[Point], state: &State, flg_ekf_inited: bool) {
+        if let Some(rule) = self.cfg.nearer_view {
+            self.map_nearer(&rule, down_body, state, flg_ekf_inited);
+            return;
+        }
         let f = self.cfg.filter_size_map;
         let mut to_add = Vec::with_capacity(down_body.len());
         let mut no_need_downsample = Vec::with_capacity(down_body.len());
@@ -885,6 +899,41 @@ impl Lio {
         }
         self.tree.add_points(&to_add, true);
         self.tree.add_points(&no_need_downsample, false);
+    }
+
+    /// [`Self::map_incremental`] with [`LioConfig::nearer_view`]: FAST-LIO's choice for each point,
+    /// worked out as there, then the rule by range on top.
+    fn map_nearer(&mut self, rule: &NearerView, down_body: &[Point], state: &State, inited: bool) {
+        let f = self.cfg.filter_size_map;
+        let world: Vec<(Point, Usual)> = down_body
+            .iter()
+            .zip(&self.nearest_points)
+            .map(|(p, near)| {
+                let w = Point {
+                    curvature: p.sq_dist(&Point::default()).sqrt(),
+                    ..body_to_world(p, state)
+                };
+                if near.is_empty() || !inited {
+                    return (w, Usual::Cube);
+                }
+                let mid = |v: f32| ((f64::from(v) / f).floor() * f + 0.5 * f) as f32;
+                let mid_point = Point::new(mid(w.x), mid(w.y), mid(w.z));
+                let far = |a: f32, b: f32| f64::from((a - b).abs()) > 0.5 * f;
+                if far(near[0].x, mid_point.x)
+                    && far(near[0].y, mid_point.y)
+                    && far(near[0].z, mid_point.z)
+                {
+                    return (w, Usual::Plain);
+                }
+                let dist = w.sq_dist(&mid_point);
+                let taken = near.len() >= NUM_MATCH_POINTS
+                    && near[..NUM_MATCH_POINTS]
+                        .iter()
+                        .any(|q| q.sq_dist(&mid_point) < dist);
+                (w, if taken { Usual::Skip } else { Usual::Cube })
+            })
+            .collect();
+        nearer::add(&mut self.tree, rule, &world, f as f32);
     }
 }
 
