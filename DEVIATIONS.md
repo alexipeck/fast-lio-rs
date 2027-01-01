@@ -79,6 +79,12 @@ These read the estimator's results and never feed back into it.
   - `MatchRecord::normal` adds the matched plane's normal to the match log, so that a reader can work out each match's incidence and weight.
   - Off (weight 0, no scope, match weight 1), nothing of this runs and nothing changes (the golden tests). With the weight on and no scope, the code that runs is the code that ran before the scope existed, in the same order.
 
+- **A weight by distance from the plane for each match** (`lio-core/src/residual.rs`, `LioConfig::residual_weight`; `src/laserMapping.cpp`, `h_share_model`).
+  - FAST-LIO takes a match whose point lies within about 0.11 m times the square root of its range of its plane, and gives every match it takes the same weight, so the few that fit worst push hardest. This weight multiplies a row by the square root of a function of that distance `d` that falls smoothly towards nothing: `1 / (1 + (d / c)^2)^2` (`Falloff::GemanMcClure`), or `(1 - (d / c)^2)^2` inside `c` and nothing beyond (`Falloff::Tukey`).
+  - The weights are taken again at every pass of the iterated update. Each frame's are scaled to sum to the number of its matches, so the scan as a whole keeps its say against the motion sensor. A frame in which every weight is nothing keeps every match alike. The other weights multiply with this one and do not enter that sum. The match log does not hold it.
+  - Off (`None`), nothing of this runs and nothing changes (the golden tests).
+  - Measured on 1 Jan 2027, and not recommended in a forest. On a simulated forest walk with a beam of real width and a known true path, a scale of 0.04 m cut the lean the path gathers over 61 m from 1.00 to 0.13 degrees. On a recorded forest walk that ends where it began it took away only a third of the lean (5.05 to 3.29 degrees), none of five starts ended within 0.1 m of the start's height (they ended 1.2 m up), and trunk cross-sections got 0.8 mm thicker. The matches that bring a path back onto an old map are badly fitting ones too, and the weight lets go of them as well. Scales of 0.03 and 0.05 m and Tukey's at 0.06 m failed the same way.
+
 ## Implementation differences that do not change results
 
 These don't change anything the algorithm can observe: map contents, search results, filter outputs. The golden tests check that.

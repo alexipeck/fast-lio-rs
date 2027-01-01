@@ -19,6 +19,7 @@ use crate::mat::{Mat3, Vec3};
 use crate::plane::{NUM_MATCH_POINTS, esti_plane};
 use crate::point::Point;
 use crate::prior::{self, PosePrior, PriorConfig, PriorUse, RerunInput};
+use crate::residual::ResidualWeight;
 use crate::scope::WeightScope;
 use crate::so3::Quat;
 use crate::state::{DOF, State};
@@ -73,6 +74,10 @@ pub struct LioConfig {
     /// Not FAST-LIO: every point-to-plane row weighted by this, whatever its incidence (as if the
     /// laser's noise variance were divided by it). 1 (the default) is FAST-LIO.
     pub match_weight: f64,
+    /// Not FAST-LIO: every point-to-plane row weighted by how far its point lies from its plane,
+    /// falling towards nothing, each frame's total kept (see [`crate::residual`]). `None` (the
+    /// default) is FAST-LIO.
+    pub residual_weight: Option<ResidualWeight>,
     /// Not FAST-LIO: every point is moved by the pose of its own time, also in a frame whose
     /// predecessor ended early ([`ImuProcess::set_first_pose_time`]). False (the default) is
     /// FAST-LIO.
@@ -111,6 +116,7 @@ impl Default for LioConfig {
             incidence_weight: 0.0,
             incidence_scope: WeightScope::default(),
             match_weight: 1.0,
+            residual_weight: None,
             first_pose_time: false,
             plane: PlaneOptions::default(),
             level: None,
@@ -724,6 +730,7 @@ impl Lio {
                 power: self.cfg.incidence_weight,
                 scope: self.cfg.incidence_scope,
                 all: self.cfg.match_weight,
+                residual: self.cfg.residual_weight,
             };
             let level = self.level.as_ref();
             let body = down_body;
@@ -899,11 +906,12 @@ pub fn body_to_world(p: &Point, s: &State) -> Point {
 type Match = Option<([f32; 3], f32)>;
 
 /// The weights of the point-to-plane rows that are not FAST-LIO's: [`LioConfig::incidence_weight`],
-/// [`LioConfig::incidence_scope`] and [`LioConfig::match_weight`].
+/// [`LioConfig::incidence_scope`], [`LioConfig::match_weight`] and [`LioConfig::residual_weight`].
 struct RowWeights {
     power: f64,
     scope: WeightScope,
     all: f64,
+    residual: Option<ResidualWeight>,
 }
 
 impl RowWeights {
@@ -1048,6 +1056,8 @@ fn h_share_model(
     let scoped = weights.scoped();
     // With the scope: each row's weight from the incidence, and the scan point it belongs to.
     let (mut scoped_w, mut scoped_i) = (Vec::new(), Vec::new());
+    // With the residual weight: each row's distance from its plane.
+    let mut distances = Vec::new();
     for (i, (m, from_prior, rec)) in matches.iter().enumerate() {
         // 1 unless the spread weight is on: the square root of the row's weight.
         let mut plane_sw = 1.0;
@@ -1075,6 +1085,9 @@ fn h_share_model(
         }
         stats.0 += f64::from(pd2.abs());
         stats.1 += usize::from(*from_prior);
+        if weights.residual.is_some() {
+            distances.push(f64::from(*pd2));
+        }
         let pb = &body[i];
         let be = Vec3::new(f64::from(pb.x), f64::from(pb.y), f64::from(pb.z));
         let point_this = s.offset_r_l_i.rotate(&be) + s.offset_t_l_i;
@@ -1150,6 +1163,16 @@ fn h_share_model(
             .scope
             .settle(&mut scoped_w, &scoped_i, plane.frame, weights.all);
         for ((row, h), w) in d.h_x.iter_mut().zip(d.h.iter_mut()).zip(&scoped_w) {
+            let sw = w.sqrt();
+            for v in row.iter_mut() {
+                *v *= sw;
+            }
+            *h *= sw;
+        }
+    }
+    if let Some(r) = &weights.residual {
+        let w = r.weights(&distances);
+        for ((row, h), w) in d.h_x.iter_mut().zip(d.h.iter_mut()).zip(&w) {
             let sw = w.sqrt();
             for v in row.iter_mut() {
                 *v *= sw;

@@ -732,6 +732,28 @@ fn one_weight_for_every_match_is_its_own_path_and_one_is_fast_lio() {
 }
 
 #[test]
+fn the_residual_weight_is_its_own_path_and_a_wide_scale_is_fast_lio() {
+    use lio_core::residual::{Falloff, ResidualWeight};
+    let (plain, _) = walk(room_config(), false);
+    let weighted = |falloff, scale| {
+        let mut cfg = room_config();
+        cfg.residual_weight = Some(ResidualWeight { falloff, scale });
+        walk(cfg, false).0
+    };
+    for (falloff, scale) in [(Falloff::GemanMcClure, 0.04), (Falloff::Tukey, 0.06)] {
+        // A scale beyond every distance leaves every weight at 1: FAST-LIO, to rounding.
+        assert!(worst_apart(&plain, &weighted(falloff, 1e9)) < 1e-6);
+        let outs = weighted(falloff, scale);
+        assert!(
+            worst_apart(&plain, &outs) > 1e-7,
+            "{falloff:?} moved nothing"
+        );
+        assert!(worst_end_pose(&outs) < 0.03, "{falloff:?}");
+        assert_eq!(worst_apart(&outs, &weighted(falloff, scale)), 0.0);
+    }
+}
+
+#[test]
 fn the_match_log_holds_each_plane_normal() {
     let mut lio = Lio::new(room_config());
     lio.match_log = Some(Vec::new());
