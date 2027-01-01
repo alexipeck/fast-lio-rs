@@ -49,7 +49,7 @@ way back slides along the path. These switches bear on this, all off by default:
 | `--loop-tilt-free` | A redetection speaks of place and heading only, not of tilt |
 | `--loop-max-tilt DEG` | Refuses a redetection that tips the keyframe's cloud by more than that |
 | `--loop-level-fit` | Fits heading and shift only; the cloud's tilt stays the start path's |
-| `--loop-sight-free M-PER-M` | A redetection that a range error common to both passes would shift by more than this, metre for metre, has no say in that direction (0.5: passes that face each other) |
+| `--loop-sight-free M-PER-M` | A redetection that a range error common to both passes would shift by more than this, metre for metre, has no say in that direction. Changed nothing on recordings: passes in opposite directions mostly share what lies beside the path, seen from one side by both |
 | `--same-side DEG` | Matches a point only to old surface seen from its own side. It did not cure the slide |
 
 ## The tree-anchor pass

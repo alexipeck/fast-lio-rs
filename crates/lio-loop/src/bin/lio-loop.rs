@@ -66,8 +66,9 @@ keyframes' tilt, the tilt the match is refused comes out as a shift.
 --loop-sight-free is for passes that look at each other (off by default). They see opposite faces of every trunk, and a
 range read a little short moves the two faces towards each other: the fit cannot tell that from a slide of the path along the
 line of sight. For each redetection the program works out how far it would shift for a metre of range error common to both
-passes (near 0 where both look the same way, near 2 where they face each other); above M-PER-M it then has no say in that
-direction, and keeps its say across it, in height and in heading. loops.tsv gets a column with the number. 0.5 is a fair start.
+passes (2 if they saw nothing but opposite faces); above M-PER-M it then has no say in that direction, and keeps its say
+across it, in height and in heading. loops.tsv gets a column with the number. An experiment that changed nothing: passes in
+opposite directions share mostly what lies beside the path, seen from one side by both, and came to 0.2 to 0.35 on recordings.
 --no-loops solves with the odometry alone. --start replaces the dump's
 path (frames.tum and every keyframe's pose) with another path of the same frames, such as an
 earlier pass's trajectory.tum: the keyframes' points stay as gathered, the solve starts there.
