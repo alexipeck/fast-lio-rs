@@ -35,6 +35,11 @@ pub struct RegisterConfig {
     /// is matched only to old surface whose outer side is turned within this angle (rad) of its
     /// own. A point that lies on no surface of its own cloud is then not matched.
     pub same_side: Option<f64>,
+    /// The fit turns the cloud about the vertical and shifts it, but does not tip it: roll and
+    /// pitch stay the odometry's, as in the search. Off: all six are fitted.
+    pub level_fit: bool,
+    /// Work out how far a range error that both passes share would move the fit ([`Match::slide`]).
+    pub slide: bool,
 }
 
 impl Default for RegisterConfig {
@@ -50,6 +55,8 @@ impl Default for RegisterConfig {
             hypotheses: 3,
             inlier: 0.08,
             same_side: None,
+            level_fit: false,
+            slide: false,
         }
     }
 }
@@ -67,6 +74,8 @@ pub struct Target {
     pts: Vec<[f32; 3]>,
     /// Unit normal a point, or zero where the neighbourhood is no surface.
     normals: Vec<[f32; 3]>,
+    /// The sensor each point was seen from; empty unless asked for.
+    eyes: Vec<V3>,
     cell: f32,
     cells: HashMap<u64, (u32, u32)>,
     order: Vec<u32>,
@@ -93,7 +102,7 @@ impl Target {
                 let w = [w[0] as f32, w[1] as f32, w[2] as f32];
                 if seen.insert(cell_key(w, cfg.target_voxel)) {
                     pts.push(w);
-                    if cfg.same_side.is_some() {
+                    if cfg.same_side.is_some() || cfg.slide {
                         eyes.push(pose.t);
                     }
                 }
@@ -101,9 +110,12 @@ impl Target {
         }
         let mut t = Target::indexed(pts);
         t.normals = (0..t.pts.len()).map(|i| t.normal(i)).collect();
-        for (i, eye) in eyes.iter().enumerate() {
-            t.normals[i] = outward(t.normals[i], t.pts[i], eye);
+        if cfg.same_side.is_some() {
+            for (i, eye) in eyes.iter().enumerate() {
+                t.normals[i] = outward(t.normals[i], t.pts[i], eye);
+            }
         }
+        t.eyes = eyes;
         t
     }
 
@@ -130,6 +142,7 @@ impl Target {
         Target {
             pts,
             normals: Vec::new(),
+            eyes: Vec::new(),
             cell,
             cells,
             order,
@@ -286,6 +299,12 @@ pub struct Match {
     /// Information of the fitted pose in the new keyframe's own frame (rotation, then shift),
     /// a point: the mean of JᵀJ over the agreeing points.
     pub info: M6,
+    /// How the fitted pose moves (rotation, then shift, in the new keyframe's own frame) for each
+    /// metre by which every return of both passes is read too long; zero unless
+    /// [`RegisterConfig::slide`]. Two passes that look at a place from the same side move
+    /// together and this is near zero; where they look at each other it is near 2 along the line
+    /// of sight, and the fit cannot tell such an error from a slide of the path.
+    pub slide: [f64; 6],
 }
 
 /// Every n-th point so that about `want` are left.
@@ -441,6 +460,13 @@ struct Fit {
     rms: f64,
     hold: f64,
     info: M6,
+    slide: [f64; 6],
+}
+
+/// The unit vector from `eye` to `p`.
+fn sight(p: V3, eye: V3) -> V3 {
+    let d = sub(p, eye);
+    scale(d, 1.0 / norm(d).max(1e-6))
 }
 
 /// Point-to-plane fit of `src` (world, at the odometry's pose) to the target from `start`.
@@ -494,6 +520,16 @@ fn fit(
         if used < 50 {
             break;
         }
+        if cfg.level_fit {
+            for x in 0..2 {
+                g[x] = 0.0;
+                for y in 0..6 {
+                    h[x][y] = 0.0;
+                    h[y][x] = 0.0;
+                }
+                h[x][x] = used as f64;
+            }
+        }
         for (x, row) in h.iter_mut().enumerate() {
             row[x] += 1e-6 * used as f64;
         }
@@ -516,6 +552,7 @@ fn fit(
     let (mut inliers, mut matched, mut sq) = (0usize, 0usize, 0.0);
     let mut info = [[0.0; 6]; 6];
     let mut nn = [[0.0; 3]; 3];
+    let mut pull = [0.0; 6];
     for (i, p) in src.iter().enumerate() {
         let Some(side) = side_of(sides, i, &fix) else {
             continue;
@@ -546,6 +583,15 @@ fn fit(
                 info[x][y] += j[x] * j[y];
             }
         }
+        if cfg.slide {
+            let e = dot(
+                nrm,
+                sub(sight(q, body.t), sight(t.map(f64::from), target.eyes[k])),
+            );
+            for x in 0..6 {
+                pull[x] += j[x] * e;
+            }
+        }
         for x in 0..3 {
             for y in 0..3 {
                 nn[x][y] += nrm[x] * nrm[y];
@@ -570,8 +616,22 @@ fn fit(
         inliers,
         rms: (sq / m).sqrt(),
         hold: sym_eig3(&nn).0[0],
+        slide: slide(&info, &pull.map(|v| v / m)),
         info,
     }
+}
+
+/// The pose change that `pull`, the mean of Jᵀe for one metre of range error, asks of a fit of
+/// information `info`.
+fn slide(info: &M6, pull: &[f64; 6]) -> [f64; 6] {
+    if *pull == [0.0; 6] {
+        return *pull;
+    }
+    let mut h = *info;
+    for (x, row) in h.iter_mut().enumerate() {
+        row[x] += 1e-6;
+    }
+    solve6(&h, pull).map_or([0.0; 6], |d| d.map(|v| -v))
 }
 
 /// Looks for keyframe `i` in the old map `target` (built at keyframe `j`).
@@ -632,6 +692,7 @@ pub fn register(
             rms: f.rms,
             hold: f.hold,
             info: f.info,
+            slide: f.slide,
         },
         None => Match {
             i,
@@ -644,6 +705,7 @@ pub fn register(
             rms: 0.0,
             hold: 0.0,
             info: [[0.0; 6]; 6],
+            slide: [0.0; 6],
         },
     }
 }
@@ -705,6 +767,51 @@ mod tests {
         };
         let m = register(&kfs, 1, 0, &Target::build(&kfs, 0, &cfg), &win, &cfg);
         m.fix.apply(kfs[1].pose.t)[1] - kfs[1].pose.t[1]
+    }
+
+    /// Keyframe 1 (seen from `eye`, its cloud tipped by `tip` about x) matched to keyframe 0.
+    fn matched(eye: V3, tip: f64, level_fit: bool) -> Match {
+        let mut kfs = [seen(0, [0.0, -5.0, 1.5]), seen(1, eye)];
+        kfs[1].pose.r = exp([tip, 0.0, 0.0]);
+        let cfg = RegisterConfig {
+            target_span: 0,
+            target_voxel: 0.08,
+            level_fit,
+            slide: true,
+            ..RegisterConfig::default()
+        };
+        let win = Window {
+            xy: 0.4,
+            z: 0.4,
+            yaw: 1f64.to_radians(),
+        };
+        register(&kfs, 1, 0, &Target::build(&kfs, 0, &cfg), &win, &cfg)
+    }
+
+    #[test]
+    fn a_range_error_slides_only_passes_that_face_each_other() {
+        let facing = matched([0.0, 5.0, 1.5], 0.0, false).slide;
+        assert!(facing[4].abs() > 1.0, "{facing:?}");
+        assert!(facing[4].abs() > 5.0 * facing[3].abs(), "{facing:?}");
+        let alike = matched([0.0, -4.5, 1.5], 0.0, false).slide;
+        assert!(
+            norm([alike[3], alike[4], alike[5]]) < 0.25,
+            "{alike:?} against {facing:?}"
+        );
+    }
+
+    #[test]
+    fn a_level_fit_does_not_tip_the_cloud() {
+        let tip = 0.6f64.to_radians();
+        let free = matched([0.0, -4.5, 1.5], tip, false);
+        assert!(
+            (crate::tilt(&free.fix.r) - tip).abs() < 0.1 * tip,
+            "{}",
+            crate::tilt(&free.fix.r).to_degrees()
+        );
+        let level = matched([0.0, -4.5, 1.5], tip, true);
+        assert!(crate::tilt(&level.fix.r) < 1e-9);
+        assert!(level.inliers > 1000, "{}", level.inliers);
     }
 
     #[test]

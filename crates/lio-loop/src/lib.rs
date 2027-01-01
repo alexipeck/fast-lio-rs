@@ -101,6 +101,13 @@ pub struct LoopConfig {
     /// A redetection says nothing on tilt (roll and pitch): its place and heading count as
     /// measured at the tilt it found, whatever tilt the solve gives the keyframe ([`no_tilt`]).
     pub tilt_free: bool,
+    /// A fit that tips the keyframe's cloud by more than this against the odometry (rad; 0: not
+    /// asked) is refused. The solve holds every keyframe's tilt near the odometry's, so a large
+    /// tilt cannot be given and comes out as a shift.
+    pub max_tilt: f64,
+    /// A redetection that a range error of a metre, the same in both passes, would shift by more
+    /// than this many metres says nothing in that direction ([`no_slide`]; 0: off).
+    pub slide_free: f64,
     /// A kept redetection is dropped after the first solve above this χ².
     pub max_chi2: f64,
     pub register: RegisterConfig,
@@ -138,6 +145,8 @@ impl Default for LoopConfig {
             agree_pair: 0,
             loop_sigma: 0.03,
             tilt_free: false,
+            max_tilt: 0.0,
+            slide_free: 0.0,
             max_chi2: 30.0,
             register: RegisterConfig::default(),
             graph: graph::GraphConfig::default(),
@@ -324,6 +333,7 @@ pub fn accept(kfs: &[Keyframe], matches: &[Match], cfg: &LoopConfig) -> Vec<Verd
                 && m.inliers as f64 >= cfg.min_agree * m.matched as f64
                 && m.hold >= cfg.min_hold
                 && m.rms <= cfg.max_rms
+                && (cfg.max_tilt == 0.0 || tilt(&m.fix.r) <= cfg.max_tilt)
         })
         .collect();
     matches
@@ -355,6 +365,28 @@ pub fn accept(kfs: &[Keyframe], matches: &[Match], cfg: &LoopConfig) -> Vec<Verd
             }
         })
         .collect()
+}
+
+/// How far the rotation `r` tips the vertical (rad): its heading has no part in it.
+pub fn tilt(r: &math::M3) -> f64 {
+    r[0][2].hypot(r[1][2]).atan2(r[2][2])
+}
+
+/// The information `m` without its say in the direction `d` (a pose change, rotation then
+/// shift): moving the pose by any amount along `d` then costs nothing.
+pub fn no_slide(m: &math::M6, d: &math::V6) -> math::M6 {
+    let md: math::V6 = m.map(|row| (0..6).map(|k| row[k] * d[k]).sum());
+    let s: f64 = (0..6).map(|k| d[k] * md[k]).sum();
+    if s <= 1e-12 {
+        return *m;
+    }
+    let mut out = *m;
+    for (x, row) in out.iter_mut().enumerate() {
+        for (y, v) in row.iter_mut().enumerate() {
+            *v -= md[x] * md[y] / s;
+        }
+    }
+    out
 }
 
 /// The information `m` (in the keyframe's frame: rotation, then shift) with the two tilts, the
@@ -397,6 +429,9 @@ pub fn loop_edge(kfs: &[Keyframe], m: &Match, cfg: &LoopConfig) -> graph::Edge {
     let mut info = m.info;
     if cfg.tilt_free {
         info = no_tilt(&info, &mul(&m.fix.r, &kfs[m.i].pose.r));
+    }
+    if cfg.slide_free > 0.0 && norm([m.slide[3], m.slide[4], m.slide[5]]) > cfg.slide_free {
+        info = no_slide(&info, &m.slide);
     }
     let s = 1.0 / (cfg.loop_sigma * cfg.loop_sigma);
     for row in &mut info {
@@ -499,6 +534,7 @@ mod tests {
             rms: 0.03,
             hold: 0.1,
             info: [[0.0; 6]; 6],
+            slide: [0.0; 6],
         };
         let fits = [fit(1, 0.08), fit(2, 0.30), fit(3, 0.30)];
         let plain = LoopConfig::default();
@@ -511,6 +547,78 @@ mod tests {
             accept(&kfs, &fits, &asked),
             [Verdict::PoorFit, Verdict::Kept, Verdict::Kept]
         );
+    }
+
+    #[test]
+    fn a_fit_that_tips_the_cloud_too_far_is_refused_on_request() {
+        let kfs: Vec<Keyframe> = (0..3)
+            .map(|k| Keyframe {
+                id: k,
+                t: f64::from(k),
+                travel: f64::from(k),
+                pose: Pose::IDENTITY,
+                points: Vec::new(),
+            })
+            .collect();
+        let fit = |i: usize, turn: math::V3| Match {
+            i,
+            j: 0,
+            fix: Pose {
+                r: math::exp(turn.map(f64::to_radians)),
+                t: [0.0; 3],
+            },
+            coarse: 0.5,
+            share: 0.3,
+            matched: 3100,
+            inliers: 3000,
+            rms: 0.03,
+            hold: 0.1,
+            info: [[0.0; 6]; 6],
+            slide: [0.0; 6],
+        };
+        // The same heading, 0.8 deg: only the tilt is asked.
+        let fits = [fit(1, [0.1, 0.1, 0.8]), fit(2, [0.4, -0.4, 0.8])];
+        let plain = LoopConfig::default();
+        let asked = LoopConfig {
+            max_tilt: 0.4f64.to_radians(),
+            agree_within: 0,
+            ..plain
+        };
+        assert_eq!(accept(&kfs, &fits, &plain), [Verdict::Kept; 2]);
+        assert_eq!(
+            accept(&kfs, &fits, &asked),
+            [Verdict::Alone, Verdict::PoorFit]
+        );
+    }
+
+    #[test]
+    fn no_slide_takes_the_say_in_one_direction_only() {
+        let mut m = [[0.0; 6]; 6];
+        for k in 0..40 {
+            let f = f64::from(k);
+            let j = [1.3, 2.1, 0.7, 3.3, 1.9, 2.7].map(|w| (f * w + w).sin());
+            for x in 0..6 {
+                for y in 0..6 {
+                    m[x][y] += j[x] * j[y];
+                }
+            }
+        }
+        let d = [0.1, 0.0, -0.2, 1.5, 0.3, 0.0];
+        let free = no_slide(&m, &d);
+        let on = |m: &math::M6, a: &math::V6, b: &math::V6| -> f64 {
+            (0..6)
+                .flat_map(|x| (0..6).map(move |y| (x, y)))
+                .map(|(x, y)| a[x] * m[x][y] * b[y])
+                .sum()
+        };
+        assert!(on(&free, &d, &d).abs() < 1e-9 * on(&m, &d, &d));
+        // A direction the match holds independently of d keeps all its weight.
+        let mut e = [0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let part = on(&m, &d, &e) / on(&m, &d, &d);
+        for (v, w) in e.iter_mut().zip(d) {
+            *v -= part * w;
+        }
+        assert!((on(&free, &e, &e) / on(&m, &e, &e) - 1.0).abs() < 1e-9);
     }
 
     /// A match of points metres above the sensor that finds the clouds tipped by 1 degree: with

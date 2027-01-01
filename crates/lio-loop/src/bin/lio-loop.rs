@@ -22,12 +22,13 @@ use lio_loop::session::{self, Merged, Offset, SessionArgs};
 use lio_loop::terrain::{self, TerrainConfig};
 use lio_loop::wide::{self, WideConfig};
 use lio_loop::window::{self, WindowConfig};
-use lio_loop::{LoopConfig, Verdict, Ways, candidates, graph, kept_edges, run_jobs, solve};
+use lio_loop::{LoopConfig, Verdict, Ways, candidates, graph, kept_edges, run_jobs, solve, tilt};
 
 const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--odometry PATH.tum] [--withhold T0:T1]... [--no-loops] [--threads N]
       [--min-inliers 800] [--min-agree 0.8] [--min-hold 0.03] [--max-rms 0.05] [--passes 2] [--min-travel 15]
       [--reach 3] [--drift-max 8] [--target-stride 3] [--min-share 0.25] [--few-inliers 300] [--loop-sigma 0.03]
       [--loop-ways all|no-opposite|only-opposite] [--same-side DEG] [--loop-tilt-free] [--least-share 0]
+      [--loop-max-tilt DEG] [--loop-level-fit] [--loop-sight-free M-PER-M]
       [--trees QSM-STATS.csv --trunk-points FILE [--ground FILE] [--photos BEARINGS.tsv [--photo-sigma 0.4]
         [--photo-calib [--calib-prior 1,0,0.1,0]]] [--hold-out 4] [--min-dbh 0.07] [--merge 0.7]
        [--min-arc 90] [--trunk-inliers 40] [--sigma-ray 0.12] [--incidence-weight 0] [--hold 0.3] [--pull 0.5]
@@ -60,6 +61,13 @@ under 0.1 and can slide the path along itself; 0.2 leaves those out and keeps th
 --loop-tilt-free takes from a redetection its say on roll and pitch (off by default): its place and heading then count
 as measured at the tilt it found. Without it, where the two passes lean differently and --level holds the
 keyframes' tilt, the tilt the match is refused comes out as a shift.
+--loop-max-tilt refuses a redetection that tips the keyframe's cloud by more than DEG against the start path (off by default).
+--loop-level-fit fits heading and shift only and leaves the cloud's tilt as the start path has it (off by default).
+--loop-sight-free is for passes that look at each other (off by default). They see opposite faces of every trunk, and a
+range read a little short moves the two faces towards each other: the fit cannot tell that from a slide of the path along the
+line of sight. For each redetection the program works out how far it would shift for a metre of range error common to both
+passes (near 0 where both look the same way, near 2 where they face each other); above M-PER-M it then has no say in that
+direction, and keeps its say across it, in height and in heading. loops.tsv gets a column with the number. 0.5 is a fair start.
 --no-loops solves with the odometry alone. --start replaces the dump's
 path (frames.tum and every keyframe's pose) with another path of the same frames, such as an
 earlier pass's trajectory.tum: the keyframes' points stay as gathered, the solve starts there.
@@ -369,6 +377,21 @@ fn parse_args() -> Result<Args, String> {
                 cfg.register.same_side = Some(deg.to_radians());
             }
             "--loop-tilt-free" => cfg.tilt_free = true,
+            "--loop-level-fit" => cfg.register.level_fit = true,
+            "--loop-max-tilt" => {
+                let deg = number(value()?)?;
+                if !(deg > 0.0 && deg < 90.0) {
+                    return Err("--loop-max-tilt takes an angle between 0 and 90 deg".into());
+                }
+                cfg.max_tilt = deg.to_radians();
+            }
+            "--loop-sight-free" => {
+                cfg.slide_free = number(value()?)?;
+                if !(cfg.slide_free > 0.0 && cfg.slide_free < 2.0) {
+                    return Err("--loop-sight-free takes a number between 0 and 2".into());
+                }
+                cfg.register.slide = true;
+            }
             "--least-share" => {
                 cfg.least_share = number(value()?)?;
                 if !(0.0..=1.0).contains(&cfg.least_share) {
@@ -646,6 +669,17 @@ fn parse_args() -> Result<Args, String> {
         return Err(
             "--loop-tilt-free and --least-share change the redetections, which --no-loops leaves out".into(),
         );
+    }
+    if no_loops
+        && !overlap_on
+        && (cfg.max_tilt > 0.0 || cfg.register.level_fit || cfg.slide_free > 0.0)
+    {
+        return Err(
+            "--loop-max-tilt, --loop-level-fit and --loop-sight-free change the redetections, which --no-loops leaves out".into(),
+        );
+    }
+    if cfg.register.level_fit && cfg.max_tilt > 0.0 {
+        return Err("--loop-max-tilt asks nothing of a --loop-level-fit, which never tips".into());
     }
     if odometry.is_some() && (!sessions.is_empty() || inject != 0.0) {
         return Err("--odometry does not go with --session or --inject-drift".into());
@@ -2579,7 +2613,12 @@ fn run(a: &Args) -> Result<(), String> {
         std::io::BufWriter::new(std::fs::File::create(a.out.join("loops.tsv")).map_err(io)?);
     writeln!(
         w,
-        "i\tj\tt_i\tt_j\ttravel_between\twindow_xy\tcoarse\tshare\tmatched\tinliers\trms\thold\tshift_x\tshift_y\tshift_z\tturn_deg\tverdict{}",
+        "i\tj\tt_i\tt_j\ttravel_between\twindow_xy\tcoarse\tshare\tmatched\tinliers\trms\thold\tshift_x\tshift_y\tshift_z\tturn_deg\tverdict{}{}",
+        if a.cfg.register.slide || a.cfg.max_tilt > 0.0 {
+            "\ttilt_deg\tslide"
+        } else {
+            ""
+        },
         if a.overlap.is_some() {
             "\tsource\tview_share\ttrunk_slices\ttrunk_gap"
         } else {
@@ -2597,7 +2636,7 @@ fn run(a: &Args) -> Result<(), String> {
         let job = jobs.iter().find(|j| j.i == m.i && j.j == m.j).unwrap();
         writeln!(
             w,
-            "{}\t{}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.3}\t{:.3}\t{}\t{}\t{:.4}\t{:.3}\t{:+.3}\t{:+.3}\t{:+.3}\t{:.2}\t{}{}",
+            "{}\t{}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.3}\t{:.3}\t{}\t{}\t{:.4}\t{:.3}\t{:+.3}\t{:+.3}\t{:+.3}\t{:.2}\t{}{}{}",
             m.i,
             m.j,
             kfs[m.i].t - t0,
@@ -2618,6 +2657,12 @@ fn run(a: &Args) -> Result<(), String> {
                 "Trunks".to_string()
             } else {
                 format!("{v:?}")
+            },
+            if a.cfg.register.slide || a.cfg.max_tilt > 0.0 {
+                let slide = lio_loop::math::norm([m.slide[3], m.slide[4], m.slide[5]]);
+                format!("\t{:.3}\t{slide:.3}", tilt(&m.fix.r).to_degrees())
+            } else {
+                String::new()
             },
             if a.overlap.is_some() {
                 let (src, share) = match extra.get(&(m.i, m.j)) {

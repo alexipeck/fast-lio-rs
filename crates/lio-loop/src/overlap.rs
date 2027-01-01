@@ -491,6 +491,7 @@ mod tests {
             rms: 0.01,
             hold: 0.2,
             info: [[0.0; 6]; 6],
+            slide: [0.0; 6],
         };
         let good = trunk_gap(&kfs, &m(0.3), &by, 2);
         assert_eq!(good.0, 1);

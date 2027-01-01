@@ -40,13 +40,16 @@ redetections with a keyframe in that stretch of time, to score a place without i
 On a walk that comes back along its own line, a pass in the opposite direction sees little of what the
 first pass saw (6 to 12 % of the points on one recording), and its cloud can be tipped against the first by
 half a degree. The solve holds the keyframes' tilt, so the tilt such a match asks for comes out as a shift, and the
-way back slides along the path. Four switches bear on this, all off by default:
+way back slides along the path. These switches bear on this, all off by default:
 
 | Switch | What it does |
 | --- | --- |
 | `--least-share 0.2` | Every redetection must agree on that share of the keyframe's points. Leaves the thin matches out and keeps the well-shared ones: the one to try first |
 | `--loop-ways no-opposite` | Leaves out every pair of keyframes travelled in opposite directions |
 | `--loop-tilt-free` | A redetection speaks of place and heading only, not of tilt |
+| `--loop-max-tilt DEG` | Refuses a redetection that tips the keyframe's cloud by more than that |
+| `--loop-level-fit` | Fits heading and shift only; the cloud's tilt stays the start path's |
+| `--loop-sight-free M-PER-M` | A redetection that a range error common to both passes would shift by more than this, metre for metre, has no say in that direction (0.5: passes that face each other) |
 | `--same-side DEG` | Matches a point only to old surface seen from its own side. It did not cure the slide |
 
 ## The tree-anchor pass
