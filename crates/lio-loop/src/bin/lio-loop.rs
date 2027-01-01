@@ -22,11 +22,12 @@ use lio_loop::session::{self, Merged, Offset, SessionArgs};
 use lio_loop::terrain::{self, TerrainConfig};
 use lio_loop::wide::{self, WideConfig};
 use lio_loop::window::{self, WindowConfig};
-use lio_loop::{LoopConfig, Verdict, candidates, graph, kept_edges, run_jobs, solve};
+use lio_loop::{LoopConfig, Verdict, Ways, candidates, graph, kept_edges, run_jobs, solve};
 
 const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--odometry PATH.tum] [--withhold T0:T1]... [--no-loops] [--threads N]
       [--min-inliers 800] [--min-agree 0.8] [--min-hold 0.03] [--max-rms 0.05] [--passes 2] [--min-travel 15]
       [--reach 3] [--drift-max 8] [--target-stride 3] [--min-share 0.25] [--few-inliers 300] [--loop-sigma 0.03]
+      [--loop-ways all|no-opposite|only-opposite] [--same-side DEG]
       [--trees QSM-STATS.csv --trunk-points FILE [--ground FILE] [--photos BEARINGS.tsv [--photo-sigma 0.4]
         [--photo-calib [--calib-prior 1,0,0.1,0]]] [--hold-out 4] [--min-dbh 0.07] [--merge 0.7]
        [--min-arc 90] [--trunk-inliers 40] [--sigma-ray 0.12] [--incidence-weight 0] [--hold 0.3] [--pull 0.5]
@@ -48,7 +49,12 @@ const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--odometry PATH.tum] 
        [--overlap-passes 4] [--overlap-max 4000] [--overlap-agree 9] [--overlap-trunks 0]]
 DUMP holds keyframes.bin and frames.tum (lio-sch16t --keyframes). --withhold leaves out every
 redetection with either keyframe between T0 and T1 (s from the first frame), to score a place
-without its own loops. --no-loops solves with the odometry alone. --start replaces the dump's
+without its own loops. --loop-ways picks the searches by the directions of travel at the two keyframes:
+all (the default), no-opposite (the pairs travelled more than 120 deg apart left out) or only-opposite (only those).
+--same-side matches a point only to old surface seen from its own side: the outer side of a surface is the one
+turned to the sensor that saw it, and the two outer sides must lie within DEG of each other (off by default: a
+trunk seen from the south on one pass and from the north on the next is then matched front to back).
+--no-loops solves with the odometry alone. --start replaces the dump's
 path (frames.tum and every keyframe's pose) with another path of the same frames, such as an
 earlier pass's trajectory.tum: the keyframes' points stay as gathered, the solve starts there.
 --odometry takes the odometry (the steps between keyframes, and the tilt --level or --gravity
@@ -337,6 +343,25 @@ fn parse_args() -> Result<Args, String> {
             "--min-travel" => cfg.min_travel = number(value()?)?,
             "--reach" => cfg.reach = number(value()?)?,
             "--drift-max" => cfg.drift_max = number(value()?)?,
+            "--loop-ways" => {
+                cfg.ways = match value()?.as_str() {
+                    "all" => Ways::All,
+                    "no-opposite" => Ways::NoOpposite,
+                    "only-opposite" => Ways::OnlyOpposite,
+                    v => {
+                        return Err(format!(
+                            "--loop-ways takes all, no-opposite or only-opposite, not {v}"
+                        ));
+                    }
+                }
+            }
+            "--same-side" => {
+                let deg = number(value()?)?;
+                if !(deg > 0.0 && deg < 180.0) {
+                    return Err("--same-side takes an angle between 0 and 180 deg".into());
+                }
+                cfg.register.same_side = Some(deg.to_radians());
+            }
             "--target-stride" => cfg.target_stride = number(value()?)? as usize,
             "--min-share" => cfg.min_share = number(value()?)?,
             "--few-inliers" => cfg.few_inliers = number(value()?)? as usize,
@@ -595,6 +620,14 @@ fn parse_args() -> Result<Args, String> {
     }
     if window_on && trees.is_none() {
         return Err("--window needs --trees".into());
+    }
+    if cfg.ways != Ways::All && (!sessions.is_empty() || overlap_on) {
+        return Err("--loop-ways does not go with --session or --overlap".into());
+    }
+    if no_loops && !overlap_on && (cfg.ways != Ways::All || cfg.register.same_side.is_some()) {
+        return Err(
+            "--loop-ways and --same-side change the searches, which --no-loops leaves out".into(),
+        );
     }
     if odometry.is_some() && (!sessions.is_empty() || inject != 0.0) {
         return Err("--odometry does not go with --session or --inject-drift".into());

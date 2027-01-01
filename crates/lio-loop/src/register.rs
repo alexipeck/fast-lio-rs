@@ -30,6 +30,11 @@ pub struct RegisterConfig {
     pub hypotheses: usize,
     /// A fitted point counts as agreeing within this distance of the old surface (m).
     pub inlier: f64,
+    /// Off (None): a point is matched to the nearest old surface whichever side of it was seen.
+    /// On: the outer side of a surface is the one turned to the sensor that saw it, and a point
+    /// is matched only to old surface whose outer side is turned within this angle (rad) of its
+    /// own. A point that lies on no surface of its own cloud is then not matched.
+    pub same_side: Option<f64>,
 }
 
 impl Default for RegisterConfig {
@@ -44,6 +49,7 @@ impl Default for RegisterConfig {
             fit_points: 15000,
             hypotheses: 3,
             inlier: 0.08,
+            same_side: None,
         }
     }
 }
@@ -75,6 +81,8 @@ impl Target {
         let hi = (j + cfg.target_span).min(kfs.len() - 1);
         let mut seen = std::collections::HashSet::new();
         let mut pts = Vec::new();
+        // The sensor each point was seen from, for the outer side of its surface.
+        let mut eyes: Vec<V3> = Vec::new();
         // The middle keyframe first, then outwards, so its points win a shared cell.
         let mut ids: Vec<usize> = (lo..=hi).collect();
         ids.sort_by_key(|&k| (k.abs_diff(j), k));
@@ -85,9 +93,22 @@ impl Target {
                 let w = [w[0] as f32, w[1] as f32, w[2] as f32];
                 if seen.insert(cell_key(w, cfg.target_voxel)) {
                     pts.push(w);
+                    if cfg.same_side.is_some() {
+                        eyes.push(pose.t);
+                    }
                 }
             }
         }
+        let mut t = Target::indexed(pts);
+        t.normals = (0..t.pts.len()).map(|i| t.normal(i)).collect();
+        for (i, eye) in eyes.iter().enumerate() {
+            t.normals[i] = outward(t.normals[i], t.pts[i], eye);
+        }
+        t
+    }
+
+    /// The points sorted into cells, without normals.
+    fn indexed(pts: Vec<[f32; 3]>) -> Target {
         let cell = NEIGHBOUR_CELL;
         let mut keyed: Vec<(u64, u32)> = pts
             .iter()
@@ -106,15 +127,13 @@ impl Target {
             cells.insert(keyed[start].0, (start as u32, (end - start) as u32));
             start = end;
         }
-        let mut t = Target {
+        Target {
             pts,
             normals: Vec::new(),
             cell,
             cells,
             order,
-        };
-        t.normals = (0..t.pts.len()).map(|i| t.normal(i)).collect();
-        t
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -185,20 +204,63 @@ impl Target {
         [vecs[0][0] as f32, vecs[1][0] as f32, vecs[2][0] as f32]
     }
 
-    /// The nearest point with a normal within `dmax` of `p`.
-    fn nearest(&self, p: V3, dmax: f64) -> Option<usize> {
+    /// The nearest point with a normal within `dmax` of `p`; with `side` (a direction and the
+    /// least cosine to it), of those whose normal lies that near the direction.
+    fn nearest(&self, p: V3, dmax: f64, side: Option<(V3, f64)>) -> Option<usize> {
         let q = [p[0] as f32, p[1] as f32, p[2] as f32];
         let mut best = (f32::MAX, u32::MAX);
         let lim = (dmax * dmax) as f32;
         self.neighbours(q, |k, d2| {
             if d2 <= lim && (d2, k) < best {
                 let n = self.normals[k as usize];
-                if n != [0.0; 3] {
+                if n != [0.0; 3] && side.is_none_or(|(s, least)| dot(s, n.map(f64::from)) >= least)
+                {
                     best = (d2, k);
                 }
             }
         });
         (best.1 != u32::MAX).then_some(best.1 as usize)
+    }
+}
+
+/// The normal `n` at `p` turned to the sensor at `eye`.
+fn outward(n: [f32; 3], p: [f32; 3], eye: &V3) -> [f32; 3] {
+    if dot(n.map(f64::from), sub(*eye, p.map(f64::from))) < 0.0 {
+        n.map(|v| -v)
+    } else {
+        n
+    }
+}
+
+/// The outer sides of the new keyframe's points (one a point of the fit, zero where it lies on
+/// no surface of its own cloud) and the least cosine to the old surface's.
+struct Sides {
+    normals: Vec<V3>,
+    least: f64,
+}
+
+impl Sides {
+    /// Every `step`-th point of `near` (world), seen from `eye`.
+    fn of(near: Vec<[f32; 3]>, step: usize, eye: &V3, angle: f64) -> Sides {
+        let cloud = Target::indexed(near);
+        Sides {
+            normals: (0..cloud.pts.len())
+                .step_by(step)
+                .map(|i| outward(cloud.normal(i), cloud.pts[i], eye).map(f64::from))
+                .collect(),
+            least: angle.cos(),
+        }
+    }
+}
+
+/// What the match of point `i`, its cloud turned by `fix`, asks of the old surface's side: None
+/// when the point has no side of its own and is not to be matched.
+#[allow(clippy::option_option)]
+fn side_of(sides: Option<&Sides>, i: usize, fix: &Pose) -> Option<Option<(V3, f64)>> {
+    match sides {
+        None => Some(None),
+        Some(s) if s.normals[i] == [0.0; 3] => None,
+        Some(s) => Some(Some((apply(&fix.r, s.normals[i]), s.least))),
     }
 }
 
@@ -228,7 +290,11 @@ pub struct Match {
 
 /// Every n-th point so that about `want` are left.
 fn thin(points: &[[f32; 3]], want: usize) -> impl Iterator<Item = &[f32; 3]> {
-    points.iter().step_by((points.len() / want.max(1)).max(1))
+    points.iter().step_by(thin_step(points.len(), want))
+}
+
+fn thin_step(len: usize, want: usize) -> usize {
+    (len / want.max(1)).max(1)
 }
 
 struct Occupancy {
@@ -378,7 +444,14 @@ struct Fit {
 }
 
 /// Point-to-plane fit of `src` (world, at the odometry's pose) to the target from `start`.
-fn fit(src: &[V3], target: &Target, start: Pose, sensor: &Pose, cfg: &RegisterConfig) -> Fit {
+fn fit(
+    src: &[V3],
+    sides: Option<&Sides>,
+    target: &Target,
+    start: Pose,
+    sensor: &Pose,
+    cfg: &RegisterConfig,
+) -> Fit {
     let mut fix = start;
     let n = src.len().max(1) as f64;
     let centre = scale(src.iter().fold([0.0; 3], |a, p| add(a, *p)), 1.0 / n);
@@ -392,9 +465,12 @@ fn fit(src: &[V3], target: &Target, start: Pose, sensor: &Pose, cfg: &RegisterCo
         let mut h = [[0.0; 6]; 6];
         let mut g = [0.0; 6];
         let mut used = 0;
-        for p in src {
+        for (i, p) in src.iter().enumerate() {
+            let Some(side) = side_of(sides, i, &fix) else {
+                continue;
+            };
             let q = fix.apply(*p);
-            let Some(k) = target.nearest(q, dmax) else {
+            let Some(k) = target.nearest(q, dmax, side) else {
                 continue;
             };
             let t = target.pts[k];
@@ -440,9 +516,12 @@ fn fit(src: &[V3], target: &Target, start: Pose, sensor: &Pose, cfg: &RegisterCo
     let (mut inliers, mut matched, mut sq) = (0usize, 0usize, 0.0);
     let mut info = [[0.0; 6]; 6];
     let mut nn = [[0.0; 3]; 3];
-    for p in src {
+    for (i, p) in src.iter().enumerate() {
+        let Some(side) = side_of(sides, i, &fix) else {
+            continue;
+        };
         let q = fix.apply(*p);
-        let Some(k) = target.nearest(q, 0.3) else {
+        let Some(k) = target.nearest(q, 0.3, side) else {
             continue;
         };
         let t = target.pts[k];
@@ -518,6 +597,15 @@ pub fn register(
     };
     let coarse: Vec<V3> = thin(&near, cfg.coarse_points).map(world).collect();
     let fine: Vec<V3> = thin(&near, cfg.fit_points).map(world).collect();
+    let sides = cfg.same_side.map(|angle| {
+        let all = near.iter().map(|p| world(p).map(|v| v as f32)).collect();
+        Sides::of(
+            all,
+            thin_step(near.len(), cfg.fit_points),
+            &kf.pose.t,
+            angle,
+        )
+    });
     let pivot = kf.pose.t;
     let mut best: Option<(f64, Fit)> = None;
     for (score, yaw, shift) in search(&coarse, pivot, target, win, cfg) {
@@ -527,7 +615,7 @@ pub fn register(
             r,
             t: add(sub(pivot, apply(&r, pivot)), shift),
         };
-        let f = fit(&fine, target, start, &kf.pose, cfg);
+        let f = fit(&fine, sides.as_ref(), target, start, &kf.pose, cfg);
         if best.as_ref().is_none_or(|(_, b)| f.inliers > b.inliers) {
             best = Some((score, f));
         }
@@ -557,5 +645,74 @@ pub fn register(
             hold: 0.0,
             info: [[0.0; 6]; 6],
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Trunks 0.12 m in radius on a floor, as seen from `eye`: only the side turned to it.
+    fn seen(id: u32, eye: V3) -> Keyframe {
+        let mut points = Vec::new();
+        let mut put = |p: V3| points.push(sub(p, eye).map(|v| v as f32));
+        for i in -40..40 {
+            for j in -40..40 {
+                put([0.15 * f64::from(i), 0.15 * f64::from(j), 0.0]);
+            }
+        }
+        for (x, y) in [
+            (-3.0, 0.5),
+            (3.0, -0.6),
+            (-4.0, -2.0),
+            (4.2, 1.5),
+            (2.0, 2.2),
+        ] {
+            for a in 0..36 {
+                let (s, c) = (f64::from(a) * 10f64.to_radians()).sin_cos();
+                let p = [x + 0.12 * c, y + 0.12 * s];
+                if (eye[0] - p[0]) * c + (eye[1] - p[1]) * s > 0.0 {
+                    (1..30).for_each(|k| put([p[0], p[1], 0.1 * f64::from(k)]));
+                }
+            }
+        }
+        Keyframe {
+            id,
+            t: f64::from(id),
+            travel: f64::from(id),
+            pose: Pose {
+                t: eye,
+                ..Pose::IDENTITY
+            },
+            points,
+        }
+    }
+
+    /// How far along y the fit moves a keyframe seen from the north that already lies right
+    /// on the map seen from the south.
+    fn moved(same_side: Option<f64>) -> f64 {
+        let kfs = [seen(0, [0.0, -5.0, 1.5]), seen(1, [0.0, 5.0, 1.5])];
+        let cfg = RegisterConfig {
+            target_span: 0,
+            target_voxel: 0.08,
+            same_side,
+            ..RegisterConfig::default()
+        };
+        let win = Window {
+            xy: 0.4,
+            z: 0.4,
+            yaw: 1f64.to_radians(),
+        };
+        let m = register(&kfs, 1, 0, &Target::build(&kfs, 0, &cfg), &win, &cfg);
+        m.fix.apply(kfs[1].pose.t)[1] - kfs[1].pose.t[1]
+    }
+
+    #[test]
+    fn faces_seen_from_opposite_sides_are_matched_only_without_the_same_side_rule() {
+        // The far faces are pulled onto the near ones: south, by most of a trunk's width.
+        let off = moved(None);
+        assert!(off < -0.05, "{off}");
+        let on = moved(Some(45f64.to_radians()));
+        assert!(on.abs() < 0.03, "{on}");
     }
 }

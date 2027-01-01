@@ -40,6 +40,16 @@ use math::{Pose, mul, norm, sub, transpose};
 use pipefitter::{Node, NodeContext, Pipefitter, PipefitterConfig, PipelineGraphBuilder, anchor};
 use register::{Match, RegisterConfig, Target, Window, register};
 
+/// Which pairs of keyframes are searched ([`opposite`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ways {
+    All,
+    /// The pairs travelled in opposite directions are left out.
+    NoOpposite,
+    /// Only those are searched.
+    OnlyOpposite,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct LoopConfig {
     /// An older keyframe is tried only after this much travel since it (m).
@@ -61,6 +71,8 @@ pub struct LoopConfig {
     pub target_stride: usize,
     /// Old passes tried a keyframe.
     pub passes: usize,
+    /// Which pairs of keyframes are searched, by the directions of travel at the two.
+    pub ways: Ways,
     /// A fit is kept from this many agreeing points, or from `few_inliers` of them when they
     /// are `min_share` of the keyframe's points (a keyframe that sees little, as on a bench),
     pub min_inliers: usize,
@@ -105,6 +117,7 @@ impl Default for LoopConfig {
             yaw_max: 8f64.to_radians(),
             target_stride: 3,
             passes: 2,
+            ways: Ways::All,
             min_inliers: 800,
             few_inliers: 300,
             min_share: 0.25,
@@ -130,6 +143,24 @@ pub struct Job {
     pub i: usize,
     pub j: usize,
     pub window: Window,
+}
+
+/// The level direction of travel at keyframe `i`, from the keyframe before it to the one after;
+/// None where the sensor moved less than 0.3 m between the two.
+fn heading(kfs: &[Keyframe], i: usize) -> Option<[f64; 2]> {
+    let a = kfs[i.saturating_sub(1)].pose.t;
+    let b = kfs[(i + 1).min(kfs.len() - 1)].pose.t;
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let n = d[0].hypot(d[1]);
+    (n >= 0.3).then(|| [d[0] / n, d[1] / n])
+}
+
+/// Whether keyframes `i` and `j` were passed in opposite directions: more than 120° apart.
+pub fn opposite(kfs: &[Keyframe], i: usize, j: usize) -> bool {
+    match (heading(kfs, i), heading(kfs, j)) {
+        (Some(a), Some(b)) => a[0] * b[0] + a[1] * b[1] < -0.5,
+        _ => false,
+    }
 }
 
 /// The searches worth running, from the odometry alone.
@@ -172,6 +203,11 @@ pub fn candidates(kfs: &[Keyframe], cfg: &LoopConfig) -> Vec<Job> {
         for (_, j, window) in passes.into_iter().take(cfg.passes) {
             jobs.push(Job { i, j, window });
         }
+    }
+    match cfg.ways {
+        Ways::All => {}
+        Ways::NoOpposite => jobs.retain(|b| !opposite(kfs, b.i, b.j)),
+        Ways::OnlyOpposite => jobs.retain(|b| opposite(kfs, b.i, b.j)),
     }
     jobs
 }
