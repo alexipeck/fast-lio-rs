@@ -78,6 +78,10 @@ pub struct LoopConfig {
     pub min_inliers: usize,
     pub few_inliers: usize,
     pub min_share: f64,
+    /// whatever its count, with at least this share of the keyframe's points agreeing (0: not
+    /// asked). Two passes in opposite directions can agree on points enough and yet share only
+    /// a few in a hundred: such a fit is thin, and its error is not shown by its RMS,
+    pub least_share: f64,
     /// with this share of the points that have an old surface near them agreeing,
     pub min_agree: f64,
     /// with the weakest direction held at least this firmly,
@@ -124,6 +128,7 @@ impl Default for LoopConfig {
             min_inliers: 800,
             few_inliers: 300,
             min_share: 0.25,
+            least_share: 0.0,
             min_agree: 0.8,
             min_hold: 0.03,
             max_rms: 0.05,
@@ -315,6 +320,7 @@ pub fn accept(kfs: &[Keyframe], matches: &[Match], cfg: &LoopConfig) -> Vec<Verd
         .map(|m| {
             (m.inliers >= cfg.min_inliers
                 || (m.inliers >= cfg.few_inliers && m.share >= cfg.min_share))
+                && m.share >= cfg.least_share
                 && m.inliers as f64 >= cfg.min_agree * m.matched as f64
                 && m.hold >= cfg.min_hold
                 && m.rms <= cfg.max_rms
@@ -470,6 +476,42 @@ pub fn solve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_least_share_refuses_thin_fits_however_many_points_agree() {
+        let kfs: Vec<Keyframe> = (0..4)
+            .map(|k| Keyframe {
+                id: k,
+                t: f64::from(k),
+                travel: f64::from(k),
+                pose: Pose::IDENTITY,
+                points: Vec::new(),
+            })
+            .collect();
+        let fit = |i: usize, share: f64| Match {
+            i,
+            j: 0,
+            fix: Pose::IDENTITY,
+            coarse: 0.5,
+            share,
+            matched: (16000.0 * share) as usize,
+            inliers: (15000.0 * share) as usize,
+            rms: 0.03,
+            hold: 0.1,
+            info: [[0.0; 6]; 6],
+        };
+        let fits = [fit(1, 0.08), fit(2, 0.30), fit(3, 0.30)];
+        let plain = LoopConfig::default();
+        let asked = LoopConfig {
+            least_share: 0.2,
+            ..plain
+        };
+        assert_eq!(accept(&kfs, &fits, &plain), [Verdict::Kept; 3]);
+        assert_eq!(
+            accept(&kfs, &fits, &asked),
+            [Verdict::PoorFit, Verdict::Kept, Verdict::Kept]
+        );
+    }
 
     /// A match of points metres above the sensor that finds the clouds tipped by 1 degree: with
     /// the keyframe's tilt held where it was, the match's own weight turns the tilt into a shift.
