@@ -27,7 +27,7 @@ use lio_loop::{LoopConfig, Verdict, Ways, candidates, graph, kept_edges, run_job
 const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--odometry PATH.tum] [--withhold T0:T1]... [--no-loops] [--threads N]
       [--min-inliers 800] [--min-agree 0.8] [--min-hold 0.03] [--max-rms 0.05] [--passes 2] [--min-travel 15]
       [--reach 3] [--drift-max 8] [--target-stride 3] [--min-share 0.25] [--few-inliers 300] [--loop-sigma 0.03]
-      [--loop-ways all|no-opposite|only-opposite] [--same-side DEG] [--loop-tilt-free]
+      [--loop-ways all|no-opposite|only-opposite] [--same-side DEG] [--loop-tilt-free] [--least-share 0]
       [--trees QSM-STATS.csv --trunk-points FILE [--ground FILE] [--photos BEARINGS.tsv [--photo-sigma 0.4]
         [--photo-calib [--calib-prior 1,0,0.1,0]]] [--hold-out 4] [--min-dbh 0.07] [--merge 0.7]
        [--min-arc 90] [--trunk-inliers 40] [--sigma-ray 0.12] [--incidence-weight 0] [--hold 0.3] [--pull 0.5]
@@ -54,6 +54,9 @@ all (the default), no-opposite (the pairs travelled more than 120 deg apart left
 --same-side matches a point only to old surface seen from its own side: the outer side of a surface is the one
 turned to the sensor that saw it, and the two outer sides must lie within DEG of each other (off by default: a
 trunk seen from the south on one pass and from the north on the next is then matched front to back).
+--least-share asks every redetection to agree on that share of the keyframe's points, however many points that is
+(0, the default: not asked; --min-share only lets a small keyframe in). Passes in opposite directions often share
+under 0.1 and can slide the path along itself; 0.2 leaves those out and keeps the well-shared ones.
 --loop-tilt-free takes from a redetection its say on roll and pitch (off by default): its place and heading then count
 as measured at the tilt it found. Without it, where the two passes lean differently and --level holds the
 keyframes' tilt, the tilt the match is refused comes out as a shift.
@@ -366,6 +369,12 @@ fn parse_args() -> Result<Args, String> {
                 cfg.register.same_side = Some(deg.to_radians());
             }
             "--loop-tilt-free" => cfg.tilt_free = true,
+            "--least-share" => {
+                cfg.least_share = number(value()?)?;
+                if !(0.0..=1.0).contains(&cfg.least_share) {
+                    return Err("--least-share takes a share between 0 and 1".into());
+                }
+            }
             "--target-stride" => cfg.target_stride = number(value()?)? as usize,
             "--min-share" => cfg.min_share = number(value()?)?,
             "--few-inliers" => cfg.few_inliers = number(value()?)? as usize,
@@ -633,9 +642,9 @@ fn parse_args() -> Result<Args, String> {
             "--loop-ways and --same-side change the searches, which --no-loops leaves out".into(),
         );
     }
-    if no_loops && !overlap_on && cfg.tilt_free {
+    if no_loops && !overlap_on && (cfg.tilt_free || cfg.least_share > 0.0) {
         return Err(
-            "--loop-tilt-free changes the redetections, which --no-loops leaves out".into(),
+            "--loop-tilt-free and --least-share change the redetections, which --no-loops leaves out".into(),
         );
     }
     if odometry.is_some() && (!sessions.is_empty() || inject != 0.0) {

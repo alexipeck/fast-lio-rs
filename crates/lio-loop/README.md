@@ -35,6 +35,20 @@ cargo run --release -p lio-loop -- DUMP OUT
 `OUT/loops.tsv` every search with its fit and what became of it. `--withhold T0:T1` leaves out the
 redetections with a keyframe in that stretch of time, to score a place without its own loops.
 
+### Walks out and back
+
+On a walk that comes back along its own line, a pass in the opposite direction sees little of what the
+first pass saw (6 to 12 % of the points on one recording), and its cloud can be tipped against the first by
+half a degree. The solve holds the keyframes' tilt, so the tilt such a match asks for comes out as a shift, and the
+way back slides along the path. Four switches bear on this, all off by default:
+
+| Switch | What it does |
+| --- | --- |
+| `--least-share 0.2` | Every redetection must agree on that share of the keyframe's points. Leaves the thin matches out and keeps the well-shared ones: the one to try first |
+| `--loop-ways no-opposite` | Leaves out every pair of keyframes travelled in opposite directions |
+| `--loop-tilt-free` | A redetection speaks of place and heading only, not of tilt |
+| `--same-side DEG` | Matches a point only to old surface seen from its own side. It did not cure the slide |
+
 ## The tree-anchor pass
 
 A second pass over a recording with the trees a first pass found (`anchor.rs`). A trunk stands
