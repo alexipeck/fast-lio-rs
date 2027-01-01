@@ -47,9 +47,9 @@ way back slides along the path. These switches bear on this, all off by default:
 | `--least-share 0.2` | Every redetection must agree on that share of the keyframe's points. Leaves the thin matches out and keeps the well-shared ones: the one to try first |
 | `--loop-ways no-opposite` | Leaves out every pair of keyframes travelled in opposite directions |
 | `--loop-tilt-free` | A redetection speaks of place and heading only, not of tilt |
-| `--loop-max-tilt DEG` | Refuses a redetection that tips the keyframe's cloud by more than that |
-| `--loop-level-fit` | Fits heading and shift only; the cloud's tilt stays the start path's |
-| `--loop-sight-free M-PER-M` | A redetection that a range error common to both passes would shift by more than this, metre for metre, has no say in that direction. Changed nothing on recordings: passes in opposite directions mostly share what lies beside the path, seen from one side by both |
+| `--loop-max-tilt DEG` | Refuses a redetection that tips the keyframe's cloud by more than that. At 0.3 to 0.5 it took out most of the slide on one recording, but unevenly: how much hung on where the recording began |
+| `--loop-level-fit` | Fits heading and shift only; the cloud's tilt stays the start path's. Most of the slide came back: the tilt goes into the shift inside the fit |
+| `--loop-sight-free M-PER-M` | A redetection that a range error common to both passes would shift by more than this, metre for metre, has no say in that direction. Changed little on recordings: passes in opposite directions mostly share what lies beside the path, seen from one side by both |
 | `--same-side DEG` | Matches a point only to old surface seen from its own side. It did not cure the slide |
 
 ## The tree-anchor pass
