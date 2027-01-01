@@ -16,7 +16,7 @@ use lio_loop::anchor::{self, AnchorConfig, Fit, Tree};
 use lio_loop::constellation::{self, ConstConfig};
 use lio_loop::imu::{BiasMode, ImuChain, ImuConfig, Misfit, UpTargets, read_imu, up_targets};
 use lio_loop::keyframe::{Keyframe, read_keyframes, read_tum, write_tum};
-use lio_loop::math::{Pose, mul, sub, transpose};
+use lio_loop::math::{Pose, log, mul, sub, transpose};
 use lio_loop::overlap::{self, Kind, OverlapConfig};
 use lio_loop::session::{self, Merged, Offset, SessionArgs};
 use lio_loop::terrain::{self, TerrainConfig};
@@ -28,7 +28,7 @@ const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--odometry PATH.tum] 
       [--min-inliers 800] [--min-agree 0.8] [--min-hold 0.03] [--max-rms 0.05] [--passes 2] [--min-travel 15]
       [--reach 3] [--drift-max 8] [--target-stride 3] [--min-share 0.25] [--few-inliers 300] [--loop-sigma 0.03]
       [--loop-ways all|no-opposite|only-opposite] [--same-side DEG] [--loop-tilt-free] [--least-share 0]
-      [--loop-max-tilt DEG] [--loop-level-fit] [--loop-sight-free M-PER-M]
+      [--loop-max-tilt DEG] [--loop-level-fit] [--loop-sight-free M-PER-M] [--loop-turn-axes]
       [--trees QSM-STATS.csv --trunk-points FILE [--ground FILE] [--photos BEARINGS.tsv [--photo-sigma 0.4]
         [--photo-calib [--calib-prior 1,0,0.1,0]]] [--hold-out 4] [--min-dbh 0.07] [--merge 0.7]
        [--min-arc 90] [--trunk-inliers 40] [--sigma-ray 0.12] [--incidence-weight 0] [--hold 0.3] [--pull 0.5]
@@ -63,6 +63,8 @@ as measured at the tilt it found. Without it, where the two passes lean differen
 keyframes' tilt, the tilt the match is refused comes out as a shift.
 --loop-max-tilt refuses a redetection that tips the keyframe's cloud by more than DEG against the start path (off by default).
 --loop-level-fit fits heading and shift only and leaves the cloud's tilt as the start path has it (off by default).
+--loop-turn-axes changes no result (off by default): loops.tsv gets three more columns, turn_x, turn_y and turn_z, each
+match's turn as a rotation vector in the world's axes (deg), so that its tilt can be split by direction.
 --loop-sight-free is for passes that look at each other (off by default). They see opposite faces of every trunk, and a
 range read a little short moves the two faces towards each other: the fit cannot tell that from a slide of the path along the
 line of sight. For each redetection the program works out how far it would shift for a metre of range error common to both
@@ -212,6 +214,8 @@ struct Args {
     out: PathBuf,
     withhold: Vec<(f64, f64)>,
     no_loops: bool,
+    /// `--loop-turn-axes`: loops.tsv also gives each match's turn as a rotation vector.
+    turn_axes: bool,
     cfg: LoopConfig,
     trees: Option<PathBuf>,
     trunk_points: Option<PathBuf>,
@@ -298,6 +302,7 @@ fn parse_args() -> Result<Args, String> {
     let mut cfg = LoopConfig::default();
     let mut withhold = Vec::new();
     let mut no_loops = false;
+    let mut turn_axes = false;
     let mut start = None;
     let mut odometry = None;
     let (mut trees, mut trunk_points, mut ground) = (None, None, None);
@@ -378,6 +383,7 @@ fn parse_args() -> Result<Args, String> {
                 cfg.register.same_side = Some(deg.to_radians());
             }
             "--loop-tilt-free" => cfg.tilt_free = true,
+            "--loop-turn-axes" => turn_axes = true,
             "--loop-level-fit" => cfg.register.level_fit = true,
             "--loop-max-tilt" => {
                 let deg = number(value()?)?;
@@ -745,6 +751,7 @@ fn parse_args() -> Result<Args, String> {
         out: out.into(),
         withhold,
         no_loops,
+        turn_axes,
         cfg,
     })
 }
@@ -2614,9 +2621,14 @@ fn run(a: &Args) -> Result<(), String> {
         std::io::BufWriter::new(std::fs::File::create(a.out.join("loops.tsv")).map_err(io)?);
     writeln!(
         w,
-        "i\tj\tt_i\tt_j\ttravel_between\twindow_xy\tcoarse\tshare\tmatched\tinliers\trms\thold\tshift_x\tshift_y\tshift_z\tturn_deg\tverdict{}{}",
+        "i\tj\tt_i\tt_j\ttravel_between\twindow_xy\tcoarse\tshare\tmatched\tinliers\trms\thold\tshift_x\tshift_y\tshift_z\tturn_deg\tverdict{}{}{}",
         if a.cfg.register.slide || a.cfg.max_tilt > 0.0 {
             "\ttilt_deg\tslide"
+        } else {
+            ""
+        },
+        if a.turn_axes {
+            "\tturn_x\tturn_y\tturn_z"
         } else {
             ""
         },
@@ -2637,7 +2649,7 @@ fn run(a: &Args) -> Result<(), String> {
         let job = jobs.iter().find(|j| j.i == m.i && j.j == m.j).unwrap();
         writeln!(
             w,
-            "{}\t{}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.3}\t{:.3}\t{}\t{}\t{:.4}\t{:.3}\t{:+.3}\t{:+.3}\t{:+.3}\t{:.2}\t{}{}{}",
+            "{}\t{}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.3}\t{:.3}\t{}\t{}\t{:.4}\t{:.3}\t{:+.3}\t{:+.3}\t{:+.3}\t{:.2}\t{}{}{}{}",
             m.i,
             m.j,
             kfs[m.i].t - t0,
@@ -2662,6 +2674,12 @@ fn run(a: &Args) -> Result<(), String> {
             if a.cfg.register.slide || a.cfg.max_tilt > 0.0 {
                 let slide = lio_loop::math::norm([m.slide[3], m.slide[4], m.slide[5]]);
                 format!("\t{:.3}\t{slide:.3}", tilt(&m.fix.r).to_degrees())
+            } else {
+                String::new()
+            },
+            if a.turn_axes {
+                let w = log(&m.fix.r).map(f64::to_degrees);
+                format!("\t{:+.4}\t{:+.4}\t{:+.4}", w[0], w[1], w[2])
             } else {
                 String::new()
             },
