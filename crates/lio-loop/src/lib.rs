@@ -94,6 +94,9 @@ pub struct LoopConfig {
     pub agree_pair: usize,
     /// Scale of a redetection's information: metres of surface noise a point.
     pub loop_sigma: f64,
+    /// A redetection says nothing on tilt (roll and pitch): its place and heading count as
+    /// measured at the tilt it found, whatever tilt the solve gives the keyframe ([`no_tilt`]).
+    pub tilt_free: bool,
     /// A kept redetection is dropped after the first solve above this χ².
     pub max_chi2: f64,
     pub register: RegisterConfig,
@@ -129,6 +132,7 @@ impl Default for LoopConfig {
             agree_turn: 1f64.to_radians(),
             agree_pair: 0,
             loop_sigma: 0.03,
+            tilt_free: false,
             max_chi2: 30.0,
             register: RegisterConfig::default(),
             graph: graph::GraphConfig::default(),
@@ -347,10 +351,47 @@ pub fn accept(kfs: &[Keyframe], matches: &[Match], cfg: &LoopConfig) -> Vec<Verd
         .collect()
 }
 
+/// The information `m` (in the keyframe's frame: rotation, then shift) with the two tilts, the
+/// turns about the world's level axes, integrated out: what it says of the rest when the tilt is
+/// free. `r` is the keyframe's rotation in the world.
+pub fn no_tilt(m: &math::M6, r: &math::M3) -> math::M6 {
+    // The level axes in the keyframe's frame, and m times them.
+    let axes = [r[0], r[1]];
+    let mt = axes.map(|a| {
+        let mut v = [0.0; 6];
+        for (x, row) in m.iter().enumerate() {
+            v[x] = (0..3).map(|k| row[k] * a[k]).sum();
+        }
+        v
+    });
+    let on = |a: &math::V3, v: &math::V6| (0..3).map(|k| a[k] * v[k]).sum::<f64>();
+    let c = [
+        [on(&axes[0], &mt[0]), on(&axes[0], &mt[1])],
+        [on(&axes[1], &mt[0]), on(&axes[1], &mt[1])],
+    ];
+    let Some(ci) = graph::inv2(&c) else {
+        return *m;
+    };
+    let mut out = *m;
+    for (x, row) in out.iter_mut().enumerate() {
+        for (y, v) in row.iter_mut().enumerate() {
+            for a in 0..2 {
+                for b in 0..2 {
+                    *v -= mt[a][x] * ci[a][b] * mt[b][y];
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The graph edge of a kept redetection.
 pub fn loop_edge(kfs: &[Keyframe], m: &Match, cfg: &LoopConfig) -> graph::Edge {
     let z = kfs[m.j].pose.inv().mul(&m.fix.mul(&kfs[m.i].pose));
     let mut info = m.info;
+    if cfg.tilt_free {
+        info = no_tilt(&info, &mul(&m.fix.r, &kfs[m.i].pose.r));
+    }
     let s = 1.0 / (cfg.loop_sigma * cfg.loop_sigma);
     for row in &mut info {
         for v in row {
@@ -424,4 +465,63 @@ pub fn solve(
         poses = run(&verdicts);
     }
     Solution { poses, verdicts }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A match of points metres above the sensor that finds the clouds tipped by 1 degree: with
+    /// the keyframe's tilt held where it was, the match's own weight turns the tilt into a shift.
+    #[test]
+    fn a_tilt_refused_becomes_a_shift_unless_the_tilt_is_free() {
+        let r = math::exp([0.3, -0.2, 1.1]);
+        let to_body = transpose(&r);
+        let mut info = [[0.0; 6]; 6];
+        let mut n = 0.0;
+        for i in 0..600 {
+            let f = f64::from(i);
+            let p = [
+                8.0 * (f * 0.7).sin(),
+                8.0 * (f * 1.3).cos(),
+                2.0 + (f * 0.37) % 6.0,
+            ];
+            let s = [(f * 2.1).sin(), (f * 2.1).cos(), 0.3 * (f * 0.9).sin()];
+            let (p, s) = (math::apply(&to_body, p), math::apply(&to_body, s));
+            let a = math::cross(p, s);
+            let j = [a[0], a[1], a[2], s[0], s[1], s[2]];
+            for x in 0..6 {
+                for y in 0..6 {
+                    info[x][y] += j[x] * j[y];
+                }
+            }
+            n += 1.0;
+        }
+        info.iter_mut().flatten().for_each(|v| *v /= n);
+        // The shift that costs least when the tilt stays 1 degree off what the match found.
+        let tilt = math::apply(&to_body, [1f64.to_radians(), 0.0, 0.0]);
+        let shift = |m: &math::M6| {
+            let (mut h, mut g) = ([[0.0; 6]; 6], [0.0; 6]);
+            for x in 0..3 {
+                h[x][x] = 1.0;
+                for y in 0..3 {
+                    h[x + 3][y + 3] = m[x + 3][y + 3];
+                    g[x + 3] -= m[x + 3][y] * tilt[y];
+                }
+            }
+            let d = math::solve6(&h, &g).unwrap();
+            norm([d[3], d[4], d[5]])
+        };
+        assert!(shift(&info) > 0.05, "{}", shift(&info));
+        let free = no_tilt(&info, &r);
+        assert!(shift(&free) < 1e-6, "{}", shift(&free));
+        // It still holds place and heading.
+        let yaw = math::apply(&to_body, [0.0, 0.0, 1.0]);
+        let v = [yaw[0], yaw[1], yaw[2], 0.0, 0.0, 0.0];
+        let held: f64 = (0..6)
+            .flat_map(|x| (0..6).map(move |y| (x, y)))
+            .map(|(x, y)| v[x] * free[x][y] * v[y])
+            .sum();
+        assert!(held > 1.0, "{held}");
+    }
 }

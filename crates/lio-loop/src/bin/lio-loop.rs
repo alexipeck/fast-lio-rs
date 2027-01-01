@@ -27,7 +27,7 @@ use lio_loop::{LoopConfig, Verdict, Ways, candidates, graph, kept_edges, run_job
 const USAGE: &str = "lio-loop DUMP OUT [--start PATH.tum] [--odometry PATH.tum] [--withhold T0:T1]... [--no-loops] [--threads N]
       [--min-inliers 800] [--min-agree 0.8] [--min-hold 0.03] [--max-rms 0.05] [--passes 2] [--min-travel 15]
       [--reach 3] [--drift-max 8] [--target-stride 3] [--min-share 0.25] [--few-inliers 300] [--loop-sigma 0.03]
-      [--loop-ways all|no-opposite|only-opposite] [--same-side DEG]
+      [--loop-ways all|no-opposite|only-opposite] [--same-side DEG] [--loop-tilt-free]
       [--trees QSM-STATS.csv --trunk-points FILE [--ground FILE] [--photos BEARINGS.tsv [--photo-sigma 0.4]
         [--photo-calib [--calib-prior 1,0,0.1,0]]] [--hold-out 4] [--min-dbh 0.07] [--merge 0.7]
        [--min-arc 90] [--trunk-inliers 40] [--sigma-ray 0.12] [--incidence-weight 0] [--hold 0.3] [--pull 0.5]
@@ -54,6 +54,9 @@ all (the default), no-opposite (the pairs travelled more than 120 deg apart left
 --same-side matches a point only to old surface seen from its own side: the outer side of a surface is the one
 turned to the sensor that saw it, and the two outer sides must lie within DEG of each other (off by default: a
 trunk seen from the south on one pass and from the north on the next is then matched front to back).
+--loop-tilt-free takes from a redetection its say on roll and pitch (off by default): its place and heading then count
+as measured at the tilt it found. Without it, where the two passes lean differently and --level holds the
+keyframes' tilt, the tilt the match is refused comes out as a shift.
 --no-loops solves with the odometry alone. --start replaces the dump's
 path (frames.tum and every keyframe's pose) with another path of the same frames, such as an
 earlier pass's trajectory.tum: the keyframes' points stay as gathered, the solve starts there.
@@ -362,6 +365,7 @@ fn parse_args() -> Result<Args, String> {
                 }
                 cfg.register.same_side = Some(deg.to_radians());
             }
+            "--loop-tilt-free" => cfg.tilt_free = true,
             "--target-stride" => cfg.target_stride = number(value()?)? as usize,
             "--min-share" => cfg.min_share = number(value()?)?,
             "--few-inliers" => cfg.few_inliers = number(value()?)? as usize,
@@ -627,6 +631,11 @@ fn parse_args() -> Result<Args, String> {
     if no_loops && !overlap_on && (cfg.ways != Ways::All || cfg.register.same_side.is_some()) {
         return Err(
             "--loop-ways and --same-side change the searches, which --no-loops leaves out".into(),
+        );
+    }
+    if no_loops && !overlap_on && cfg.tilt_free {
+        return Err(
+            "--loop-tilt-free changes the redetections, which --no-loops leaves out".into(),
         );
     }
     if odometry.is_some() && (!sessions.is_empty() || inject != 0.0) {
